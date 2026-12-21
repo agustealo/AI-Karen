@@ -6433,7 +6433,7 @@ class ChatRuntime:
                 user_id=request.context.user_id,
                 attribute="timezone",
             )
-            if decision.intent == "time.current"
+            if decision.intent in {"time.current", "planner.read"}
             else None
         )
         result = (

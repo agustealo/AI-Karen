@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import datetime
 from uuid import UUID, uuid4
 
 from sqlalchemy import text
@@ -38,16 +39,24 @@ def _fingerprint(operation: str, fields: dict[str, object]) -> str:
 
 
 class PersonalPlannerRepository:
-    async def list_owned(self, *, tenant_id: UUID, owner_id: UUID, limit: int = 20) -> list[PersonalCommitment]:
+    async def list_owned(self, *, tenant_id: UUID, owner_id: UUID, limit: int = 20,
+                         due_range: tuple[datetime, datetime] | None = None) -> list[PersonalCommitment]:
         """Read bounded canonical commitments, never across ownership scopes."""
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 20:
             raise ValueError("Planner read limit must be between 1 and 20")
         async with async_transaction_scope(str(tenant_id)) as session:
+            date_filter = " AND due_at >= :start AND due_at < :end" if due_range else ""
+            params = {"tenant": tenant_id, "owner": owner_id, "limit": limit}
+            if due_range:
+                start, end = due_range
+                if start.utcoffset() is None or end.utcoffset() is None or start >= end:
+                    raise ValueError("Invalid planner date range")
+                params.update(start=start, end=end)
             result = await session.execute(
                 text(f"""SELECT {_COLUMNS} FROM public.personal_planner_commitments
-                            WHERE tenant_id=:tenant AND owner_id=:owner
+                            WHERE tenant_id=:tenant AND owner_id=:owner {date_filter}
                             ORDER BY updated_at DESC, id DESC LIMIT :limit"""),
-                {"tenant": tenant_id, "owner": owner_id, "limit": limit},
+                params,
             )
             return [PersonalCommitment.model_validate(dict(row)) for row in result.mappings().all()]
 

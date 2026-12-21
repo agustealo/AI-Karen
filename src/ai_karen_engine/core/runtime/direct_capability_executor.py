@@ -2597,6 +2597,7 @@ class DirectCapabilityExecutor:
         if decision.intent == "planner.read":
             from ai_karen_engine.server.config import settings
             from ai_karen_engine.services.personal_planner import PersonalPlannerService
+            from ai_karen_engine.core.runtime.location_context import resolve_location
 
             started_at = time.perf_counter()
             if not settings.enable_personal_planner_read_api:
@@ -2611,6 +2612,14 @@ class DirectCapabilityExecutor:
                 )
             try:
                 principal = request.context.require_authenticated_user()
+                query = self._latest_user_text(request)
+                today = bool(re.search(r"\btoday\b", query, re.IGNORECASE))
+                zone = resolve_location(request.metadata, resolved_context, kind="time") if today else None
+                if today and zone is None:
+                    return DirectCapabilityResult(
+                        handled=True, text="What timezone should I use to check today's planner?",
+                        error="planner_timezone_required", degraded=True,
+                    )
                 if not await meter.consume_tool_call():
                     return DirectCapabilityResult(
                         handled=True, text="Planner read budget exhausted.",
@@ -2620,8 +2629,9 @@ class DirectCapabilityExecutor:
                     user=principal,
                     correlation_id=request.context.correlation_id,
                     limit=20,
+                    today_timezone=zone.value if zone else None,
                 )
-            except (PermissionError, ValueError) as exc:
+            except (PermissionError, ValueError, ZoneInfoNotFoundError) as exc:
                 return DirectCapabilityResult(
                     handled=True, text="Planner access unavailable.",
                     error=type(exc).__name__, degraded=True,
@@ -2630,7 +2640,10 @@ class DirectCapabilityExecutor:
             return DirectCapabilityResult(
                 handled=True, success=True, source="planner",
                 source_id="planner.read",
-                text=(f"Found {len(tasks)} planner commitments." if tasks else "No planner commitments found."),
+                text=(
+                    f"Found {len(tasks)} planner commitments due today in {zone.value}." if tasks else
+                    f"No planner commitments are due today in {zone.value}."
+                ) if today else (f"Found {len(tasks)} planner commitments." if tasks else "No planner commitments found."),
                 payload={"presentation": output.get("presentation"), "empty": output.get("empty", False)},
                 attempts=[{"type": "planner", "id": "planner.read", "status": "success"}],
                 latency_ms=(time.perf_counter() - started_at) * 1000.0,

@@ -8,7 +8,9 @@ executes tasks, creates memory, or permits caller-supplied ownership scope.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, time, timedelta
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from ai_karen_engine.auth.models import UserData
 from ai_karen_engine.auth.rbac_middleware import Permission, get_rbac_manager
@@ -73,13 +75,29 @@ class PersonalPlannerService:
             tenant_id=identity.tenant_id, owner_id=identity.owner_id, limit=limit,
         )
 
+    async def list_today(self, *, user: UserData, timezone: str) -> list[PersonalCommitment]:
+        identity = PlannerPrincipal.from_authenticated_user(user)
+        _authorize(user, Permission.PLANNER_READ)
+        zone = ZoneInfo(timezone)
+        today = datetime.now(zone).date()
+        start = datetime.combine(today, time.min, zone)
+        end = datetime.combine(today + timedelta(days=1), time.min, zone)
+        return await self._repository.list_owned(
+            tenant_id=identity.tenant_id, owner_id=identity.owner_id,
+            due_range=(start, end),
+        )
+
     async def list_presentation(
         self, *, user: UserData, correlation_id: str, limit: int = 20,
+        today_timezone: str | None = None,
     ) -> dict:
         """Read-only presentation derived exclusively from authorized planner records."""
         if not isinstance(correlation_id, str) or not 1 <= len(correlation_id) <= 120:
             raise ValueError("Valid planner correlation ID required")
-        commitments = await self.list_owned(user=user, limit=limit)
+        commitments = (
+            await self.list_today(user=user, timezone=today_timezone)
+            if today_timezone else await self.list_owned(user=user, limit=limit)
+        )
         if not commitments:
             return {"presentation": None, "empty": True}
         candidate = {
