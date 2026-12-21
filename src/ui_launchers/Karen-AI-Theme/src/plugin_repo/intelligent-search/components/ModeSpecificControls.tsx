@@ -71,7 +71,7 @@ export function ModeSpecificControls({ modeConfig, options, onOptionsChange, dis
         {renderInput('blockedDomains', 'Blocked Domains')}
 
         {/* News */}
-        {renderInput('timeRange', 'Time Range (e.g. 24h, 7d)')}
+        {renderInput('timeRange', 'Provider time window (24h, 7d, month, year)')}
         {renderInput('preferRecent', 'Prefer Recent', 'checkbox')}
 
         {/* Docs */}

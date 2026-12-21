@@ -106,3 +106,12 @@ Before merging a new mode, graph node kind or action:
 8. Prove logs/audit are redacted, structured and correlated.
 9. Confirm caches include tenant, permissions, source revision, model policy and graph view identity.
 10. Document residual threat and explicit release owner signoff.
+
+### KIS-03A — Provider filter truth and bounded discovery (source candidate)
+
+- The existing CORTEX-selected News mode supplies the canonical search client with the news category; SearXNG dispatches that category and the normalized provider time window. General search retains its configured provider route.
+- The existing provider registry filters by declared supported filters (category and/or time range) before selection **and** fallback. An unavailable pinned provider or no eligible filter-capable provider does not silently downgrade to unrestricted retrieval. An explicitly empty provider policy remains empty.
+- Recognized time windows are day (including 24h), week (including 7d), month and year. Unsupported ranges fail validation before transport. These are coarse provider-side time filters, not independent publication-date verification.
+- News defaults to favouring actual dated discovery leads, newest reported dates first, then source diversity. An explicit false preference retains provider order. Invalid, future or timezone-ambiguous timestamps are not used as freshness evidence. Fetched-page publication metadata must be explicitly publication-related; discovery metadata never upgrades a snippet to a fetched page.
+- Select and retain only bounded discovery candidates across expansions, preserving completed-query evidence upon cancellation/timeout. No extra requests or meter grants; no duplicate acquisition engine. Do not include raw query/exception text in the discovery-failure log. Consumer copies label dates as reported and identify supported provider time windows.
+- Local isolated source execution (no installed bs4/pytest/full backend): controlled SearXNG transport and real execution meter, three filter/pin denials, failed-news fallback refusal, date/alias/policy validation, three ordering cases, and cancellation retention passed. Syntax/diff checks and all three predecessor patch checks passed. Full exact-head CI, review, and real local SearXNG/Crawl4AI acceptance remain required. This does not certify publisher authenticity, general freshness-bias weighting, exact absolute publication windows, final passage freshness ranking, or Automatic workspace synthesis. Production hold.

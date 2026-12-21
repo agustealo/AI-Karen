@@ -28,6 +28,7 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Protocol, Sequence, Tuple
 from urllib.parse import parse_qs, unquote, urldefrag, urljoin, urlparse
@@ -37,7 +38,9 @@ from prometheus_client import Counter, Histogram
 from ..search.search_query_planner import SearchQueryPlanner
 from ..search.search_result_processor import SearchResultProcessor
 from ..search.web_search_provider_registry import WebSearchProviderRegistry
-from ..search.web_search_client import WebSearchClient
+from ..search.web_search_client import (
+    WebSearchClient, normalize_search_time_range, reported_publication_date,
+)
 from ...config.config_manager import get_config_value
 from ...core.runtime.contracts import ActionExecutionGate, AuthorizedExecutionPlan, ExecutionBudget, ExecutionBudgetMeter, ExecutionContext
 from ...core.runtime.policy.runtime_policy import PolicyEvaluationRequest, RuntimePolicyEnforcer
@@ -230,7 +233,7 @@ class InternetSearchRequest:
             allow_forum_results=policy_option("allow_forum_results", search_profile),
             allowed_domains=_normalize_domain_list(policy_option("allowed_domains", domain_policy)),
             blocked_domains=_normalize_domain_list(policy_option("blocked_domains", domain_policy)),
-            time_range=policy_option("time_range", time_policy),
+            time_range=normalize_search_time_range(policy_option("time_range", time_policy)),
             published_after=policy_option("published_after", time_policy),
             published_before=policy_option("published_before", time_policy),
             bypass_cache=bypass_cache,
@@ -289,6 +292,7 @@ class AsyncSearchClient(Protocol):
         query: str,
         max_results: int,
         time_range: Optional[str] = None,
+        **kwargs: Any,
     ) -> SearchResponse:
         ...
 
@@ -511,6 +515,8 @@ class InternetCapabilityService:
                     effective_max_urls,
                     provider_sink=search_providers,
                     discovery_sink=discovered_sources,
+                    mode=mode,
+                    warning_sink=warnings,
                     **({"execution_meter": execution_meter} if execution_meter is not None else {}),
                 ),
                 timeout=discovery_timeout,
@@ -704,20 +710,28 @@ class InternetCapabilityService:
         provider_sink: Optional[List[str]] = None,
         discovery_sink: Optional[List[Dict[str, Any]]] = None,
         execution_meter: Optional[ExecutionBudgetMeter] = None,
+        *,
+        mode: Optional[str] = None,
+        warning_sink: Optional[List[str]] = None,
     ) -> Tuple[List[str], List[str]]:
-        """
-        Fetch unique URLs from the configured search provider.
+        """Discover bounded, source-diverse URLs through the configured registry.
 
-        This avoids importing plugin files directly. The caller should inject a
-        first-class search client/factory from Karen config/bootstrap.
+        The resolved CORTEX mode selects a supported provider filter, not a
+        second classifier. Keep incremental selected snippets for timeout
+        recovery; do not retain every rejected or over-limit candidate.
         """
-
         if max_urls <= 0:
             return [], []
 
+        effective_mode = mode or request.mode
+        prefer_recent = strategy.get("prefer_recent")
+        rank_recent = prefer_recent is True or (prefer_recent is None and effective_mode == "news")
         client = self._resolve_search_client()
-        all_urls: List[str] = []
+        records: Dict[str, Dict[str, Any]] = {}
+        publication_times: Dict[str, datetime] = {}
         providers = provider_sink if provider_sink is not None else []
+        selected_urls: List[str] = []
+        observed_now = datetime.now(timezone.utc)
 
         query_limit = min(self.max_expanded_queries, request.max_subqueries or self.max_expanded_queries)
         for search_query in list(queries)[:query_limit]:
@@ -727,46 +741,64 @@ class InternetCapabilityService:
                         query=search_query,
                         max_results=max_urls,
                         time_range=strategy.get("time_range"),
+                        **({"category": "news"} if effective_mode == "news" else {}),
                         **({"execution_meter": execution_meter} if execution_meter is not None else {}),
                     )
 
+                if warning_sink is not None and getattr(response, "error_code", None) == "search_provider_filter_unavailable":
+                    warning = "No eligible search provider supports the requested category or time filter."
+                    if warning not in warning_sink:
+                        warning_sink.append(warning)
                 provider = str(getattr(response, "provider", "") or "").strip()
-                if (
-                    provider
-                    and provider not in {"none", "unknown"}
-                    and provider not in providers
-                ):
-                    providers.append(provider)
-
-                for result in getattr(response, "results", []) or []:
-                    url = self._normalize_url(getattr(result, "url", None))
-                    if not url:
+                contributed = False
+                rows = getattr(response, "results", None)
+                for result in rows[:max_urls] if isinstance(rows, Sequence) else ():
+                    try:
+                        url = self._normalize_url(getattr(result, "url", None))
+                        if not url or not self._is_url_allowed(url, strategy):
+                            continue
+                    except (TypeError, ValueError):
                         continue
-
-                    if self._is_url_allowed(url, strategy):
-                        all_urls.append(url)
-                        if discovery_sink is not None and not any(item["url"] == url for item in discovery_sink):
-                            discovery_sink.append({
-                                "url": url,
-                                "title": str(getattr(result, "title", "") or urlparse(url).netloc),
-                                "snippet": str(getattr(result, "snippet", "") or ""),
-                                "publishedDate": getattr(result, "published_date", None),
-                                "evidence_level": "search_snippet",
-                                "search_provider": provider or "unknown",
-                            })
+                    contributed = True
+                    if url in records:
+                        continue
+                    reported, timestamp = reported_publication_date(
+                        getattr(result, "published_date", None), now=observed_now,
+                    )
+                    if timestamp is not None:
+                        publication_times[url] = timestamp
+                    title = getattr(result, "title", None)
+                    snippet = getattr(result, "snippet", None)
+                    records[url] = {
+                        "url": url,
+                        "title": title[:300] if isinstance(title, str) and title.strip() else urlparse(url).netloc,
+                        "snippet": snippet[:2000] if isinstance(snippet, str) else "",
+                        "publishedDate": reported,
+                        "evidence_level": "search_snippet",
+                        "search_provider": provider or "unknown",
+                    }
+                if contributed and provider and provider not in {"none", "unknown"} and provider not in providers:
+                    providers.append(provider)
+                ranked_urls = list(records)
+                if rank_recent:
+                    oldest = datetime.min.replace(tzinfo=timezone.utc)
+                    ranked_urls.sort(
+                        key=lambda url: (url in publication_times, publication_times.get(url, oldest)),
+                        reverse=True,
+                    )
+                selected_urls = self._select_domain_diverse_urls(ranked_urls, max_urls)
+                if discovery_sink is not None:
+                    # Mutate the caller-owned sink only after a completed query,
+                    # so an outer acquisition timeout preserves bounded evidence.
+                    discovery_sink[:] = [records[url] for url in selected_urls]
 
             except Exception as exc:
                 logger.warning(
                     "internet_capability.search_query_failed",
-                    extra={
-                        "query": search_query,
-                        "error": str(exc),
-                    },
+                    extra={"error_type": type(exc).__name__},
                 )
 
-        unique_urls = list(dict.fromkeys(all_urls))
-        unique_providers = list(dict.fromkeys(providers))
-        return self._select_domain_diverse_urls(unique_urls, max_urls), unique_providers
+        return selected_urls, list(dict.fromkeys(providers))
 
     @staticmethod
     def _select_domain_diverse_urls(urls: Sequence[str], limit: int) -> List[str]:
@@ -1714,9 +1746,9 @@ class InternetCapabilityService:
                     "article_id": result.get("article_id"),
                     "content_hash": content_hash[:16],
                     "extracted_data": None,  # Raw structured output is not a consumer-safe unbounded field.
-                    "publishedDate": metadata.get("published_date")
-                    or metadata.get("date")
-                    or metadata.get("article:published_time"),
+                    "publishedDate": reported_publication_date(
+                        metadata.get("published_date") or metadata.get("article:published_time")
+                    )[0],
                     "links": [],
                     "media": {},
                 }

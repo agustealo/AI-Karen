@@ -56,6 +56,192 @@ def test_prepared_mode_policies_are_consumed_by_runtime_request():
     assert not service._is_url_allowed("https:///missing-host", strategy)
     assert "context_hints" not in strategy
 
+@pytest.mark.asyncio
+async def test_news_discovery_uses_eligible_searxng_category_and_original_meter():
+    from unittest.mock import AsyncMock, MagicMock
+    from ai_karen_engine.core.runtime.contracts import ExecutionBudget, ExecutionBudgetMeter
+    from ai_karen_engine.services.search.web_search_client import WebSearchClient
+    from ai_karen_engine.services.search.web_search_provider_registry import WebSearchProviderRegistry
+
+    enabled = {"searxng", "duckduckgo"}
+    registry = WebSearchProviderRegistry(settings={"search": {
+        name: {"enabled": name in enabled, "priority": 1000 if name == "duckduckgo" else 1,
+               **({"instances": ["http://searxng:8080"]} if name == "searxng" else {})}
+        for name in WebSearchProviderRegistry().descriptors
+    }})
+    client = WebSearchClient(registry=registry)
+    session = MagicMock()
+    session.get.return_value.__aenter__.return_value = SimpleNamespace(
+        status=200,
+        json=AsyncMock(return_value={"results": [{
+            "title": "Reporting", "url": "https://report.example/item", "content": "Public report",
+            "publishedDate": "2025-01-01",
+        }]}),
+    )
+    client.session = session
+    meter = ExecutionBudgetMeter(ExecutionBudget(max_external_requests=1))
+    result = await client.search("public news", category="news", time_range="7d", execution_meter=meter)
+    assert result.provider == "searxng"
+    assert result.results[0].published_date == "2025-01-01"
+    assert session.get.call_args.kwargs["params"] == {
+        "q": "public news", "format": "json", "safesearch": 1,
+        "categories": "news", "time_range": "week",
+    }
+    assert session.get.call_args.kwargs["allow_redirects"] is False
+    assert meter.external_requests == 1
+    session.get.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", [
+    {"category": "news"},
+    {"time_range": "24h"},
+    {"provider": "searxng"},
+])
+async def test_ineligible_or_explicitly_unavailable_provider_never_downgrades(options):
+    from unittest.mock import AsyncMock
+    from ai_karen_engine.services.search.web_search_client import WebSearchClient
+    from ai_karen_engine.services.search.web_search_provider_registry import WebSearchProviderRegistry
+
+    registry = WebSearchProviderRegistry(settings={"search": {
+        name: {"enabled": name == "duckduckgo"}
+        for name in WebSearchProviderRegistry().descriptors
+    }})
+    client = WebSearchClient(registry=registry)
+    client._search_with_provider = AsyncMock()
+    result = await client.search("topic", **options)
+    assert not result.results
+    assert result.provider == "none"
+    assert result.error_code in {"search_provider_filter_unavailable", "search_provider_unavailable"}
+    client._search_with_provider.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_filtered_provider_failure_never_falls_through_to_unfiltered_search():
+    from unittest.mock import AsyncMock
+    from ai_karen_engine.services.search.web_search_client import SearchResponse, WebSearchClient
+    from ai_karen_engine.services.search.web_search_provider_registry import WebSearchProviderRegistry
+
+    registry = WebSearchProviderRegistry(settings={"search": {
+        name: {"enabled": name in {"searxng", "duckduckgo"}}
+        for name in WebSearchProviderRegistry().descriptors
+    }})
+    client = WebSearchClient(registry=registry)
+    client._search_with_provider = AsyncMock(return_value=SearchResponse(
+        query="topic", results=[], provider="searxng", error="unavailable",
+    ))
+    result = await client.search("topic", category="news")
+    assert not result.results
+    client._search_with_provider.assert_awaited_once()
+    assert client._search_with_provider.await_args.args[0] == "searxng"
+
+
+def test_time_range_validation_and_reported_dates_do_not_invent_freshness():
+    from datetime import datetime, timezone
+    from ai_karen_engine.services.search.web_search_client import (
+        normalize_search_time_range, reported_publication_date,
+    )
+    from ai_karen_engine.services.search.web_search_provider_registry import WebSearchProviderRegistry
+
+    assert normalize_search_time_range("24h") == "d"
+    assert normalize_search_time_range("7d") == "w"
+    assert InternetSearchRequest.from_payload("topic", {"time_range": "week"}).time_range == "w"
+    with pytest.raises(ValueError, match="Unsupported search time range"):
+        InternetSearchRequest.from_payload("topic", {"time_range": "13 minutes"})
+    now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+    for value in ("yesterday", "2027-01-01", "2026-12-19T12:01:00", 123, None):
+        assert reported_publication_date(value, now=now) == (None, None)
+    assert reported_publication_date("2026-12-19", now=now) == (
+        "2026-12-19", datetime(2026, 12, 19, tzinfo=timezone.utc),
+    )
+    assert reported_publication_date("2026-12-19T13:00:00+03:00", now=now)[1] == datetime(
+        2026, 12, 19, 10, tzinfo=timezone.utc,
+    )
+    registry = WebSearchProviderRegistry()
+    assert registry.select_provider(policy_permitted=[]) is None
+    assert registry.sorted_enabled(policy_permitted=[]) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefer_recent,expected", [
+    (None, ["https://new.example/item", "https://old.example/item"]),
+    (False, ["https://old.example/item", "https://unknown.example/item"]),
+    (True, ["https://new.example/item", "https://old.example/item"]),
+])
+async def test_resolved_news_mode_ranks_reported_dates_and_bounds_discovery(prefer_recent, expected):
+    from unittest.mock import AsyncMock
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+    client = Client()
+    def row(url, published):
+        return SimpleNamespace(url=url, title="Report", snippet="Evidence", published_date=published)
+    client.search = AsyncMock(side_effect=[
+        SimpleNamespace(provider="searxng", results=[
+            row("https://old.example/item", "2020-01-01"),
+            row("https://unknown.example/item", "not a date"),
+        ]),
+        SimpleNamespace(provider="searxng", results=[
+            row("https://new.example/item", "2025-01-01"),
+            row("https://future.example/item", "2099-01-01"),
+        ]),
+    ])
+    service = object.__new__(InternetCapabilityService)
+    service.max_expanded_queries = 2
+    service._resolve_search_client = lambda: client
+    request = InternetSearchRequest.from_payload("topic", {"prefer_recent": prefer_recent})
+    sink = []
+    urls, providers = await service._get_relevant_urls(
+        ["topic", "topic update"], request.strategy_overrides(), request, 2,
+        mode="news", discovery_sink=sink,
+    )
+    assert urls == expected
+    assert [row["url"] for row in sink] == expected
+    assert all(row["evidence_level"] == "search_snippet" for row in sink)
+    assert providers == ["searxng"]
+    assert client.search.await_count == 2
+    assert all(call.kwargs["category"] == "news" for call in client.search.await_args_list)
+
+
+
+@pytest.mark.asyncio
+async def test_discovery_timeout_preserves_only_selected_evidence():
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+    client = Client()
+    client.search = AsyncMock(side_effect=[
+        SimpleNamespace(provider="searxng", results=[
+            SimpleNamespace(url="https://one.example/item", title="Observed", snippet="Evidence"),
+            SimpleNamespace(url="https://two.example/item", title="Extra", snippet="Extra"),
+        ]),
+        asyncio.CancelledError(),
+    ])
+    service = object.__new__(InternetCapabilityService)
+    service.max_expanded_queries = 2
+    service._resolve_search_client = lambda: client
+    request = InternetSearchRequest.from_payload("topic")
+    sink = []
+    with pytest.raises(asyncio.CancelledError):
+        await service._get_relevant_urls(
+            ["topic", "topic update"], {}, request, 1,
+            mode="news", discovery_sink=sink,
+        )
+    assert [row["url"] for row in sink] == ["https://one.example/item"]
+    assert sink[0]["evidence_level"] == "search_snippet"
+
 
 def test_explicit_top_level_service_options_remain_compatible():
     request = InternetSearchRequest.from_payload(

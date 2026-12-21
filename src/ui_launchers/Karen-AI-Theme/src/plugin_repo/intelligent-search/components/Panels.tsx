@@ -143,7 +143,7 @@ export function ResultsPanel({ response }: PanelProps) {
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0 flex-1 space-y-1">
                   <p className="text-xs text-muted-foreground">{source.domain || domainFromUrl(source.url)}</p>
-                  {source.publishedDate && <p className="text-xs text-muted-foreground">Published: {source.publishedDate}</p>}
+                  {source.publishedDate && <p className="text-xs text-muted-foreground">Reported publication date: {source.publishedDate}</p>}
                   <h3 className="text-base font-semibold leading-6">{source.title || 'Untitled source'}</h3>
                 </div>
                 <span className="rounded-full bg-muted px-3 py-1 text-xs text-muted-foreground">
