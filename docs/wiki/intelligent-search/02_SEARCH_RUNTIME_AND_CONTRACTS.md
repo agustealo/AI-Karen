@@ -66,7 +66,7 @@ In canonical `_build_sources`, `article_complete`, `article_preview`, `article_c
 
 The seven executable handler classes are `GeneralHandler`, `NewsHandler`, `DocsHandler`, `DeepResearchHandler`, `StructuredExtractHandler`, `WeatherHandler` and `StockMarketHandler`. `auto` is UI/runtime routing behavior, not a distinct eighth handler.
 
-**Source discrepancy to resolve:** The plugin manifest still declares default mode `general` while the consumer hook initializes mode `auto`. Verify which explicit/implicit decision actually reaches CORTEX, the plugin and InternetCapabilityService. Do not add another keyword or LLM router.
+**KIS-01 source candidate:** The Search workspace and acquisition service delegate mode selection to `CORTEX.resolve_search_mode`. Explicit supported modes are preserved; automatic requests use the canonical capability decision, then bounded retrieval-strategy hints for strong News, Docs, Deep Research and Market News intent. General is the default eligible public-search mode; Structured Extract remains explicit. Invalid modes, explicit no-web constraints, and automatic requests for non-search capabilities or private resources stop before acquisition. The manifest default and legacy planner classifier are removed. This is deterministic routing, not qualified semantic planning, model synthesis, or proof of live provider availability.
 
 ## 3. Search execution phases
 

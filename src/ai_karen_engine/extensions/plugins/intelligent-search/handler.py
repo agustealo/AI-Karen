@@ -5,7 +5,7 @@ from ai_karen_engine.services.tooling.internet_capability_service import (
     InternetCapabilityService,
     InternetExecutionContext,
 )
-from ai_karen_engine.core.cortex.routing_intents import resolve_capability_decision
+from ai_karen_engine.core.cortex.routing_intents import resolve_search_mode
 from ai_karen_engine.extensions.contracts import ExtensionExecutionContext
 from ai_karen_engine.core.runtime.contracts import ExecutionContext
 from ai_karen_engine.services.database.repositories.repository_factory import (
@@ -50,7 +50,6 @@ class WebSearchDispatcher(ExtensionBase):
     def __init__(self, manifest: Any, context: ExtensionContext):
         super().__init__(manifest, context)
         self._handlers: Dict[str, Any] = {}
-        self._default_mode = "general"
         self._internet_service: InternetCapabilityService | None = None
 
     async def initialize(self) -> None:
@@ -61,12 +60,10 @@ class WebSearchDispatcher(ExtensionBase):
                     self.manifest, "name", self.__class__.__name__
                 ),
                 "available_modes": list(MODE_HANDLER_MAP.keys()),
-                "default_mode": self._default_mode,
             },
         )
 
         try:
-            self._default_mode = self._read_manifest_setting("default_mode") or "general"
             # Search provider defaults/configuration are owned by the canonical
             # search registry plus central runtime config. Do not create a
             # second provider-config authority from legacy manifest metadata.
@@ -176,7 +173,9 @@ class WebSearchDispatcher(ExtensionBase):
             return {
                 "success": False,
                 "can_execute": False,
-                "error": f"Unknown mode: {mode}",
+                "status": "error",
+                "error": "Search mode is unsupported or the request is not eligible for public search.",
+                "reason": "Choose a supported search mode and a public search query.",
                 "plugin_id": self._get_manifest_id(),
                 "mode": mode,
                 "query": query,
@@ -333,7 +332,7 @@ class WebSearchDispatcher(ExtensionBase):
         return result
 
     @staticmethod
-    def _effective_mode_query(query: Any, mode: str, context: Dict[str, Any]) -> str:
+    def _effective_mode_query(query: Any, mode: str | None, context: Dict[str, Any]) -> str:
         """Derive only missing queries from explicitly selected mode fields.
 
         Never synthesize market prices or source data. The same effective query
@@ -356,49 +355,18 @@ class WebSearchDispatcher(ExtensionBase):
 
         return ""
 
-    def _resolve_mode(self, params: Dict[str, Any]) -> str:
+    def _resolve_mode(self, params: Dict[str, Any]) -> str | None:
         mode = params.get("mode")
+        # An explicit top-level selection wins. Context mode is retained for
+        # existing callers that omit the top-level selection.
+        if mode is None or (isinstance(mode, str) and mode.strip().lower() == "auto"):
+            context = params.get("context")
+            if isinstance(context, dict) and context.get("mode") is not None:
+                mode = context["mode"]
+        query = params.get("query")
+        return resolve_search_mode(query if isinstance(query, str) else "", mode)
 
-        if mode == "auto":
-            mode = None
-
-        if mode is not None:
-            # Explicit selection is a request contract, not a hint. Reject
-            # unsupported modes rather than silently executing General search.
-            return (
-                mode.strip().lower().replace("-", "_")
-                if isinstance(mode, str) and mode.strip()
-                else "invalid_explicit_mode"
-            )
-
-        if "context" in params and isinstance(params["context"], dict):
-            context_mode = params["context"].get("mode")
-            if context_mode == "auto":
-                context_mode = None
-            if context_mode is not None:
-                return (
-                    context_mode.strip().lower().replace("-", "_")
-                    if isinstance(context_mode, str) and context_mode.strip()
-                    else "invalid_explicit_mode"
-                )
-
-        # With no explicit user-selected mode, reuse CORTEX's canonical
-        # capability decision rather than a second plugin keyword classifier.
-        # Only modes this plugin can execute are translated here. Other
-        # capabilities remain under their own runtime execution authority.
-        decision = resolve_capability_decision(str(params.get("query") or ""))
-        if decision.intent == "search.weather":
-            return "weather"
-
-        manifest_default = self._read_manifest_setting("default_mode")
-        if manifest_default:
-            normalized = manifest_default.lower().replace("-", "_")
-            if normalized in MODE_HANDLER_MAP:
-                return normalized
-
-        return self._default_mode
-
-    def _get_handler(self, mode: str):
+    def _get_handler(self, mode: str | None):
         # Handlers are pre-initialized in initialize()
         if mode not in MODE_HANDLER_MAP:
             return None
