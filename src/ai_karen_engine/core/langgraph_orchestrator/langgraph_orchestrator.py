@@ -355,12 +355,16 @@ class LangGraphOrchestrator:
         """Build the orchestration graph with all nodes and edges"""
         workflow = StateGraph(LangGraphOrchestrationState)
 
-        # Add nodes using extracted components
-        def _auth_gate_node(state: LangGraphOrchestrationState) -> Any:
-            return auth_gate_node(state, auth_service=self._auth_service)
+        # Add nodes using extracted components. Every extracted node is an
+        # async callable; LangGraph awaits async node functions itself, so the
+        # wrappers must be async and await the underlying node. A sync wrapper
+        # that returns the coroutine makes the graph observe a coroutine object
+        # and fail with INVALID_GRAPH_NODE_RETURN_VALUE.
+        async def _auth_gate_node(state: LangGraphOrchestrationState) -> Any:
+            return await auth_gate_node(state, auth_service=self._auth_service)
 
-        def _safety_gate_node(state: LangGraphOrchestrationState) -> Any:
-            return safety_gate_node(state, profile_manager=self._profile_manager)
+        async def _safety_gate_node(state: LangGraphOrchestrationState) -> Any:
+            return await safety_gate_node(state, profile_manager=self._profile_manager)
 
         async def _memory_fetch_node(state: LangGraphOrchestrationState) -> Any:
             memory_recall = await self._resolve_memory_recall()
@@ -372,23 +376,23 @@ class LangGraphOrchestrator:
                 profile_service=self._profile_service,
             )
 
-        def _intent_detect_node(state: LangGraphOrchestrationState) -> Any:
-            return intent_detect_node(state)
+        async def _intent_detect_node(state: LangGraphOrchestrationState) -> Any:
+            return await intent_detect_node(state)
 
-        def _router_select_node(state: LangGraphOrchestrationState) -> Any:
-            return router_select_node(
+        async def _router_select_node(state: LangGraphOrchestrationState) -> Any:
+            return await router_select_node(
                 state,
                 profile_manager=self._profile_manager,
             )
 
-        def _reasoning_node(state: LangGraphOrchestrationState) -> Any:
-            return reasoning_node(state)
+        async def _reasoning_node(state: LangGraphOrchestrationState) -> Any:
+            return await reasoning_node(state)
 
-        def _tool_exec_node(state: LangGraphOrchestrationState) -> Any:
-            return tool_exec_node(state, tool_service=self._tool_service)
+        async def _tool_exec_node(state: LangGraphOrchestrationState) -> Any:
+            return await tool_exec_node(state, tool_service=self._tool_service)
 
-        def _response_synth_node(state: LangGraphOrchestrationState) -> Any:
-            return response_synth_node(state)
+        async def _response_synth_node(state: LangGraphOrchestrationState) -> Any:
+            return await response_synth_node(state)
 
         workflow.add_node("auth_gate", _auth_gate_node)
         workflow.add_node("safety_gate", _safety_gate_node)
