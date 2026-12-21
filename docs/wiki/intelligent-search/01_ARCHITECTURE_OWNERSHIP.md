@@ -90,3 +90,16 @@ Before any change, document:
 8. What exact-head backend, frontend, integration and release tests prove it?
 
 **Stop condition:** If the intended feature requires an additional graph truth store or unscoped memory route, redesign within the existing owner before implementation.
+
+
+## KIS-02A article authority parity
+
+The standalone extension and the governed `WebSearchTool` both resolve the
+existing runtime SearchArticleService through the repository factory. The tool
+resolves it lazily after its existing runtime scope, execution-gate and meter
+checks. Discovery does not initialize article persistence on denied tool calls.
+If storage is unavailable, acquisition may provide inline evidence; no article
+ID is invented. The runtime's existing source revision and owner checks still
+govern model-visible stored article reads. This change is dependency wiring
+only. Durable live readback, article persistence failure reporting, and advanced
+mode synthesis remain separate acceptance work.
