@@ -98,6 +98,30 @@ class PersonalPlannerService:
             due_range=(start, end),
         )
 
+    _OPEN_STATUSES = ["todo", "in_progress"]
+
+    async def list_overdue(self, *, user: UserData, timezone: str,
+                           limit: int = 5) -> list[PersonalCommitment]:
+        """Bounded open commitments whose due time precedes today's local start."""
+        identity = PlannerPrincipal.from_authenticated_user(user)
+        _authorize(user, Permission.PLANNER_READ)
+        today = datetime.now(ZoneInfo(timezone)).date()
+        start, _end = self.local_day_window(timezone, today)
+        return await self._repository.list_owned(
+            tenant_id=identity.tenant_id, owner_id=identity.owner_id,
+            limit=limit, due_before=start, statuses=list(self._OPEN_STATUSES),
+        )
+
+    async def list_undated(self, *, user: UserData,
+                           limit: int = 5) -> list[PersonalCommitment]:
+        """Bounded open commitments without any due time ("Unscheduled")."""
+        identity = PlannerPrincipal.from_authenticated_user(user)
+        _authorize(user, Permission.PLANNER_READ)
+        return await self._repository.list_owned(
+            tenant_id=identity.tenant_id, owner_id=identity.owner_id,
+            limit=limit, undated=True, statuses=list(self._OPEN_STATUSES),
+        )
+
     async def list_presentation(
         self, *, user: UserData, correlation_id: str, limit: int = 20,
         today_timezone: str | None = None,

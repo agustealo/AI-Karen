@@ -40,24 +40,57 @@ def _fingerprint(operation: str, fields: dict[str, object]) -> str:
 
 class PersonalPlannerRepository:
     async def list_owned(self, *, tenant_id: UUID, owner_id: UUID, limit: int = 20,
-                         due_range: tuple[datetime, datetime] | None = None) -> list[PersonalCommitment]:
+                         due_range: tuple[datetime, datetime] | None = None,
+                         due_before: datetime | None = None,
+                         undated: bool = False,
+                         statuses: list[str] | None = None) -> list[PersonalCommitment]:
         """Read bounded canonical commitments, never across ownership scopes."""
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 20:
             raise ValueError("Planner read limit must be between 1 and 20")
         # Validate the window before touching storage so callers always get a
         # deterministic contract error, never an empty-looking result.
+        predicates = sum(
+            1 for item in (due_range, due_before) if item is not None
+        ) + (1 if undated else 0)
+        if predicates > 1:
+            raise ValueError("Planner due predicates are mutually exclusive")
+        known_statuses = {"todo", "in_progress", "completed", "cancelled"}
+        normalized_statuses: list[str] = []
+        if statuses is not None:
+            normalized_statuses = [str(item).strip() for item in statuses]
+            if (
+                not normalized_statuses
+                or len(set(normalized_statuses)) != len(normalized_statuses)
+                or not set(normalized_statuses) <= known_statuses
+            ):
+                raise ValueError("Invalid planner status filter")
         params = {"tenant": tenant_id, "owner": owner_id, "limit": limit}
-        date_filter = ""
+        clauses: list[str] = []
         if due_range:
             start, end = due_range
             if start.utcoffset() is None or end.utcoffset() is None or start >= end:
                 raise ValueError("Invalid planner date range")
-            date_filter = " AND due_at >= :start AND due_at < :end"
+            clauses.append("AND due_at >= :start AND due_at < :end")
             params.update(start=start, end=end)
+        if due_before is not None:
+            if due_before.utcoffset() is None:
+                raise ValueError("Invalid planner date range")
+            clauses.append("AND due_at < :before")
+            params.update(before=due_before)
+        if undated:
+            clauses.append("AND due_at IS NULL")
+        if normalized_statuses:
+            names = []
+            for index, status in enumerate(normalized_statuses):
+                key = f"status_{index}"
+                names.append(f":{key}")
+                params[key] = status
+            clauses.append(f"AND status IN ({', '.join(names)})")
+        where_extra = (" " + " ".join(clauses)) if clauses else ""
         async with async_transaction_scope(str(tenant_id)) as session:
             result = await session.execute(
                 text(f"""SELECT {_COLUMNS} FROM public.personal_planner_commitments
-                            WHERE tenant_id=:tenant AND owner_id=:owner {date_filter}
+                            WHERE tenant_id=:tenant AND owner_id=:owner {where_extra}
                             ORDER BY updated_at DESC, id DESC LIMIT :limit"""),
                 params,
             )

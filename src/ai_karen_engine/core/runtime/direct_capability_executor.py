@@ -2626,13 +2626,23 @@ class DirectCapabilityExecutor:
                         handled=True, text="Planner read budget exhausted.",
                         error="execution_budget_exhausted", degraded=True,
                     )
+                service = PersonalPlannerService()
                 try:
-                    output = await PersonalPlannerService().list_presentation(
+                    output = await service.list_presentation(
                         user=principal,
                         correlation_id=request.context.correlation_id,
                         limit=20,
                         today_timezone=zone_value or None,
                     )
+                    overdue_commitments = []
+                    undated_commitments = []
+                    if today:
+                        overdue_commitments = await service.list_overdue(
+                            user=principal, timezone=zone_value, limit=5,
+                        )
+                        undated_commitments = await service.list_undated(
+                            user=principal, limit=5,
+                        )
                 except ZoneInfoNotFoundError:
                     return DirectCapabilityResult(
                         handled=True,
@@ -2677,6 +2687,24 @@ class DirectCapabilityExecutor:
                         )
                 else:
                     text = f"No planner commitments are due today in {zone_value}."
+                sections = [text]
+                if overdue_commitments:
+                    shown = "; ".join(
+                        f"{str(item.title).strip()} (due {item.due_at.isoformat()})"
+                        for item in overdue_commitments if getattr(item, "due_at", None)
+                    )
+                    if shown:
+                        more = " There may be more." if len(overdue_commitments) >= 5 else ""
+                        sections.append(f"Overdue: {shown}.{more}")
+                if undated_commitments:
+                    shown = "; ".join(
+                        str(item.title).strip() for item in undated_commitments
+                        if str(item.title).strip()
+                    )
+                    if shown:
+                        more = " There may be more." if len(undated_commitments) >= 5 else ""
+                        sections.append(f"Unscheduled: {shown}.{more}")
+                text = " ".join(sections)
             else:
                 text = (
                     f"Showing the first {len(tasks)} planner commitments; there may be more."
@@ -2691,6 +2719,17 @@ class DirectCapabilityExecutor:
                     "presentation": output.get("presentation"),
                     "empty": output.get("empty", False),
                     "truncated": truncated,
+                    "overdue": [
+                        {"id": str(item.id), "title": str(item.title),
+                         "due_at": item.due_at.isoformat() if getattr(item, "due_at", None) else None}
+                        for item in (overdue_commitments if today else [])
+                    ],
+                    "unscheduled": [
+                        {"id": str(item.id), "title": str(item.title)}
+                        for item in (undated_commitments if today else [])
+                    ],
+                    "overdue_truncated": today and len(overdue_commitments) >= 5,
+                    "unscheduled_truncated": today and len(undated_commitments) >= 5,
                 },
                 attempts=[{"type": "planner", "id": "planner.read", "status": "success"}],
                 latency_ms=(time.perf_counter() - started_at) * 1000.0,

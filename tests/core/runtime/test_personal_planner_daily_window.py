@@ -276,9 +276,11 @@ async def test_storage_failure_is_unavailable_not_empty(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_empty_day_reports_no_commitments(monkeypatch):
-    service = SimpleNamespace(list_presentation=AsyncMock(
-        return_value={"presentation": None, "empty": True},
-    ))
+    service = SimpleNamespace(
+        list_presentation=AsyncMock(return_value={"presentation": None, "empty": True}),
+        list_overdue=AsyncMock(return_value=[]),
+        list_undated=AsyncMock(return_value=[]),
+    )
     result = await _execute(monkeypatch, _planner_request(), service)
     assert result.success
     assert result.text == "No planner commitments are due today in UTC."
@@ -287,9 +289,13 @@ async def test_empty_day_reports_no_commitments(monkeypatch):
 @pytest.mark.asyncio
 async def test_twenty_item_limit_is_disclosed(monkeypatch):
     tasks = [{"id": f"id-{i}", "title": f"Task {i}", "status": "todo"} for i in range(20)]
-    service = SimpleNamespace(list_presentation=AsyncMock(return_value={
-        "presentation": {"data": {"tasks": tasks}}, "empty": False,
-    }))
+    service = SimpleNamespace(
+        list_presentation=AsyncMock(return_value={
+            "presentation": {"data": {"tasks": tasks}}, "empty": False,
+        }),
+        list_overdue=AsyncMock(return_value=[]),
+        list_undated=AsyncMock(return_value=[]),
+    )
     result = await _execute(monkeypatch, _planner_request(), service)
     assert result.success
     assert result.text.startswith("Showing the first 20 planner commitments due today in UTC")

@@ -1343,15 +1343,17 @@ class ChatRuntime:
                     user_id=ctx.user_id,
                     attribute="current_location",
                 ) if decision.intent == "search.weather" else None
-                resolved_timezone = (
-                    RuntimeEvidenceResolver.authorized_semantic_value(
-                        decision.cognitive_context,
-                        tenant_id=ctx.tenant_id,
-                        user_id=ctx.user_id,
-                        attribute="timezone",
+                resolved_timezone = None
+                if decision.intent in {"time.current", "planner.read"}:
+                    resolved_timezone = (
+                        RuntimeEvidenceResolver.authorized_semantic_value(
+                            decision.cognitive_context,
+                            tenant_id=ctx.tenant_id,
+                            user_id=ctx.user_id,
+                            attribute="timezone",
+                        )
+                        or await self._declared_timezone_preference(ctx)
                     )
-                    if decision.intent in {"time.current", "planner.read"} else None
-                )
                 direct_result = (
                     await self._execute_personal_planner_mutation(request, decision, plan, meter)
                     if decision.intent in {"planner.create", "planner.update"}
@@ -5388,6 +5390,25 @@ class ChatRuntime:
             "timezone_source": "user_selected",
         }
 
+    @staticmethod
+    async def _declared_timezone_preference(ctx) -> str | None:
+        """User-declared timezone preference from the canonical profile owner.
+
+        Only an explicit, validated IANA declaration projected from the user's
+        own statement resolves here. Failures stay silent so the clarification
+        fallback remains the honest outcome.
+        """
+        try:
+            from ai_karen_engine.platform.personalization.repository import (
+                PostgresPersonalizationRepository,
+            )
+
+            return await PostgresPersonalizationRepository().declared_timezone(
+                str(ctx.user_id), str(ctx.tenant_id),
+            )
+        except Exception:
+            return None
+
     async def _decide(self, request: ChatExecutionRequest) -> ExecutionDecision:
         if request.model_connection_scope == "personal" and (
             self._attachment_restriction_required(request)
@@ -6483,16 +6504,17 @@ class ChatRuntime:
             if decision.intent == "search.weather"
             else None
         )
-        resolved_timezone = (
-            RuntimeEvidenceResolver.authorized_semantic_value(
-                decision.cognitive_context,
-                tenant_id=request.context.tenant_id,
-                user_id=request.context.user_id,
-                attribute="timezone",
+        resolved_timezone = None
+        if decision.intent in {"time.current", "planner.read"}:
+            resolved_timezone = (
+                RuntimeEvidenceResolver.authorized_semantic_value(
+                    decision.cognitive_context,
+                    tenant_id=request.context.tenant_id,
+                    user_id=request.context.user_id,
+                    attribute="timezone",
+                )
+                or await self._declared_timezone_preference(request.context)
             )
-            if decision.intent in {"time.current", "planner.read"}
-            else None
-        )
         result = (
             await self._execute_personal_planner_mutation(request, decision, plan, meter)
             if decision.intent in {"planner.create", "planner.update"}
