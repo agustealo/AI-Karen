@@ -151,7 +151,12 @@ async def execute_task_definition(
             "task_type": str(task.get("taskType") or "saved_task"),
             "primary_agent": str(task.get("primaryAgent") or ""),
             "requested_agents": requested_agents,
-            "agent_delegation": bool(requested_agents),
+            # A requested agent is advisory, never a delegation grant:
+            # RuntimePolicy only authorizes agents through verified authority,
+            # and no delegated-execution authority is qualified yet. The saved
+            # task therefore runs on the canonical single-agent graph; the
+            # declared agent stays in the prompt contract for attribution.
+            "agent_delegation": False,
             "force_graph": bool(requested_agents),
             "prompt_contract": TASK_EXECUTION_PROMPT_VERSION,
         },

@@ -81,7 +81,9 @@ async def test_task_execution_delegates_to_chat_runtime_with_trusted_identity(mo
         "research-agent",
         "verification-agent",
     ]
-    assert request.metadata["agent_delegation"] is True
+    # Advisory declaration only: RuntimePolicy never grants agents without
+    # verified delegation authority, so the task runs on the single-agent graph.
+    assert request.metadata["agent_delegation"] is False
     assert request.metadata["force_graph"] is True
     assert "Find the April invoice" in request.messages[0]["content"]
 
