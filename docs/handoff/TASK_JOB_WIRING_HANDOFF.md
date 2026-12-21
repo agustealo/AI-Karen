@@ -1,8 +1,65 @@
 # Task and Job Wiring Handoff
 
-**Audit revision:** `main@22bbff512cc8d32cacedb6a77b3fff491e08cf18`  
-**Audit date:** 2026-12-19  
+**Audit revision:** `main@357c9d7dd29108c4769c5f26a78141aadbab9dd7`
+**Audit date:** 2026-12-21
 **Release status:** `PRODUCTION_HOLD=true`
+
+## Current live-main baseline — 2026-12-21
+
+This document retains the historical audit below, but the authoritative current
+baseline is `main@357c9d7dd29108c4769c5f26a78141aadbab9dd7`.
+
+- **#1618** (`ea86458a...`) wires Jobs UI selections to owner/tenant-scoped
+  saved Task Definition references; placeholder agent/name values are not an
+  execution authority.
+- **#1622** (`8cba48c...`) gates sequence advancement on saved-task verification
+  and rejects unattended human-review tasks.
+- **#1623** (`dd20e543...`) adds explicit, owner-scoped PostgreSQL recovery for
+  legacy inline sequence rows. Recovery is a quiesced, reviewed maintenance
+  operation; it does not infer identity, mutate rows automatically, or start
+  execution. Unresolved rows fail admission with a typed 409 before claim,
+  idempotency consumption, history reset or execution.
+- **#1624** (`357c9d7...`) repairs the orchestration runtime wiring: LangGraph
+  wrappers await extracted async nodes, and the safety gate uses the canonical
+  `ContentSafetyChecker` instead of the unavailable DistilBERT compatibility
+  path. Exact-head CI and independent review passed for this slice.
+
+### Verified on the current slices
+
+| Surface | Evidence | Status |
+|---|---|---|
+| Task Definition -> Job reference persistence | #1618 source/contract gates | Proven at source/CI level |
+| Owner/tenant authorization and unresolved-reference fencing | #1623 exact-head gates, including live PostgreSQL proof | Proven at source/CI level |
+| Orchestrated async graph and canonical safety wiring | #1624 exact-head gates; local focused suite `81 passed` | Proven at source/CI level |
+| Post-merge main quality and first-boot | #1623 post-merge Main Quality passed; #1624 exact-head Main Quality and First-Boot passed | CI-proven; post-merge smoke still tracked separately |
+| Jobs UI -> authenticated consumer journey | No provisioned signed-in browser run in this audit | Open |
+| Chat -> multi-step Job composition | No governed capability currently creates multi-step Jobs | Open/product decision required |
+| Medusa admission and workflow-generation execution | #1624 explicitly stops before this blocker | Open/next engineering slice |
+
+### Required next handoff
+
+1. Reproduce the first real saved-task/job execution with a provisioned,
+   authenticated local stack and capture the canonical runtime receipt. The
+   next expected failure is at Agent Medusa admission / workflow generation;
+   trace the exact `RuntimePolicy` plan, tenant/user/session identity,
+   correlation ID and specialist eligibility rather than weakening the gate.
+2. Once that path is green, run the signed-in Jobs UI matrix: create a job with
+   two saved tasks, read it back, execute it manually, verify ordered receipts,
+   fail at task 1, interrupt/cancel, resume/recover, and confirm no duplicate
+   claim or advancement. Repeat signed-out and cross-account denial cases.
+3. Test the governed chat surface separately. Standalone task creation and
+   recurring daily-task scheduling are supported paths; multi-step chat
+   sequence authoring is not. Either implement it through `JobService` with
+   confirmation/receipt contracts or explicitly exclude it from V1. Do not
+   synthesize a Job from chat text outside the canonical authority.
+4. Keep legacy recovery administrator-only: backup, quiescence, reviewed
+   zero-based mapping, dry-run revision, apply revision, archival verification
+   and post-restart readback are required. Recovery is not execution proof.
+
+Do not mark task/job wiring consumer-ready until the browser matrix, Medusa
+admission, cross-account isolation, replay/idempotency, failure/cancellation,
+interruption recovery and chat product decision have evidence. Keep
+`PRODUCTION_HOLD=true`.
 
 ## Live-main progress — 2026-12-20
 
