@@ -65,6 +65,9 @@ def test_timezone_question_maps_to_attribute():
 @pytest.mark.asyncio
 async def test_declared_timezone_preference_reads_profile_owner(monkeypatch):
     import ai_karen_engine.platform.personalization.repository as personalization_module
+    from ai_karen_engine.core.runtime.chat_runtime import (
+        _declared_timezone_preference,
+    )
 
     class FakeRepository:
         async def declared_timezone(self, user_id, tenant_id):
@@ -76,12 +79,15 @@ async def test_declared_timezone_preference_reads_profile_owner(monkeypatch):
         personalization_module, "PostgresPersonalizationRepository", FakeRepository,
     )
     ctx = SimpleNamespace(user_id="user-a", tenant_id="tenant-a")
-    assert await ChatRuntime._declared_timezone_preference(ctx) == "America/New_York"
+    assert await _declared_timezone_preference(ctx) == "America/New_York"
 
 
 @pytest.mark.asyncio
 async def test_declared_timezone_preference_fails_silent(monkeypatch):
     import ai_karen_engine.platform.personalization.repository as personalization_module
+    from ai_karen_engine.core.runtime.chat_runtime import (
+        _declared_timezone_preference,
+    )
 
     class ExplodingRepository:
         async def declared_timezone(self, user_id, tenant_id):
@@ -91,7 +97,7 @@ async def test_declared_timezone_preference_fails_silent(monkeypatch):
         personalization_module, "PostgresPersonalizationRepository", ExplodingRepository,
     )
     ctx = SimpleNamespace(user_id="user-a", tenant_id="tenant-a")
-    assert await ChatRuntime._declared_timezone_preference(ctx) is None
+    assert await _declared_timezone_preference(ctx) is None
 
 
 # ---------------------------------------------------------------------------

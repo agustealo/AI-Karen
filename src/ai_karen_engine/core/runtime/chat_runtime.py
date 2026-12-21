@@ -165,6 +165,25 @@ def _stream_fallback_allowed(emitted_text: str) -> bool:
     return not emitted_text
 
 
+async def _declared_timezone_preference(ctx) -> Optional[str]:
+    """User-declared timezone preference from the canonical profile owner.
+
+    Only an explicit, validated IANA declaration projected from the user's own
+    statement resolves here. Failures stay silent so the clarification
+    fallback remains the honest outcome.
+    """
+    try:
+        from ai_karen_engine.platform.personalization.repository import (
+            PostgresPersonalizationRepository,
+        )
+
+        return await PostgresPersonalizationRepository().declared_timezone(
+            str(ctx.user_id), str(ctx.tenant_id),
+        )
+    except Exception:
+        return None
+
+
 def _resolve_premise_judgment(
     binding: PremiseAssessmentInput,
     proposal: Optional[PremiseAssessmentProposal],
@@ -1352,7 +1371,7 @@ class ChatRuntime:
                             user_id=ctx.user_id,
                             attribute="timezone",
                         )
-                        or await self._declared_timezone_preference(ctx)
+                        or await _declared_timezone_preference(ctx)
                     )
                 direct_result = (
                     await self._execute_personal_planner_mutation(request, decision, plan, meter)
@@ -5390,25 +5409,6 @@ class ChatRuntime:
             "timezone_source": "user_selected",
         }
 
-    @staticmethod
-    async def _declared_timezone_preference(ctx) -> str | None:
-        """User-declared timezone preference from the canonical profile owner.
-
-        Only an explicit, validated IANA declaration projected from the user's
-        own statement resolves here. Failures stay silent so the clarification
-        fallback remains the honest outcome.
-        """
-        try:
-            from ai_karen_engine.platform.personalization.repository import (
-                PostgresPersonalizationRepository,
-            )
-
-            return await PostgresPersonalizationRepository().declared_timezone(
-                str(ctx.user_id), str(ctx.tenant_id),
-            )
-        except Exception:
-            return None
-
     async def _decide(self, request: ChatExecutionRequest) -> ExecutionDecision:
         if request.model_connection_scope == "personal" and (
             self._attachment_restriction_required(request)
@@ -6513,7 +6513,7 @@ class ChatRuntime:
                     user_id=request.context.user_id,
                     attribute="timezone",
                 )
-                or await self._declared_timezone_preference(request.context)
+                or await _declared_timezone_preference(request.context)
             )
         result = (
             await self._execute_personal_planner_mutation(request, decision, plan, meter)
