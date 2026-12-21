@@ -2597,6 +2597,7 @@ class DirectCapabilityExecutor:
         if decision.intent == "planner.read":
             from ai_karen_engine.server.config import settings
             from ai_karen_engine.services.personal_planner import PersonalPlannerService
+            from ai_karen_engine.core.runtime.location_context import resolve_location
 
             started_at = time.perf_counter()
             if not settings.enable_personal_planner_read_api:
@@ -2611,27 +2612,125 @@ class DirectCapabilityExecutor:
                 )
             try:
                 principal = request.context.require_authenticated_user()
+                query = self._latest_user_text(request)
+                today = bool(re.search(r"\btoday\b", query, re.IGNORECASE))
+                zone = resolve_location(request.metadata, resolved_context, kind="time") if today else None
+                if today and zone is None:
+                    return DirectCapabilityResult(
+                        handled=True, text="What timezone should I use to check today's planner?",
+                        error="planner_timezone_required", degraded=True,
+                    )
+                zone_value = zone.value if zone is not None else ""
                 if not await meter.consume_tool_call():
                     return DirectCapabilityResult(
                         handled=True, text="Planner read budget exhausted.",
                         error="execution_budget_exhausted", degraded=True,
                     )
-                output = await PersonalPlannerService().list_presentation(
-                    user=principal,
-                    correlation_id=request.context.correlation_id,
-                    limit=20,
-                )
-            except (PermissionError, ValueError) as exc:
+                service = PersonalPlannerService()
+                try:
+                    output = await service.list_presentation(
+                        user=principal,
+                        correlation_id=request.context.correlation_id,
+                        limit=20,
+                        today_timezone=zone_value or None,
+                    )
+                    overdue_commitments = []
+                    undated_commitments = []
+                    if today:
+                        overdue_commitments = await service.list_overdue(
+                            user=principal, timezone=zone_value, limit=5,
+                        )
+                        undated_commitments = await service.list_undated(
+                            user=principal, limit=5,
+                        )
+                except ZoneInfoNotFoundError:
+                    return DirectCapabilityResult(
+                        handled=True,
+                        text=(
+                            f"I couldn't use \"{zone_value}\" as a timezone. "
+                            "Which IANA timezone should I use, for example America/New_York?"
+                        ),
+                        error="planner_timezone_invalid", degraded=True,
+                    )
+                except Exception as exc:
+                    # Storage failures must surface as unavailable, never as an
+                    # empty planner. Cancellation keeps propagating.
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
+                    return DirectCapabilityResult(
+                        handled=True, text="Planner storage is unavailable right now.",
+                        error=f"planner_storage_unavailable:{type(exc).__name__}", degraded=True,
+                    )
+            except (PermissionError, ValueError, ZoneInfoNotFoundError) as exc:
                 return DirectCapabilityResult(
                     handled=True, text="Planner access unavailable.",
                     error=type(exc).__name__, degraded=True,
                 )
             tasks = (output.get("presentation") or {}).get("data", {}).get("tasks", [])
+            truncated = len(tasks) >= 20
+            if today:
+                if tasks:
+                    if truncated:
+                        text = (
+                            f"Showing the first {len(tasks)} planner commitments due today in "
+                            f"{zone_value}; there may be more."
+                        )
+                    else:
+                        titles = "; ".join(
+                            str(task.get("title") or "").strip()
+                            for task in tasks[:5] if str(task.get("title") or "").strip()
+                        )
+                        text = (
+                            f"Found {len(tasks)} planner commitments due today in {zone_value}: {titles}."
+                            if titles else
+                            f"Found {len(tasks)} planner commitments due today in {zone_value}."
+                        )
+                else:
+                    text = f"No planner commitments are due today in {zone_value}."
+                sections = [text]
+                if overdue_commitments:
+                    shown = "; ".join(
+                        f"{str(item.title).strip()} (due {item.due_at.isoformat()})"
+                        for item in overdue_commitments if getattr(item, "due_at", None)
+                    )
+                    if shown:
+                        more = " There may be more." if len(overdue_commitments) >= 5 else ""
+                        sections.append(f"Overdue: {shown}.{more}")
+                if undated_commitments:
+                    shown = "; ".join(
+                        str(item.title).strip() for item in undated_commitments
+                        if str(item.title).strip()
+                    )
+                    if shown:
+                        more = " There may be more." if len(undated_commitments) >= 5 else ""
+                        sections.append(f"Unscheduled: {shown}.{more}")
+                text = " ".join(sections)
+            else:
+                text = (
+                    f"Showing the first {len(tasks)} planner commitments; there may be more."
+                    if truncated else
+                    (f"Found {len(tasks)} planner commitments." if tasks else "No planner commitments found.")
+                )
             return DirectCapabilityResult(
                 handled=True, success=True, source="planner",
                 source_id="planner.read",
-                text=(f"Found {len(tasks)} planner commitments." if tasks else "No planner commitments found."),
-                payload={"presentation": output.get("presentation"), "empty": output.get("empty", False)},
+                text=text,
+                payload={
+                    "presentation": output.get("presentation"),
+                    "empty": output.get("empty", False),
+                    "truncated": truncated,
+                    "overdue": [
+                        {"id": str(item.id), "title": str(item.title),
+                         "due_at": item.due_at.isoformat() if getattr(item, "due_at", None) else None}
+                        for item in (overdue_commitments if today else [])
+                    ],
+                    "unscheduled": [
+                        {"id": str(item.id), "title": str(item.title)}
+                        for item in (undated_commitments if today else [])
+                    ],
+                    "overdue_truncated": today and len(overdue_commitments) >= 5,
+                    "unscheduled_truncated": today and len(undated_commitments) >= 5,
+                },
                 attempts=[{"type": "planner", "id": "planner.read", "status": "success"}],
                 latency_ms=(time.perf_counter() - started_at) * 1000.0,
             )

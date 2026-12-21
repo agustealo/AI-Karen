@@ -71,7 +71,7 @@ export function ModeSpecificControls({ modeConfig, options, onOptionsChange, dis
         {renderInput('blockedDomains', 'Blocked Domains')}
 
         {/* News */}
-        {renderInput('timeRange', 'Time Range (e.g. 24h, 7d)')}
+        {renderInput('timeRange', 'Provider time window (24h, 7d, month, year)')}
         {renderInput('preferRecent', 'Prefer Recent', 'checkbox')}
 
         {/* Docs */}
@@ -83,9 +83,8 @@ export function ModeSpecificControls({ modeConfig, options, onOptionsChange, dis
         {renderInput('maxSubqueries', 'Max subqueries (1–5, bounded by host policy)', 'number')}
         
         {/* Structured Extract */}
-        {renderInput('schema', 'Target schema (JSON)')}
-        {renderInput('instruction', 'Extractive instruction (list or summary)')}
-        {visible.includes('schema') && <p className="text-xs text-muted-foreground">Deterministic extraction is available. Model-based extraction requires a separate authorized runtime capability.</p>}
+        {renderInput('schema', 'Named field patterns (JSON)', 'text', '{"fields":{"price":"USD ([0-9]+)"}}')}
+        {visible.includes('schema') && <p className="text-xs text-muted-foreground">Provide 1–12 fields with literal text, character classes and an optional single capture with terminal +. This is deterministic extraction, not a general JSON Schema or model instruction.</p>}
 
         {/* Weather */}
         {renderInput('location', 'Location')}

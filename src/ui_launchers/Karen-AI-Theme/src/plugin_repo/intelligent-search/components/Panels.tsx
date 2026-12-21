@@ -143,7 +143,7 @@ export function ResultsPanel({ response }: PanelProps) {
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0 flex-1 space-y-1">
                   <p className="text-xs text-muted-foreground">{source.domain || domainFromUrl(source.url)}</p>
-                  {source.publishedDate && <p className="text-xs text-muted-foreground">Published: {source.publishedDate}</p>}
+                  {source.publishedDate && <p className="text-xs text-muted-foreground">Reported publication date: {source.publishedDate}</p>}
                   <h3 className="text-base font-semibold leading-6">{source.title || 'Untitled source'}</h3>
                 </div>
                 <span className="rounded-full bg-muted px-3 py-1 text-xs text-muted-foreground">
@@ -426,7 +426,8 @@ export function ExtractedDataPanel({ response }: PanelProps) {
         <div className="mt-5 flex flex-wrap gap-3">
           <MetricPill label="Schema" value={response.mode || 'default'} />
           <MetricPill label="Payload Size" value={`${(JSON.stringify(copiedPayload).length / 1024).toFixed(1)} KB`} />
-          <MetricPill label="Status" value="Verified" />
+          <MetricPill label="Status" value={response.mode === 'structured_extract' && typeof response.extractedData?.status === 'string'
+            ? response.extractedData.status : response.diagnostics?.degraded ? 'Degraded' : response.status || 'Returned'} />
         </div>
       </div>
 

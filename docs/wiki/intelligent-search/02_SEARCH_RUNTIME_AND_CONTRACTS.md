@@ -60,7 +60,7 @@ In canonical `_build_sources`, `article_complete`, `article_preview`, `article_c
 | `news` | Recent reports | timeRange, preferRecent, domain filters | results, sources, extractedData, diagnostics |
 | `docs` | Technical docs | product, version, document type hints, max URLs, domain filters | results, sources, extractedData, diagnostics |
 | `deep_research` | Multi-source investigation | maxSubqueries, max URLs, domain filters, crawl | results, sources, extractedData, insights, diagnostics |
-| `structured_extract` | Structured information | schema, extractive instruction, max URLs, domain filters | results, sources, extractedData, diagnostics |
+| `structured_extract` | Structured information | named field patterns (JSON), max URLs, domain filters | results, sources, extractedData, diagnostics |
 | `weather` | Current observation and forecast | location | results, extractedData, diagnostics |
 | `stock_market` | Market context | ticker/company | results, sources, extractedData, diagnostics |
 

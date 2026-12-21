@@ -40,8 +40,8 @@ export const MODE_CONFIG: Record<SearchModeId, ModeConfigItem> = {
   },
   structured_extract: {
     label: 'Structured Extract',
-    description: 'Extract fields and structured results',
-    visibleControls: ['schema', 'instruction', 'maxUrls', 'allowedDomains', 'blockedDomains'],
+    description: 'Extract named fields from fetched pages with source evidence',
+    visibleControls: ['schema', 'maxUrls', 'allowedDomains', 'blockedDomains'],
     resultTabs: ['results', 'sources', 'extractedData', 'diagnostics'],
   },
   weather: {

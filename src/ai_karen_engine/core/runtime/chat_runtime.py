@@ -165,6 +165,25 @@ def _stream_fallback_allowed(emitted_text: str) -> bool:
     return not emitted_text
 
 
+async def _declared_timezone_preference(ctx) -> Optional[str]:
+    """User-declared timezone preference from the canonical profile owner.
+
+    Only an explicit, validated IANA declaration projected from the user's own
+    statement resolves here. Failures stay silent so the clarification
+    fallback remains the honest outcome.
+    """
+    try:
+        from ai_karen_engine.platform.personalization.repository import (
+            PostgresPersonalizationRepository,
+        )
+
+        return await PostgresPersonalizationRepository().declared_timezone(
+            str(ctx.user_id), str(ctx.tenant_id),
+        )
+    except Exception:
+        return None
+
+
 def _resolve_premise_judgment(
     binding: PremiseAssessmentInput,
     proposal: Optional[PremiseAssessmentProposal],
@@ -1344,15 +1363,17 @@ class ChatRuntime:
                     user_id=ctx.user_id,
                     attribute="current_location",
                 ) if decision.intent == "search.weather" else None
-                resolved_timezone = (
-                    RuntimeEvidenceResolver.authorized_semantic_value(
-                        decision.cognitive_context,
-                        tenant_id=ctx.tenant_id,
-                        user_id=ctx.user_id,
-                        attribute="timezone",
+                resolved_timezone = None
+                if decision.intent in {"time.current", "planner.read"}:
+                    resolved_timezone = (
+                        RuntimeEvidenceResolver.authorized_semantic_value(
+                            decision.cognitive_context,
+                            tenant_id=ctx.tenant_id,
+                            user_id=ctx.user_id,
+                            attribute="timezone",
+                        )
+                        or await _declared_timezone_preference(ctx)
                     )
-                    if decision.intent == "time.current" else None
-                )
                 direct_result = (
                     await self._execute_personal_planner_mutation(request, decision, plan, meter)
                     if decision.intent in {"planner.create", "planner.update"}
@@ -4507,6 +4528,7 @@ class ChatRuntime:
             request, canonical_history_verified=canonical_history_verified,
         ):
             self._resolve_pending_weather_followup(request)
+            self._resolve_pending_planner_timezone_followup(request)
 
     @staticmethod
     def _discard_untrusted_clarification_metadata(
@@ -5354,6 +5376,62 @@ class ChatRuntime:
             **dict(request.metadata or {}),
             "weather_followup_location": location,
             "weather_followup_resolved": True,
+        }
+
+    @staticmethod
+    def _resolve_pending_planner_timezone_followup(
+        request: ChatExecutionRequest,
+    ) -> None:
+        """Complete a pending planner-timezone question from this transcript.
+
+        Only an immediately preceding, explicit assistant clarification may
+        supply the timezone; the attended user's own reply is the recognized
+        ``user_selected`` provenance. Never inferred from device, profile, or
+        unrelated timezone mentions.
+        """
+        import re
+
+        messages = request.messages
+        if len(messages) < 3:
+            return
+        current = messages[-1]
+        previous = messages[-2]
+        if (
+            str(current.get("role", "")).lower() != "user"
+            or str(previous.get("role", "")).lower() != "assistant"
+        ):
+            return
+        if (
+            str(previous.get("content", "")).strip()
+            != "What timezone should I use to check today's planner?"
+        ):
+            return
+        timezone_value = " ".join(str(current.get("content", "")).split())
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_+\-/]{0,63}", timezone_value):
+            return
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            ZoneInfo(timezone_value)
+        except (ZoneInfoNotFoundError, ValueError):
+            return
+        # Require the preceding user turn to be an actual planner read.
+        preceding_user = next(
+            (str(msg.get("content", "")) for msg in reversed(messages[:-2])
+             if str(msg.get("role", "")).lower() == "user"),
+            "",
+        )
+        from ai_karen_engine.core.cortex.routing_intents import (
+            resolve_capability_decision,
+        )
+
+        if resolve_capability_decision(preceding_user).intent != "planner.read":
+            return
+        current["content"] = "What are we doing today, do I have anything planned?"
+        request.metadata = {
+            **dict(request.metadata or {}),
+            "timezone": timezone_value,
+            "timezone_source": "user_selected",
         }
 
     async def _decide(self, request: ChatExecutionRequest) -> ExecutionDecision:
@@ -6451,16 +6529,17 @@ class ChatRuntime:
             if decision.intent == "search.weather"
             else None
         )
-        resolved_timezone = (
-            RuntimeEvidenceResolver.authorized_semantic_value(
-                decision.cognitive_context,
-                tenant_id=request.context.tenant_id,
-                user_id=request.context.user_id,
-                attribute="timezone",
+        resolved_timezone = None
+        if decision.intent in {"time.current", "planner.read"}:
+            resolved_timezone = (
+                RuntimeEvidenceResolver.authorized_semantic_value(
+                    decision.cognitive_context,
+                    tenant_id=request.context.tenant_id,
+                    user_id=request.context.user_id,
+                    attribute="timezone",
+                )
+                or await _declared_timezone_preference(request.context)
             )
-            if decision.intent == "time.current"
-            else None
-        )
         result = (
             await self._execute_personal_planner_mutation(request, decision, plan, meter)
             if decision.intent in {"planner.create", "planner.update"}

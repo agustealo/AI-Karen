@@ -47,6 +47,11 @@ _ATTRIBUTE_QUESTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("residence_location", (rf"where\s+{_GAP}do\s+i\s+{_GAP}live", rf"where\s+{_GAP}am\s+i\s+based")),
     ("work_location", (rf"where\s+{_GAP}do\s+i\s+{_GAP}work", rf"(?:what(?:\s+is|'s|s))\s+{_GAP}my\s+workplace")),
     ("current_location", (rf"where\s+{_GAP}am\s+i\s+(?:currently|right\s+now)",)),
+    ("timezone", (
+        r"what(?:'s|\s+is|\s+do\s+you\s+know\s+about)?\s+(?:my\s+)?time\s?zone",
+        r"what\s+time\s?zone\s+am\s+i\s+in",
+        r"which\s+time\s?zone\s+(?:am\s+i\s+in|do\s+i\s+use)",
+    )),
 )
 
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
@@ -251,3 +252,65 @@ async def test_authorized_planner_presentation_reads_committed_postgres_and_isol
                 DELETE FROM public.personal_planner_commitments
                 WHERE id=:id AND tenant_id=:tenant AND owner_id=:owner
             """), {"id": created.id, "tenant": tenant, "owner": owner})
+
+
+async def test_due_window_filters_before_limit_and_respects_local_day():
+    """A local-day read must return only in-window rows, bounded by the limit.
+
+    26 owned rows exist (25 due today, 1 just outside the window). The day
+    window read returns exactly the limit-sized page of in-window rows, and a
+    window containing no rows returns empty even though the owner has rows.
+    """
+    from ai_karen_engine.services.personal_planner import PersonalPlannerService
+    from zoneinfo import ZoneInfo
+
+    tenant, owner = _scope()
+    repo = PersonalPlannerRepository()
+    zone_name = "America/New_York"
+    today = datetime.now(ZoneInfo(zone_name)).date()
+    start, end = PersonalPlannerService.local_day_window(zone_name, today)
+    inside_due = start + timedelta(hours=12)
+    outside_due = start - timedelta(hours=1)
+    inserted = []
+    try:
+        async with async_transaction_scope(str(tenant)) as session:
+            for index in range(25):
+                rid = uuid4()
+                inserted.append(rid)
+                await session.execute(text("""
+                    INSERT INTO public.personal_planner_commitments
+                    (id, tenant_id, owner_id, title, timezone, due_at)
+                    VALUES (:id, :tenant, :owner, :title, :tz, :due)
+                """), {"id": rid, "tenant": tenant, "owner": owner,
+                       "title": f"Due today {index}", "tz": zone_name,
+                       "due": inside_due})
+            outside_id = uuid4()
+            inserted.append(outside_id)
+            await session.execute(text("""
+                INSERT INTO public.personal_planner_commitments
+                (id, tenant_id, owner_id, title, timezone, due_at)
+                VALUES (:id, :tenant, :owner, :title, :tz, :due)
+            """), {"id": outside_id, "tenant": tenant, "owner": owner,
+                   "title": "Outside window", "tz": zone_name,
+                   "due": outside_due})
+
+        page = await repo.list_owned(
+            tenant_id=tenant, owner_id=owner, limit=20, due_range=(start, end),
+        )
+        assert len(page) == 20
+        assert outside_id not in {row.id for row in page}
+
+        # Filtering happens before the limit: an empty window yields empty
+        # despite 26 owned rows existing.
+        early_start = start - timedelta(days=2)
+        early_end = start - timedelta(days=1)
+        assert await repo.list_owned(
+            tenant_id=tenant, owner_id=owner, due_range=(early_start, early_end),
+        ) == []
+    finally:
+        async with async_transaction_scope(str(tenant)) as session:
+            for rid in inserted:
+                await session.execute(text("""
+                    DELETE FROM public.personal_planner_commitments
+                    WHERE id=:id AND tenant_id=:tenant AND owner_id=:owner
+                """), {"id": rid, "tenant": tenant, "owner": owner})

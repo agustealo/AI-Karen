@@ -129,9 +129,30 @@ The three shipped clients display the actual returned mode and never retry a
 denied runtime request via the plugin. Explicit extraction, crawl and
 specialized mode controls remain on the existing governed plugin route.
 
-Dependency: #1628 canonical mode selection is included in the #1631 integration
-candidate; land and review #1628 first, then reconcile #1631 against new main.
-#1632 separately enforces discovery provider filter and recency contracts.
+Original dependency order: #1628 canonical mode selection and #1629 article
+authority were incorporated into #1631; #1632 implemented provider filter,
+research and extraction contracts separately. The consolidated candidate below
+now carries all four slices for joint review and exact-head acceptance.
 54 focused UI contracts passed; 9 resolver/binding cases and 4 refusals passed.
 Full backend and live provider/model/browser proof are final-stage requirements,
 not implied by these source checks. Production hold remains active.
+
+
+### KIS-05A — Consolidated search sprint integration (source candidate)
+
+- Reconcile the existing #1631 head `61bf3cf0d0a8` with live main
+  `4ff8da3174ff`; preserve the independent planner routing, declared timezone
+  provenance, daily window, clarification/resume and all other main changes.
+  The four overlapping files were merged against the verified common base;
+  the ledger's concurrent append was resolved by preserving both entries.
+- Integrate #1632 at `9ef7355cb215` into the same candidate. The #1628/#1629
+  changes are already ancestors of #1631. The four shared search/contract
+  files merged without textual conflicts. No duplicated authority, new
+  router, provider, graph, or execution path is introduced by integration.
+- Keep predecessor PRs as review evidence until the consolidated candidate
+  is independently reviewed and passes merge-stage gates. Their prior
+  CI does not certify the combined candidate. Do not merge the same patch
+  twice or bypass the existing qualification or production-hold gates.
+- Structured extraction continues to require explicit deterministic field
+  rules. General semantic extraction, live acquisition, signed-in end-to-end
+  acceptance and model-specific capability qualification are not proven.

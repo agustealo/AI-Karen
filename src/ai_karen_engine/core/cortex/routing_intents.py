@@ -279,10 +279,15 @@ CAPABILITY_ROUTES: Dict[str, Dict[str, Any]] = {
         "allow_llm_only": False,
     },
     "planner.read": {
-        "triggers": ["show my planner", "list my tasks", "show my tasks"],
+        "triggers": ["show my planner", "list my tasks", "show my tasks", "do i have anything planned"],
         "patterns": [
             r"^(?:please\s+)?(?:show|list|display)\s+(?:me\s+)?my\s+(?:planner|tasks|commitments)(?:\s+for\s+today)?[?!.]*$",
             r"^what(?:'s|\s+is)\s+on\s+my\s+planner[?!.]*$",
+            # Personal schedule questions can request a read without naming
+            # the planner. Keep the entire utterance bounded to avoid routing
+            # shared project discussions or mutation requests here.
+            r"^(?:what are we doing today[,?!.\s]+)?do i have anything planned(?: today)?[?!.]*$",
+            r"^what (?:do i have|have i got) (?:planned|scheduled) today[?!.]*$",
         ],
         "required_capability": "planner.read",
         "requires_live_data": True,
