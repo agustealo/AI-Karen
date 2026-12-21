@@ -208,6 +208,34 @@ describe("KARI OS task and job principal isolation", () => {
     expect(mocks.post).not.toHaveBeenCalled();
   });
 
+  it("blocks an inline legacy sequence until its saved references are recovered", async () => {
+    mocks.get.mockImplementation((path: string) => path === "/api/automation/jobs/"
+      ? Promise.resolve([{ id: "job-legacy", name: "Legacy job", description: "Owned", status: "Pending",
+        tasks: [{ task_id: null, name: "Unavailable task" }] }])
+      : Promise.resolve([]));
+    render(<JobsPage />);
+    const run = await screen.findByRole("button", { name: "Run job Legacy job" });
+    expect((run as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText(/needs its saved task references recovered/)).toBeTruthy();
+    fireEvent.click(run);
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
+
+  it("does not retry when the backend rejects an unresolved sequence before admission", async () => {
+    mocks.get.mockImplementation((path: string) => path === "/api/automation/jobs/"
+      ? Promise.resolve([{ id: "job-a", name: "Job A", description: "Owned", status: "Pending" }])
+      : Promise.resolve([]));
+    mocks.post.mockReset();
+    mocks.post.mockRejectedValueOnce({
+      status: 409, details: { detail: { code: "job_reference_recovery_required" } },
+    });
+    render(<JobsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Run job Job A" }));
+    expect(await screen.findByText("Sequence not started: its saved task references must be recovered.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Retry same job request" })).toBeNull();
+    expect(mocks.post).toHaveBeenCalledTimes(1);
+  });
+
   it("reports a known machine verification failure without offering an uncertain-outcome retry", async () => {
     let status = "Pending";
     mocks.get.mockImplementation((path: string) => path === "/api/automation/jobs/"

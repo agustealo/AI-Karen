@@ -357,3 +357,94 @@ async def test_migration_refuses_owner_from_another_tenant_and_keeps_source(tmp_
         )
 
     assert source.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mapping", [
+    {},
+    {"01": {"task_id": "task-a", "keep_instructions": True}},
+    {"0": {"task_id": "task-a", "keep_instructions": "true"}},
+    {"0": {"task_id": " task-a", "keep_instructions": True}},
+    {"0": {"task_id": "task-a"}},
+    {"0": {"task_id": "task-a", "keep_instructions": False, "agent": "arbitrary"}},
+])
+async def test_postgres_recovery_refuses_ambiguous_mapping(mapping):
+    from ai_karen_engine.services.automation.legacy_job_migration import recover_postgres_job_references
+
+    with pytest.raises(LegacyAutomationMigrationError, match="mapping|step index"):
+        await recover_postgres_job_references(
+            tenant_id=TENANT_ID, user_id=USER_ID, job_id="legacy", step_mapping=mapping,
+            repository=object(),
+        )
+
+
+@pytest.mark.asyncio
+async def test_postgres_recovery_requires_apply_confirmation():
+    from ai_karen_engine.services.automation.legacy_job_migration import recover_postgres_job_references
+
+    with pytest.raises(LegacyAutomationMigrationError, match="quiescence/backup"):
+        await recover_postgres_job_references(
+            tenant_id=TENANT_ID, user_id=USER_ID, job_id="legacy",
+            step_mapping={"0": {"task_id": "task-a", "keep_instructions": False}},
+            expected_revision="a" * 64, repository=object(),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verified,authorized", [(True, True), (False, True), (True, False)])
+async def test_postgres_recovery_rechecks_owner_entitlement_in_transaction(monkeypatch, verified, authorized):
+    from ai_karen_engine.auth.models import UserData
+    from ai_karen_engine.services.automation import execution, definitions
+    from ai_karen_engine.services.automation.legacy_job_migration import recover_postgres_job_references
+
+    session = object()
+    principal = UserData(user_id=USER_ID, tenant_id=TENANT_ID, is_active=True, is_verified=verified)
+    observed = []
+
+    async def resolve(*, user_id, tenant_id, db_session):
+        assert (user_id, tenant_id, db_session) == (USER_ID, TENANT_ID, session)
+        return principal
+
+    def require(user):
+        assert user is principal
+        observed.append("authorization")
+        if not authorized:
+            raise PermissionError("task_definition_create_not_authorized")
+
+    class Repo:
+        async def recover_legacy_job_references(self, job_id, tenant_id, **kwargs):
+            assert (job_id, tenant_id, kwargs["created_by"]) == ("legacy", TENANT_ID, USER_ID)
+            assert kwargs["expected_revision"] is None
+            await kwargs["authorize_recovery"](session)
+            observed.append("planned")
+            return {"status": "planned"}
+
+    monkeypatch.setattr(execution, "resolve_scheduled_principal", resolve)
+    monkeypatch.setattr(definitions, "_require_task_creation", require)
+    args = dict(tenant_id=TENANT_ID, user_id=USER_ID, job_id="legacy",
+                step_mapping={"0": {"task_id": "task-a", "keep_instructions": False}}, repository=Repo())
+    if verified and authorized:
+        assert await recover_postgres_job_references(**args) == {"status": "planned"}
+        assert observed == ["authorization", "planned"]
+    else:
+        with pytest.raises(LegacyAutomationMigrationError):
+            await recover_postgres_job_references(**args)
+        assert "planned" not in observed
+
+
+@pytest.mark.asyncio
+async def test_postgres_recovery_driver_details_are_not_exposed():
+    from sqlalchemy.exc import SQLAlchemyError
+    from ai_karen_engine.services.automation.legacy_job_migration import recover_postgres_job_references
+
+    class Repo:
+        async def recover_legacy_job_references(self, *args, **kwargs):
+            raise SQLAlchemyError("driver failure: raw private legacy instructions")
+
+    with pytest.raises(LegacyAutomationMigrationError, match="verify persisted state") as exc:
+        await recover_postgres_job_references(
+            tenant_id=TENANT_ID, user_id=USER_ID, job_id="legacy",
+            step_mapping={"0": {"task_id": "task-a", "keep_instructions": False}}, repository=Repo(),
+        )
+    assert "private" not in str(exc.value)
+    assert exc.value.__suppress_context__

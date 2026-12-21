@@ -4,6 +4,32 @@
 **Audit date:** 2026-12-19  
 **Release status:** `PRODUCTION_HOLD=true`
 
+## Live-main progress — 2026-12-20
+
+The audit below is retained as the original gap analysis, not a current claim
+that the UI still discards selected IDs.
+
+- **#1618 merged:** `ea86458aeee6d326b2b38b86e57fa05fe5471b0c`.
+  New Jobs persist ordered `task_id` references and resolve owned saved
+  definitions, with explicit file-import cutover. No inline fallback.
+- **#1622 merged:** `8cba48cd77ec108305b52325111384013f29e715`.
+  Machine verification gates serial advancement; human-review tasks remain
+  standalone. All seven applicable exact-head workflows passed, including
+  four real PostgreSQL automation tests. All four postmerge workflows passed.
+- **#1623 source candidate:** explicit recoverable mapping for already
+  persisted PostgreSQL inline jobs. See
+  [the offline recovery runbook](../automation-legacy-sequence-recovery.md).
+  No user database conversion executed; independent review and CI required.
+  The old selection must never be inferred from display labels.
+- **Still open:** real signed-in Task/Job browser journeys and chat-to-sequence
+  composition. Standalone task and daily schedule chat contracts remain
+  separate. No source merge certifies a consumer release.
+
+**PRODUCTION_HOLD=true.** Hermes source integration and Ollama semantic model
+qualification are tracked independently.
+
+## Original audit (main@22bbff51)
+
 ## Executive finding
 
 Task definitions are substantially wired through the canonical automation authority:

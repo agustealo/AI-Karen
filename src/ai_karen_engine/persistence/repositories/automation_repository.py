@@ -270,6 +270,10 @@ def _cron_row(row: Any) -> Dict[str, Any]:
     }
 
 
+class JobReferenceRecoveryRequired(RuntimeError):
+    """Unresolved legacy sequence references must be recovered before a new claim."""
+
+
 class TaskExecutionRequestConflict(RuntimeError):
     """A consumed request cannot admit another execution."""
 
@@ -1212,6 +1216,174 @@ class SqlAutomationRepository:
             row = result.mappings().one_or_none()
             return _job_row(row) if row else None
 
+    async def recover_legacy_job_references(
+        self, job_id: str, tenant_id: str, *, created_by: str,
+        mapping: Dict[str, Dict[str, Any]],
+        expected_revision: Optional[str],
+        authorize_recovery: Callable[[AsyncSession], Awaitable[None]],
+        validate_task: Callable[[Dict[str, Any], int], Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Plan or atomically archive/replace inline steps; never execute a job.
+
+        Called by offline maintenance only. Job and saved definitions are locked
+        through the decision and update; the operator must separately quiesce
+        API/scheduler/worker admission and drain queued occurrences.
+        """
+        if not callable(authorize_recovery) or not callable(validate_task):
+            raise PermissionError("job_reference_recovery_authorization_required")
+        params = {"job_id": job_id, "tenant_id": tenant_id, "created_by": created_by}
+        async with async_transaction_scope(tenant_id, user_id=created_by) as session:
+            await authorize_recovery(session)
+            row = (await session.execute(text("""
+                SELECT * FROM public.automation_jobs
+                WHERE job_id = :job_id AND tenant_id = CAST(:tenant_id AS uuid)
+                  AND created_by = CAST(:created_by AS uuid)
+                FOR UPDATE
+            """), params)).mappings().one_or_none()
+            if row is None:
+                raise ValueError("Owned job not found")
+            if row["status"] not in {"Pending", "Success", "Failed"} or any(
+                row[key] is not None for key in (
+                    "claim_token", "claim_expires_at", "abandoned_execution_id",
+                )
+            ):
+                raise ValueError("Job has an active or unreconciled execution attempt")
+            source = row["tasks"]
+            archive = row["legacy_reference_recovery"]
+            if archive is not None:
+                if (
+                    archive["mapping"] != mapping
+                    or archive["replacement_steps"] != source
+                    or (expected_revision is not None
+                        and archive["plan_revision"] != expected_revision)
+                ):
+                    raise ValueError("Job already recovered with a different decision")
+                return {
+                    "job_id": job_id, "status": "already_recovered",
+                    "plan_revision": archive["plan_revision"],
+                    "steps": len(source),
+                }
+
+            active_cron = (await session.execute(text("""
+                SELECT cron_id FROM public.automation_cron_jobs
+                WHERE tenant_id = CAST(:tenant_id AS uuid)
+                  AND created_by = CAST(:created_by AS uuid)
+                  AND target_id = :job_id AND job_type IN ('Job', 'Sequence')
+                  AND (enabled OR claim_token IS NOT NULL)
+                LIMIT 1
+            """), params)).scalar_one_or_none()
+            if active_cron is not None:
+                raise ValueError("Disable and drain associated schedules before recovery")
+
+            if not isinstance(source, list) or not 1 <= len(source) <= 100:
+                raise ValueError("Invalid legacy step collection")
+            replacement = []
+            inline_indices = set()
+            for index, step in enumerate(source):
+                if not isinstance(step, dict):
+                    raise ValueError(f"Invalid original step {index}")
+                task_id = step.get("task_id")
+                if task_id is not None and not isinstance(task_id, str):
+                    raise ValueError(f"Malformed saved task reference at step {index}")
+                if task_id and task_id.strip():
+                    if task_id != task_id.strip() or len(task_id) > 128:
+                        raise ValueError(f"Malformed saved task reference at step {index}")
+                    override = step.get("instructions", "")
+                    if override is not None and (
+                        not isinstance(override, str) or len(override) > 4000
+                    ):
+                        raise ValueError(f"Malformed saved task override at step {index}")
+                    replacement.append(dict(step))
+                    continue
+                key = str(index)
+                inline_indices.add(key)
+                decision = mapping.get(key)
+                if decision is None:
+                    raise ValueError(f"Missing explicit mapping for inline step {index}")
+                override = ""
+                if decision["keep_instructions"]:
+                    original = step.get("instructions")
+                    if not isinstance(original, str) or not original.strip() or len(original) > 4000:
+                        raise ValueError(f"Invalid original instructions at step {index}")
+                    override = original.strip()
+                replacement.append({"task_id": decision["task_id"], "instructions": override})
+            if not inline_indices or inline_indices != set(mapping):
+                raise ValueError("Mapping must cover exactly the inline step indices")
+
+            # Lock every referenced definition in a stable order. Bind the
+            # exact persisted definition contents (not just display names).
+            targets = (await session.execute(text("""
+                SELECT t.*, to_jsonb(t) AS revision_record
+                FROM public.automation_tasks t
+                WHERE t.tenant_id = CAST(:tenant_id AS uuid)
+                  AND t.created_by = CAST(:created_by AS uuid)
+                  AND t.task_id = ANY(CAST(:task_ids AS text[]))
+                ORDER BY t.task_id FOR SHARE OF t
+            """), {
+                **params, "task_ids": sorted({step["task_id"] for step in replacement}),
+            })).mappings().all()
+            by_id = {target["task_id"]: target for target in targets}
+            for index, step in enumerate(replacement):
+                target = by_id.get(step["task_id"])
+                if target is None:
+                    raise ValueError(f"Saved task unavailable at step {index}")
+                validate_task(_task_row(target), index)
+            revision_data = {
+                **params, "status": row["status"],
+                "source_updated_at": row["updated_at"].isoformat(),
+                "source_steps": source, "replacement_steps": replacement,
+                "mapping": mapping,
+                "targets": [target["revision_record"] for target in targets],
+            }
+            revision = hashlib.sha256(json.dumps(
+                revision_data, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+            ).encode("utf-8")).hexdigest()
+            result = {
+                "job_id": job_id, "status": "planned", "plan_revision": revision,
+                "steps": len(replacement),
+                "references": [
+                    {"index": index, "task_id": step["task_id"],
+                     "has_instruction_override": bool(step.get("instructions"))}
+                    for index, step in enumerate(replacement)
+                ],
+            }
+            if expected_revision is None:
+                return result
+            if expected_revision != revision:
+                raise ValueError("Recovery plan changed; inspect and generate a fresh plan")
+            archive = {
+                "version": 1, "plan_revision": revision, "mapping": mapping,
+                "source_updated_at": row["updated_at"].isoformat(),
+                "source_steps": source, "replacement_steps": replacement,
+                "recovered_at": datetime.now(timezone.utc).isoformat(),
+            }
+            changed = (await session.execute(text("""
+                UPDATE public.automation_jobs
+                SET tasks = CAST(:replacement AS jsonb),
+                    legacy_reference_recovery = CAST(:archive AS jsonb),
+                    updated_at = clock_timestamp()
+                WHERE job_id = :job_id AND tenant_id = CAST(:tenant_id AS uuid)
+                  AND created_by = CAST(:created_by AS uuid)
+                  AND legacy_reference_recovery IS NULL
+                  AND status IN ('Pending', 'Success', 'Failed')
+                  AND claim_token IS NULL AND claim_expires_at IS NULL
+                  AND abandoned_execution_id IS NULL
+                  AND tasks = CAST(:source AS jsonb) AND updated_at = :source_updated_at
+                RETURNING *
+            """), {
+                **params, "replacement": json.dumps(replacement),
+                "archive": json.dumps(archive), "source": json.dumps(source),
+                "source_updated_at": row["updated_at"],
+            })).mappings().one_or_none()
+            if (
+                changed is None or changed["tasks"] != replacement
+                or changed["legacy_reference_recovery"] != archive
+                or any(changed[key] != row[key] for key in row
+                       if key not in {"tasks", "legacy_reference_recovery", "updated_at"})
+            ):
+                raise ValueError("Atomic recovery verification failed")
+            return {**result, "status": "recovered"}
+
     async def list_jobs(self, tenant_id: str, *, created_by: str) -> List[Dict[str, Any]]:
         async with async_transaction_scope(tenant_id, user_id=created_by) as session:
             result = await session.execute(
@@ -1273,6 +1445,37 @@ class SqlAutomationRepository:
                 session, tenant_id=tenant_id, created_by=created_by,
                 idempotency_key=idempotency_key, target_type="Job", target_id=job_id,
             )
+            # Before resetting historical results or consuming an execution
+            # request, lock and inspect the actual eligible definition. Both
+            # scheduled and manual execution use this single admission fence.
+            candidate = (await session.execute(text("""
+                SELECT tasks FROM public.automation_jobs
+                WHERE job_id = :job_id
+                  AND tenant_id = CAST(:tenant_id AS uuid)
+                  AND created_by = CAST(:created_by AS uuid)
+                  AND status IN ('Pending', 'Success', 'Failed')
+                FOR UPDATE
+            """), {
+                "job_id": job_id, "tenant_id": tenant_id, "created_by": created_by,
+            })).mappings().one_or_none()
+            if candidate is None:
+                await self._reject_consumed_execution_request(
+                    session, tenant_id=tenant_id, created_by=created_by,
+                    idempotency_key=idempotency_key, target_type="Job", target_id=job_id,
+                )
+                return None
+            steps = candidate["tasks"]
+            if not isinstance(steps, list) or not steps or any(
+                not isinstance(step, dict)
+                or not isinstance(step.get("task_id"), str)
+                or not step["task_id"].strip()
+                or step["task_id"] != step["task_id"].strip()
+                or len(step["task_id"]) > 128
+                for step in steps
+            ):
+                raise JobReferenceRecoveryRequired(
+                    "Sequence has unresolved saved task references; recover its definition before running"
+                )
             result = await session.execute(text("""
                 UPDATE public.automation_jobs
                 SET status = 'Running',

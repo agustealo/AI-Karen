@@ -522,3 +522,77 @@ __all__ = [
     "legacy_job_cutover_required",
     "migrate_legacy_jobs",
 ]
+
+
+async def recover_postgres_job_references(
+    *, tenant_id: str, user_id: str, job_id: str,
+    step_mapping: Mapping[str, Any],
+    expected_revision: Optional[str] = None,
+    confirm_quiesced_and_backed_up: bool = False,
+    repository: Optional[SqlAutomationRepository] = None,
+) -> Dict[str, Any]:
+    """Offline, explicitly mapped recovery of an existing durable job.
+
+    No inference, task creation, implicit agent selection or schedule mutation.
+    """
+    import re
+
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from ai_karen_engine.services.automation.definitions import _require_task_creation
+    from ai_karen_engine.services.automation.execution import resolve_scheduled_principal
+    from ai_karen_engine.services.job_service import JobService, JobExecutionError
+
+    try:
+        tenant_id, user_id = str(uuid.UUID(tenant_id)), str(uuid.UUID(user_id))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise LegacyAutomationMigrationError("Explicit tenant and owner UUIDs are required") from exc
+    if not isinstance(job_id, str) or not job_id.strip() or len(job_id) > 128:
+        raise LegacyAutomationMigrationError("A valid durable job ID is required")
+    if not isinstance(step_mapping, Mapping) or not 1 <= len(step_mapping) <= _MAX_LEGACY_STEPS:
+        raise LegacyAutomationMigrationError("Explicit inline step mappings are required")
+    normalized: Dict[str, Dict[str, Any]] = {}
+    for index, decision in step_mapping.items():
+        if (
+            not isinstance(index, str) or not re.fullmatch(r"(0|[1-9][0-9]?)", index)
+            or not isinstance(decision, dict) or set(decision) != {"task_id", "keep_instructions"}
+            or not isinstance(decision["task_id"], str)
+            or not 1 <= len(decision["task_id"]) <= 128
+            or decision["task_id"] != decision["task_id"].strip()
+            or type(decision["keep_instructions"]) is not bool
+        ):
+            raise LegacyAutomationMigrationError(
+                "Each zero-based step index requires a task_id and boolean keep_instructions"
+            )
+        normalized[index] = dict(decision)
+    if expected_revision is not None and (
+        not isinstance(expected_revision, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_revision)
+        or confirm_quiesced_and_backed_up is not True
+    ):
+        raise LegacyAutomationMigrationError(
+            "Apply requires the exact plan revision and confirmed quiescence/backup"
+        )
+
+    async def authorize(session):
+        principal = await resolve_scheduled_principal(
+            user_id=user_id, tenant_id=tenant_id, db_session=session,
+        )
+        if principal.is_verified is not True:
+            raise PermissionError("Verified owner required for reference recovery")
+        _require_task_creation(principal)
+
+    try:
+        return await (repository or get_automation_repository()).recover_legacy_job_references(
+            job_id, tenant_id, created_by=user_id, mapping=normalized,
+            expected_revision=expected_revision, authorize_recovery=authorize,
+            validate_task=JobService._validate_unattended_step,
+        )
+    except (ValueError, PermissionError, JobExecutionError) as exc:
+        raise LegacyAutomationMigrationError(str(exc)) from exc
+    except SQLAlchemyError:
+        # Driver constraint details can contain whole rows including prompts.
+        # Do not expose them through the maintenance CLI, including on an
+        # ambiguous commit; inspect the durable state before retrying.
+        raise LegacyAutomationMigrationError(
+            "Database recovery operation failed; verify persisted state before retrying"
+        ) from None

@@ -31,6 +31,7 @@ from ai_karen_engine.services.automation.claim_lease import (
 )
 from ai_karen_engine.persistence.repositories.automation_repository import (
     SqlAutomationRepository,
+    JobReferenceRecoveryRequired,
     get_automation_repository,
     job_machine_verification_receipt,
 )
@@ -530,6 +531,7 @@ __all__ = [
     "JobVerificationFailed",
     "JobVerificationContractInvalid",
     "JobBusyError",
+    "JobReferenceRecoveryRequired",
     "JobClaimLost",
     "JobNotFoundError",
     "JobService",
