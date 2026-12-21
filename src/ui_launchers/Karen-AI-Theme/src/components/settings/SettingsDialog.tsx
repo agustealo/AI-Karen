@@ -15,7 +15,6 @@ import { useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
   Bell,
-  BookText,
   Cog,
   GraduationCap,
   HardDrive,
@@ -47,7 +46,6 @@ import ExpressionSettings from './ExpressionSettings';
 import NotificationSettings from './NotificationSettings';
 import OptimizationSettings from './OptimizationSettings';
 import PersonaSettings from './PersonaSettings';
-import PersonalFactsSettings from './PersonalFactsSettings';
 import PrivacySettings from './PrivacySettings';
 import VoiceSettings from './VoiceSettings';
 
@@ -62,7 +60,6 @@ type SettingsSectionId =
   | 'behavior'
   | 'persona'
   | 'voice'
-  | 'personal-facts'
   | 'notifications'
   | 'privacy'
   | 'channels'
@@ -186,12 +183,6 @@ export default function SettingsDialog({
         id: 'personal',
         label: 'Personal',
         sections: [
-          {
-            id: 'personal-facts',
-            label: 'Facts',
-            icon: BookText,
-            render: () => <PersonalFactsSettings />,
-          },
           {
             id: 'notifications',
             label: 'Alerts',

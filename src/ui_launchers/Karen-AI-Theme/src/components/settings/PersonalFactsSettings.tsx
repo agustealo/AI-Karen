@@ -769,9 +769,9 @@ export default function PersonalFactsSettings() {
       <div className="space-y-6">
         <div className="flex flex-col justify-between gap-6 lg:flex-row lg:items-center">
           <div className="space-y-1">
-            <h3 className="text-xl font-bold tracking-tight">Memory Management</h3>
+            <h3 className="text-xl font-bold tracking-tight">Facts</h3>
             <p className="text-xs font-medium uppercase tracking-widest text-muted-foreground opacity-60">
-              Personal Profile &rsaquo; Facts
+              What KAREN remembers about you
             </p>
           </div>
 
@@ -779,7 +779,7 @@ export default function PersonalFactsSettings() {
             <div className="group relative">
               <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground transition-colors group-focus-within:text-primary" />
               <Input
-                placeholder="Query knowledge base..."
+                placeholder="Search facts..."
                 className="h-10 w-full rounded-xl border-border/40 bg-background/40 pl-10 text-xs font-bold uppercase tracking-tight sm:w-[280px]"
                 value={searchQuery}
                 onChange={(event) => setSearchQuery(event.target.value)}

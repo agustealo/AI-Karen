@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KariWorkspaceNavigation } from "@/components/navigation/KariWorkspaceNavigation";
 import {
   WORKSPACE_ADVANCED_NAV,
+  WORKSPACE_PERSONAL_NAV,
   WORKSPACE_PLUGIN_NAV,
   WORKSPACE_PRIMARY_NAV,
   isNestedWorkspaceView,
@@ -91,6 +92,7 @@ describe("task-first Kari workspace navigation", () => {
     ]);
     expect(WORKSPACE_PLUGIN_NAV.map((item) => item.key)).toEqual(["pocketTts"]);
     expect(WORKSPACE_ADVANCED_NAV.map((item) => item.key)).toEqual(["cardStudio", "agents", "jobs", "cronJobs"]);
+    expect(WORKSPACE_PERSONAL_NAV.map((item) => item.key)).toEqual(["personaStudio", "personalFacts", "growth"]);
     expect(isNestedWorkspaceView("cardStudio", [pluginEntry])).toBe(true);
     expect(isNestedWorkspaceView(pluginEntry.viewKey, [pluginEntry])).toBe(true);
     expect(isNestedWorkspaceView("account", [pluginEntry])).toBe(false);
@@ -102,6 +104,15 @@ describe("task-first Kari workspace navigation", () => {
     fireEvent.click(screen.getByRole("button", { name: "Card Studio" }));
     expect(onNavigate).toHaveBeenCalledWith("cardStudio");
     expect(screen.getByRole("button", { name: "Card Studio" }).getAttribute("aria-current")).toBe("page");
+  });
+
+  it("routes Facts through Personalize and opens the personal disclosure for the active view", () => {
+    const { onNavigate } = mount({ activeView: "personalFacts" });
+    const toggle = screen.getByRole("button", { name: "Personalize" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "Facts" }));
+    expect(onNavigate).toHaveBeenCalledWith("personalFacts");
+    expect(screen.getByRole("button", { name: "Facts" }).getAttribute("aria-current")).toBe("page");
   });
 
   it("routes the five primary destinations through the parent without fake execution", () => {

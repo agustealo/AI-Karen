@@ -1,5 +1,6 @@
 import {
   Bell,
+  BookText,
   Bot,
   Clock3,
   Drama,
@@ -40,6 +41,7 @@ export const WORKSPACE_PLUGIN_NAV: readonly WorkspaceDestination[] = [
 
 export const WORKSPACE_PERSONAL_NAV: readonly WorkspaceDestination[] = [
   { key: "personaStudio", label: "Persona Studio", icon: Drama },
+  { key: "personalFacts", label: "Facts", icon: BookText },
   { key: "growth", label: "Growth", icon: Trophy },
 ];
 

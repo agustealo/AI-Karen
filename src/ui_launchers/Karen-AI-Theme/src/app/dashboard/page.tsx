@@ -22,6 +22,7 @@ import { AuthWrapper } from "@/components/AuthWrapper";
 import { useAuth } from "@/lib/useAuth";
 import SettingsDialogComponent from "@/components/settings/SettingsDialog";
 import PersonaSettings from "@/components/settings/PersonaSettings";
+import PersonalFactsSettings from "@/components/settings/PersonalFactsSettings";
 import { PluginHost } from "@/components/plugins/PluginHost";
 import { FileExplorerInventoryHost } from "@/components/plugins/FileExplorerInventoryHost";
 import { PluginErrorBoundary } from "@/plugin_host/PluginErrorBoundary";
@@ -94,6 +95,7 @@ type ActiveView =
   | "commsCenter"
   | "account"
   | "growth"
+  | "personalFacts"
   | "settings"
   | "agentsOverview"
   | "agents"
@@ -340,6 +342,14 @@ function DashboardWorkspace() {
             </Button>
           </div>
           <PersonaSettings />
+        </section>
+      ),
+      personalFacts: (
+        <section
+          data-testid="personal-facts-workspace"
+          className="mx-auto w-full max-w-7xl overflow-y-auto p-4 md:p-7"
+        >
+          <PersonalFactsSettings />
         </section>
       ),
       pluginOverview: (
