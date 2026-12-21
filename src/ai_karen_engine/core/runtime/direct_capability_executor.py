@@ -20,6 +20,7 @@ from ai_karen_engine.core.cortex.routing_intents import (
     parse_plugin_inspection_request,
     parse_research_handoff_question,
     parse_standalone_task_proposal_request,
+    parse_recurring_briefing_request,
 )
 from ai_karen_engine.core.runtime.automation_receipt_contract import (
     validate_automation_proposal,
@@ -788,7 +789,12 @@ class DirectCapabilityExecutor:
         )
         is_natural_or_plural_style = False
         prefix_frequency = ""
-        if prefix is not None:
+        briefing_request = parse_recurring_briefing_request(original)
+        if briefing_request is not None:
+            is_natural_or_plural_style = True
+            prefix_frequency = briefing_request.frequency
+            detail = briefing_request.purpose
+        elif prefix is not None:
             prefix_frequency = (prefix.group("frequency") or "").casefold()
             detail = original[prefix.end():].strip().rstrip("?.!")
         else:
@@ -919,7 +925,7 @@ class DirectCapabilityExecutor:
             missing.append("timezone_id")
         if not agent:
             missing.append("registered_agent")
-        if missing:
+        if missing or briefing_request is not None:
             eligible_agents: List[str] = []
             if "registered_agent" in missing:
                 eligible_agents = await self._discover_eligible_agents(limit=10)
@@ -952,6 +958,23 @@ class DirectCapabilityExecutor:
                 discovered_agents = eligible_agents or await self._discover_eligible_agents(limit=10)
                 proposed_agent = agent or _select_proposed_agent(purpose, discovered_agents) or ""
                 proposed_timezone = timezone_id or _propose_iana_timezone(detail, purpose, request) or ""
+                if briefing_request is not None:
+                    if agent and agent not in discovered_agents:
+                        return unavailable(
+                            "automation_agent_unverified",
+                            "That agent is not in the verified eligible agent list. "
+                            "Choose a registered eligible agent. No task was scheduled.",
+                            status="needs_input",
+                        )
+                    if proposed_timezone:
+                        try:
+                            ZoneInfo(proposed_timezone)
+                        except (ZoneInfoNotFoundError, ValueError):
+                            return unavailable(
+                                "automation_timezone_invalid",
+                                "Specify a valid IANA timezone. No task was scheduled.",
+                                status="needs_input",
+                            )
                 proposed_hour = hour if (hour is not None and 0 <= hour <= 23) else 7
                 proposed_minute = minute if (minute is not None and 0 <= minute <= 59) else 0
                 if proposed_agent and proposed_timezone:
