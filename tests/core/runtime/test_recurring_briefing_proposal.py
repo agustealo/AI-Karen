@@ -52,3 +52,34 @@ async def test_daily_briefing_stages_proposal_without_scheduling(monkeypatch, qu
     assert result.payload["automation_created"] is False
     assert result.payload["automation_proposal"]["objective"] == "Update about the latest news in Jamaica"
     assert result.payload["automation_proposal"]["persisted"] is False
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", [
+    "at 07:00 in UTC using agent unknown_agent",
+    "at 07:00 in Mars/Olympus using agent researcher",
+])
+async def test_briefing_rejects_unverified_schedule_fields(monkeypatch, suffix):
+    async def eligible(*args, **kwargs):
+        return ["researcher"]
+
+    monkeypatch.setattr(DirectCapabilityExecutor, "_discover_eligible_agents", staticmethod(eligible))
+    user_id, tenant_id = str(uuid4()), str(uuid4())
+    context = ChatExecutionContext(
+        user_id=user_id, tenant_id=tenant_id, session_id="briefing-session",
+        request_id="briefing-request", correlation_id="briefing-correlation",
+        conversation_id="briefing-conversation",
+        authenticated_user=UserData(user_id=user_id, tenant_id=tenant_id),
+    )
+    query = f"I want a daily update about Jamaica {suffix}"
+    request = ChatExecutionRequest(messages=[{"role": "user", "content": query}], context=context)
+
+    class Meter:
+        async def consume_tool_call(self):
+            return True
+
+    result = await DirectCapabilityExecutor().execute(
+        request=request, decision=resolve_capability_decision(query),
+        plan=SimpleNamespace(allowed_capabilities=["automation.create"]), meter=Meter(),
+    )
+    assert not result.success
+    assert not result.payload.get("automation_created", False)
