@@ -208,6 +208,165 @@ async def test_resolved_news_mode_ranks_reported_dates_and_bounds_discovery(pref
     assert all(call.kwargs["category"] == "news" for call in client.search.await_args_list)
 
 
+@pytest.mark.asyncio
+async def test_docs_discovery_prefers_exact_product_version_before_domain_diversity():
+    from unittest.mock import AsyncMock
+
+    request = InternetSearchRequest.from_payload("authentication for FastAPI 1.20", {
+        "mode": "docs",
+        "docs_hints": {"product": "FastAPI", "version": "1.2", "target_doc_types": ["reference"]},
+    })
+    service = object.__new__(InternetCapabilityService)
+    from ai_karen_engine.services.search.search_query_planner import SearchQueryPlanner
+    service.planner = SearchQueryPlanner()
+    service.max_expanded_queries = 2
+    queries = service._plan_discovery_queries(request, "docs")
+    assert queries[0] == "authentication for FastAPI 1.20 1.2 reference"
+    assert request.query == "authentication for FastAPI 1.20"
+
+    def row(url, title):
+        return SimpleNamespace(url=url, title=title, snippet="Authentication reference", published_date=None)
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+    client = Client()
+    client.search = AsyncMock(side_effect=[
+        SimpleNamespace(provider="searxng", results=[
+            row("https://other.example/fastapi/1.20", "FastAPI 1.20 reference"),
+            row("https://another.example/fastapi/1.2.3?version=1.2", "FastAPI 1.2.3 reference"),
+        ]),
+        SimpleNamespace(provider="searxng", results=[
+            row("https://docs.example/fastapi/v1.2/auth", "FastAPI v1.2 reference"),
+            row("https://docs.example/fastapi/v1.2/security", "FastAPI v1.2 reference"),
+        ]),
+    ])
+    service._resolve_search_client = lambda: client
+    sink, warnings = [], []
+    urls, _ = await service._get_relevant_urls(
+        [queries[0], "FastAPI 1.2 authentication reference"], request.strategy_overrides(),
+        request, 2, mode="docs", discovery_sink=sink, warning_sink=warnings,
+    )
+    assert urls == ["https://docs.example/fastapi/v1.2/auth", "https://docs.example/fastapi/v1.2/security"]
+    assert [source["url"] for source in sink] == urls
+    assert all(source["evidence_level"] == "search_snippet" for source in sink)
+    assert not warnings
+    assert all("category" not in call.kwargs for call in client.search.await_args_list)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefer_recent,expected", [
+    (None, ["https://recent.example/item", "https://older.example/item"]),
+    (False, ["https://older.example/item", "https://recent.example/item"]),
+])
+async def test_market_selectors_reach_discovery_with_news_filter_and_rank_relevance(prefer_recent, expected):
+    from unittest.mock import AsyncMock
+    from ai_karen_engine.services.search.search_query_planner import SearchQueryPlanner
+
+    request = InternetSearchRequest.from_payload("How did a company perform?", {
+        "mode": "stock_market", "market_profile": {"ticker": "a", "company_name": "Agilent Technologies"},
+        "time_range": "w", "prefer_recent": prefer_recent,
+    })
+    service = object.__new__(InternetCapabilityService)
+    service.planner = SearchQueryPlanner()
+    service.max_expanded_queries = 2
+    queries = service._plan_discovery_queries(request, "stock_market")
+    assert queries[0] == "How did a company perform? A Agilent Technologies"
+    assert service._plan_discovery_queries(request, "general")[0] == request.query
+    assert request.query == "How did a company perform?"
+
+    def row(url, title, published):
+        return SimpleNamespace(url=url, title=title, snippet="Earnings report", published_date=published)
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+    client = Client()
+    client.search = AsyncMock(side_effect=[
+        SimpleNamespace(provider="searxng", results=[
+            row("https://older.example/item", "Agilent Technologies (A) reports earnings", "2020-01-01"),
+            row("https://unrelated.example/item", "a company reports earnings", "2025-01-01"),
+        ]),
+        SimpleNamespace(provider="searxng", results=[
+            row("https://recent.example/item", "Agilent Technologies (A) reports earnings", "2025-01-01"),
+            row("https://other.example/item", "Broad market earnings", "2025-01-01"),
+        ]),
+    ])
+    service._resolve_search_client = lambda: client
+    sink, warnings = [], []
+    urls, _ = await service._get_relevant_urls(
+        [queries[0], "Agilent Technologies A earnings"], request.strategy_overrides(), request,
+        2, mode="stock_market", discovery_sink=sink, warning_sink=warnings,
+    )
+    assert urls == expected
+    assert [source["url"] for source in sink] == expected
+    assert not warnings
+    assert all(call.kwargs["category"] == "news" and call.kwargs["time_range"] == "w"
+               for call in client.search.await_args_list)
+
+
+def test_retrieval_affinity_does_not_certify_authority_or_match_version_substrings():
+    service = InternetCapabilityService
+    for text in ("FastAPI 1.20", "FastAPI 1.2.3", "FastAPI 1.2-rc1", "FastAPI 11.2"):
+        assert not service._matches_retrieval_hint(text, "1.2", version=True)
+    for text in ("FastAPI v1.2", "FastAPI 1.2.", "/docs/1.2/reference"):
+        assert service._matches_retrieval_hint(text, "1.2", version=True)
+    assert service._hint_strength({
+        "url": "https://evil.example/path?product=FastAPI&version=1.2",
+        "title": "Another product", "snippet": "",
+    }, "1.2", version=True) == 0
+    assert not service._matches_retrieval_hint("a company, on the market", "A", ticker=True)
+    assert service._matches_retrieval_hint("Agilent Technologies ($A)", "A", ticker=True)
+
+
+@pytest.mark.asyncio
+async def test_docs_discovery_discloses_missing_version_without_discarding_evidence():
+    from unittest.mock import AsyncMock
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+    client = Client()
+    client.search = AsyncMock(return_value=SimpleNamespace(provider="searxng", results=[
+        SimpleNamespace(url="https://example.org/fastapi/1.20", title="FastAPI 1.20", snippet="Example", published_date=None),
+    ]))
+    service = object.__new__(InternetCapabilityService)
+    service.max_expanded_queries = 1
+    service._resolve_search_client = lambda: client
+    request = InternetSearchRequest.from_payload("FastAPI authentication", {
+        "mode": "docs", "docs_hints": {"version": "1.2"},
+    })
+    warnings, sink = [], []
+    urls, _ = await service._get_relevant_urls(
+        [request.query], {}, request, 1, mode="docs", warning_sink=warnings, discovery_sink=sink,
+    )
+    assert urls == ["https://example.org/fastapi/1.20"]
+    assert sink[0]["evidence_level"] == "search_snippet"
+    assert len(warnings) == 1 and "version unverified" in warnings[0]
+
+
+@pytest.mark.parametrize("payload", [
+    {"market_profile": {"ticker": 123}},
+    {"market_profile": {"company_name": "x" * 161}},
+    {"docs_hints": {"version": {"bad": "shape"}}},
+])
+def test_invalid_product_market_hints_rejected_before_discovery(payload):
+    with pytest.raises(ValueError, match="query hints must be bounded strings"):
+        InternetSearchRequest.from_payload("topic", payload)
+
+
 
 @pytest.mark.asyncio
 async def test_discovery_timeout_preserves_only_selected_evidence():

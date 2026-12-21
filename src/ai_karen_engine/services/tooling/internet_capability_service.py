@@ -25,6 +25,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -107,7 +108,11 @@ class InternetSearchRequest:
     freshness_bias: Optional[float] = None
     query_strategy: Optional[str] = None
     max_subqueries: Optional[int] = None
-    docs_query_terms: Tuple[str, ...] = ()
+    docs_product: Optional[str] = None
+    docs_version: Optional[str] = None
+    docs_target_doc_types: Tuple[str, ...] = ()
+    market_ticker: Optional[str] = None
+    market_company: Optional[str] = None
     prefer_recent: Optional[bool] = None
     prefer_official_sources: Optional[bool] = None
     allow_forum_results: Optional[bool] = None
@@ -164,6 +169,7 @@ class InternetSearchRequest:
         crawl_policy = nested_policy("crawl")
         research_plan = nested_policy("research_plan")
         docs_hints = nested_policy("docs_hints")
+        market_profile = nested_policy("market_profile")
         raw_subqueries = safe_payload.get("max_subqueries", research_plan.get("max_subqueries"))
         if raw_subqueries is not None and (
             isinstance(raw_subqueries, bool) or not isinstance(raw_subqueries, int)
@@ -171,20 +177,22 @@ class InternetSearchRequest:
         ):
             raise ValueError("max_subqueries must be an integer between 1 and 5.")
 
-        # Product/version/document types are explicit retrieval hints, not
-        # domain restrictions, identity claims, or authorization.
+        # Keep retrieval selectors distinct; a version token and a product
+        # name carry different ranking meaning. Neither is proof of authority.
+        def retrieval_hint(value: Any, kind: str) -> Optional[str]:
+            if value is None:
+                return None
+            if not isinstance(value, str) or len(value) > 160:
+                raise ValueError(f"{kind} query hints must be bounded strings.")
+            return " ".join(value.split()) or None
+
         raw_doc_types = docs_hints.get("target_doc_types") or []
         if not isinstance(raw_doc_types, (list, tuple)):
             raise ValueError("Documentation type hints must be a list.")
-        doc_terms: List[str] = []
-        for hint in (docs_hints.get("product"), docs_hints.get("version"), *raw_doc_types[:5]):
-            if hint is None:
-                continue
-            if not isinstance(hint, str) or len(hint) > 160:
-                raise ValueError("Documentation query hints must be bounded strings.")
-            normalized_hint = " ".join(hint.split())
-            if normalized_hint and normalized_hint not in doc_terms:
-                doc_terms.append(normalized_hint)
+        doc_types = tuple(dict.fromkeys(
+            hint for value in raw_doc_types[:5]
+            if (hint := retrieval_hint(value, "Documentation")) is not None
+        ))
         crawl_enabled = bool(crawl_policy.get("enabled", safe_payload.get("crawl_enabled", False)))
         raw_pages = crawl_policy.get("max_pages", safe_payload.get("crawl_max_pages"))
         raw_depth = crawl_policy.get("max_depth", safe_payload.get("crawl_max_depth"))
@@ -227,7 +235,11 @@ class InternetSearchRequest:
             freshness_bias=safe_payload.get("freshness_bias"),
             query_strategy=safe_payload.get("query_strategy"),
             max_subqueries=raw_subqueries,
-            docs_query_terms=tuple(doc_terms),
+            docs_product=retrieval_hint(docs_hints.get("product"), "Documentation"),
+            docs_version=retrieval_hint(docs_hints.get("version"), "Documentation"),
+            docs_target_doc_types=doc_types,
+            market_ticker=(retrieval_hint(market_profile.get("ticker"), "Market") or "").upper() or None,
+            market_company=retrieval_hint(market_profile.get("company_name"), "Market"),
             prefer_recent=policy_option("prefer_recent", search_profile),
             prefer_official_sources=policy_option("prefer_official_sources", search_profile),
             allow_forum_results=policy_option("allow_forum_results", search_profile),
@@ -725,7 +737,8 @@ class InternetCapabilityService:
 
         effective_mode = mode or request.mode
         prefer_recent = strategy.get("prefer_recent")
-        rank_recent = prefer_recent is True or (prefer_recent is None and effective_mode == "news")
+        news_category = effective_mode in {"news", "stock_market"}
+        rank_recent = prefer_recent is True or (prefer_recent is None and news_category)
         client = self._resolve_search_client()
         records: Dict[str, Dict[str, Any]] = {}
         publication_times: Dict[str, datetime] = {}
@@ -741,7 +754,7 @@ class InternetCapabilityService:
                         query=search_query,
                         max_results=max_urls,
                         time_range=strategy.get("time_range"),
-                        **({"category": "news"} if effective_mode == "news" else {}),
+                        **({"category": "news"} if news_category else {}),
                         **({"execution_meter": execution_meter} if execution_meter is not None else {}),
                     )
 
@@ -786,7 +799,12 @@ class InternetCapabilityService:
                         key=lambda url: (url in publication_times, publication_times.get(url, oldest)),
                         reverse=True,
                     )
-                selected_urls = self._select_domain_diverse_urls(ranked_urls, max_urls)
+                if effective_mode in {"docs", "stock_market"}:
+                    selected_urls = self._select_affinity_tiers(
+                        ranked_urls, records, request, effective_mode, max_urls,
+                    )
+                else:
+                    selected_urls = self._select_domain_diverse_urls(ranked_urls, max_urls)
                 if discovery_sink is not None:
                     # Mutate the caller-owned sink only after a completed query,
                     # so an outer acquisition timeout preserves bounded evidence.
@@ -798,7 +816,96 @@ class InternetCapabilityService:
                     extra={"error_type": type(exc).__name__},
                 )
 
+        if warning_sink is not None and selected_urls:
+            if effective_mode == "docs" and request.docs_version and not any(
+                self._hint_strength(records[url], request.docs_version, version=True)
+                for url in selected_urls
+            ):
+                warning_sink.append("Selected discovery results do not mention the requested documentation version; version unverified.")
+            if effective_mode == "stock_market" and (request.market_ticker or request.market_company) and not any(
+                self._hint_strength(records[url], request.market_ticker, ticker=True)
+                or self._hint_strength(records[url], request.market_company)
+                for url in selected_urls
+            ):
+                warning_sink.append("Selected discovery results do not mention the requested market target; relevance unverified.")
         return selected_urls, list(dict.fromkeys(providers))
+
+    @staticmethod
+    def _matches_retrieval_hint(
+        text: str, hint: Optional[str], *, version: bool = False, ticker: bool = False,
+    ) -> bool:
+        """Match a literal selector, not an arbitrary substring or regex."""
+        if not hint:
+            return False
+        if version:
+            # Match 1.2 or v1.2 without treating 1.20, 1.2.3 or 1.2-rc as 1.2.
+            numeric = re.fullmatch(r"v?(\d+(?:\.\d+)*)(.*)", hint, re.IGNORECASE)
+            if numeric:
+                literal = re.escape(numeric.group(1) + numeric.group(2))
+                return re.search(rf"(?<![\w.])v?{literal}(?![\w+-]|\.[\w])", text, re.IGNORECASE) is not None
+        if ticker:
+            # Avoid treating everyday words such as "a", "on", or "it"
+            # as an explicit ticker mention.
+            literal = re.escape(hint.removeprefix("$"))
+            return bool(literal and re.search(rf"(?<!\w)\$?{literal}(?![\w]|\.[\w])", text))
+        literal = r"[\s_/-]+".join(re.escape(part) for part in hint.split())
+        return re.search(rf"(?<!\w){literal}(?!\w)", text, re.IGNORECASE) is not None
+
+    @classmethod
+    def _hint_strength(
+        cls, record: Mapping[str, Any], hint: Optional[str], *, version: bool = False, ticker: bool = False,
+    ) -> int:
+        """Discovery affinity only: title/path beats a mention in a snippet.
+
+        Ignore arbitrary URL query strings and never certify a publisher or
+        version using unverified provider text.
+        """
+        parsed = urlparse(str(record.get("url") or ""))
+        identity = " ".join((parsed.hostname or "", unquote(parsed.path), str(record.get("title") or "")))
+        if cls._matches_retrieval_hint(identity, hint, version=version, ticker=ticker):
+            return 2
+        if cls._matches_retrieval_hint(str(record.get("snippet") or ""), hint, version=version, ticker=ticker):
+            return 1
+        return 0
+
+    @classmethod
+    def _select_affinity_tiers(
+        cls,
+        ranked_urls: Sequence[str],
+        records: Mapping[str, Mapping[str, Any]],
+        request: InternetSearchRequest,
+        mode: str,
+        limit: int,
+    ) -> List[str]:
+        """Preserve discovery/provider order within equally relevant tiers.
+
+        Domain diversity must not displace a better explicit version/product
+        match with unrelated evidence from a different host.
+        """
+        def affinity(url: str) -> Tuple[int, ...]:
+            row = records[url]
+            if mode == "docs":
+                product = cls._hint_strength(row, request.docs_product)
+                version = cls._hint_strength(row, request.docs_version, version=True)
+                doc_type = max(
+                    (cls._hint_strength(row, hint) for hint in request.docs_target_doc_types),
+                    default=0,
+                )
+                return (int(product > 0), int(version > 0), product, version, doc_type)
+            ticker = cls._hint_strength(row, request.market_ticker, ticker=True)
+            company = cls._hint_strength(row, request.market_company)
+            return (int(ticker > 0) + int(company > 0), max(ticker, company))
+
+        tiers: Dict[Tuple[int, ...], List[str]] = {}
+        for url in ranked_urls:
+            tiers.setdefault(affinity(url), []).append(url)
+
+        selected: List[str] = []
+        for key in sorted(tiers, reverse=True):
+            selected.extend(cls._select_domain_diverse_urls(tiers[key], limit - len(selected)))
+            if len(selected) >= limit:
+                break
+        return selected
 
     @staticmethod
     def _select_domain_diverse_urls(urls: Sequence[str], limit: int) -> List[str]:
@@ -1217,10 +1324,18 @@ class InternetCapabilityService:
         This is deterministic query planning, not a claim of model reasoning.
         """
         query = request.query
+        hints: Sequence[Tuple[Optional[str], bool, bool]] = ()
         if mode == "docs":
-            for term in request.docs_query_terms:
-                if term.casefold() not in query.casefold():
-                    query = f"{query} {term}"
+            hints = (
+                (request.docs_product, False, False),
+                (request.docs_version, True, False),
+                *((term, False, False) for term in request.docs_target_doc_types),
+            )
+        elif mode == "stock_market":
+            hints = ((request.market_ticker, False, True), (request.market_company, False, False))
+        for term, version, ticker in hints:
+            if term and not self._matches_retrieval_hint(query, term, version=version, ticker=ticker):
+                query = f"{query} {term}"
         limit = min(self.max_expanded_queries, request.max_subqueries or self.max_expanded_queries)
         return self._generate_queries(query)[:limit]
 

@@ -28,6 +28,9 @@ _NON_DURABLE_FRAMING = re.compile(
 _COORD_STOP = r"(?=\s+(?:and|but)\s+(?:i(?:'m|'ve|'d|'ll|\s)|my\b)|[.!?]|$)"
 _COORD_COMMA_STOP = r"(?=\s+(?:and|but)\s+(?:i(?:'m|'ve|'d|'ll|\s)|my\b)|[.!?,;]|$)"
 
+_TIMEZONE_DECLARATION = re.compile(
+    r"(?i)\bmy\s+timezone\s+is\s+([A-Za-z][A-Za-z0-9_+\-/]{0,63})\b"
+)
 _RELATIONSHIP = re.compile(
     r"(?i)\bmy\s+"
     r"(wife|husband|partner|spouse|mother|mom|father|dad|son|daughter|"
@@ -321,6 +324,31 @@ def classify_general_user_facts(text: str) -> list[MemorySignal]:
                     semantic_class="identity" if location_type in {"birthplace", "origin"} else "location",
                     confidence=0.98,
                     extra=extra_loc,
+                )
+            )
+
+    timezone_decl = _TIMEZONE_DECLARATION.search(normalized)
+    if timezone_decl:
+        candidate = timezone_decl.group(1)
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            ZoneInfo(candidate)
+        except (ZoneInfoNotFoundError, ValueError):
+            candidate = ""
+        if candidate:
+            signals.append(
+                _profile_fact(
+                    text=timezone_decl.group(0),
+                    category="preference",
+                    attribute="timezone",
+                    value=candidate,
+                    semantic_class="preference",
+                    confidence=0.98,
+                    extra={
+                        "temporal_source": "explicit_user_statement",
+                        "validated": "iana",
+                    },
                 )
             )
 

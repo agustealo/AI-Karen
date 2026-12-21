@@ -11,7 +11,10 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Any, TYPE_CHECKING
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from ai_karen_engine.core.memory.contracts import GoalState
 
 from sqlalchemy import text
 
@@ -48,6 +51,56 @@ class PostgresPersonalizationRepository(PersonalizationRepository):
         uuid.UUID(tenant)
         uuid.UUID(user)
         return user, tenant
+
+    async def declared_timezone(self, user_id: str, tenant_id: str) -> str | None:
+        """Newest explicit user-declared IANA timezone from the profile owner.
+
+        Reads only the canonical Memory projection for this exact owner scope;
+        the row exists solely when the user stated the preference in an
+        explicit, consented turn (source_type records the declaration).
+        """
+        user, tenant = self._require_scope(user_id, tenant_id)
+        async with async_transaction_scope(tenant_id=tenant) as session:
+            value = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT pf.value
+                        FROM public.profile_fact pf
+                        WHERE pf.tenant_id = :tenant
+                          AND pf.user_id = :user
+                          AND pf.attribute = 'timezone'
+                          AND (pf.valid_to IS NULL OR pf.valid_to > now())
+                        ORDER BY pf.valid_from DESC NULLS LAST, pf.created_at DESC
+                        LIMIT 1
+                        """
+                    ),
+                    {"tenant": tenant, "user": user},
+                )
+            ).scalar_one_or_none()
+        candidate = ""
+        if isinstance(value, dict):
+            candidate = str(value.get("value") or value.get("text") or "").strip()
+        elif isinstance(value, str) and value.strip().startswith("{"):
+            try:
+                decoded = json.loads(value)
+                if isinstance(decoded, dict):
+                    candidate = str(
+                        decoded.get("value") or decoded.get("text") or ""
+                    ).strip()
+            except ValueError:
+                candidate = ""
+        else:
+            candidate = str(value or "").strip()
+        if not candidate:
+            return None
+        from zoneinfo import ZoneInfo
+
+        try:
+            ZoneInfo(candidate)
+        except Exception:
+            return None
+        return candidate
 
     async def health_check(self) -> UserModelHealthStatus:
         try:

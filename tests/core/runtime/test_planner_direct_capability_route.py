@@ -17,6 +17,8 @@ from ai_karen_engine.auth.models import UserData
 
 @pytest.mark.parametrize("query", [
     "Show my planner", "list my tasks", "What's on my planner?",
+    "What are we doing today, do I have anything planned?",
+    "Do I have anything planned today?", "What have I got scheduled today?",
 ])
 def test_explicit_planner_reads_route_to_governed_capability(query):
     resolved = resolve_capability_decision(query)
@@ -28,6 +30,7 @@ def test_explicit_planner_reads_route_to_governed_capability(query):
 
 @pytest.mark.parametrize("query", [
     "Delete my planner", "Complete my tasks", "Show your planner",
+    "What are we doing today on the search project?",
 ])
 def test_mutations_or_foreign_planners_do_not_match_read_route(query):
     assert resolve_capability_decision(query).intent != "planner.read"
