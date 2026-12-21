@@ -38,6 +38,7 @@ from prometheus_client import Counter, Histogram
 
 from ..search.search_query_planner import SearchQueryPlanner
 from ..search.search_result_processor import SearchResultProcessor
+from ..search.structured_extraction import PageExtraction, extract_page, extraction_spec
 from ..search.web_search_provider_registry import WebSearchProviderRegistry
 from ..search.web_search_client import (
     WebSearchClient, normalize_search_time_range, reported_publication_date,
@@ -447,6 +448,16 @@ class InternetCapabilityService:
             if budget is not None and budget.max_external_requests <= 0:
                 raise PermissionError("External request budget exhausted.")
 
+            if mode == "structured_extract":
+                try:
+                    extraction_spec(request.extraction)
+                except ValueError as exc:
+                    return {
+                        "query": request.query, "mode": mode, "status": "error",
+                        "success": False, "can_execute": False, "reason": str(exc),
+                        "sources": [], "results": [], "citations": [], "extractedData": None,
+                    }
+
             if mode == "weather":
                 from ..search.weather_observation_provider import fetch_weather_observation
                 try:
@@ -602,9 +613,6 @@ class InternetCapabilityService:
             else:
                 if mode == "structured_extract" and crawl_results:
                     crawl_results = await self._apply_extraction(crawl_results, request)
-                    if not any(page.get("extracted_content") for page in crawl_results):
-                        degraded = True
-                        warnings.append("No structured fields were extracted. Use a matching schema or selectors; model-based extraction requires a separately authorized runtime path.")
 
             processed_chunks = self.processor.process(crawl_results, request.query)
             await self._persist_article_documents(crawl_results, execution_context)
@@ -1076,12 +1084,9 @@ class InternetCapabilityService:
         seed_hosts = {(urlparse(url).hostname or "").lower() for url in pending}
         succeeded: List[Dict[str, Any]] = []
         attempts = 0
-        extraction_strategy = (
-            self.crawler._build_extraction_strategy(request.extraction)
-            if request.extraction and request.extraction.get("type") in {"css", "xpath"}
-            and hasattr(self.crawler, "_build_extraction_strategy")
-            else None
-        )
+        # Acquisition never executes an extraction DSL or model. The canonical
+        # deterministic extractor evaluates validated field rules on fetched pages.
+        extraction_strategy = None
 
         for depth in range(max_depth + 1):
             batch = pending[:limit - attempts]
@@ -1134,6 +1139,9 @@ class InternetCapabilityService:
                 ):
                     continue
                 page["depth"] = depth
+                if request.mode == "structured_extract" or request.extraction:
+                    # Attribute extracted values to the actual fetched destination.
+                    page["url"] = destination
                 successful.append(page)
             succeeded.extend(successful)
 
@@ -1240,6 +1248,45 @@ class InternetCapabilityService:
             if research_warning:
                 warnings = [*warnings, research_warning]
 
+        aggregated_extracted_data = None
+        if mode == "structured_extract" and status != "permission_denied":
+            try:
+                spec = extraction_spec(request.extraction)
+            except ValueError:
+                spec = None
+            if spec is not None:
+                requested_fields = [rule.name for rule in spec.rules]
+                records = []
+                for source in sources:
+                    fields = source.get("extracted_data")
+                    if source.get("evidence_level") != "fetched_page" or fields is None:
+                        continue
+                    records.append({
+                        "source_id": source["id"], "source_url": source["url"],
+                        "fields": fields,
+                        "missing_fields": [name for name in requested_fields if name not in fields],
+                    })
+                matched = sum(bool(record["fields"]) for record in records)
+                extraction_status = (
+                    "unavailable" if not records else "no_match" if not matched else
+                    "complete" if len(records) == len(crawl_results)
+                    and len(crawl_attempts) <= len(crawl_results)
+                    and all(not record["missing_fields"] for record in records)
+                    else "partial"
+                )
+                aggregated_extracted_data = {
+                    "status": extraction_status, "method": spec.method,
+                    "requested_fields": requested_fields, "records": records,
+                    "pages_attempted": len(crawl_attempts), "pages_fetched": len(crawl_results),
+                }
+                if extraction_status != "complete":
+                    degraded = True
+                    warnings = [*warnings, (
+                        "Structured extraction is incomplete: "
+                        f"{matched} of {len(crawl_results)} fetched pages yielded attributable fields "
+                        f"({extraction_status})."
+                    )]
+
         diagnostics = self._build_diagnostics(
             mode=mode,
             strategy=strategy,
@@ -1252,33 +1299,6 @@ class InternetCapabilityService:
             warnings=list(warnings),
             status=status,
         )
-
-        # Aggregate extracted data if multiple sources have it
-        aggregated_extracted_data = {}
-        for s in (sources or []):
-            if s.get("extracted_data"):
-                # If it's a list, we append it; if it's a dict, we merge it
-                s_data = s["extracted_data"]
-                if isinstance(s_data, list):
-                    if "items" not in aggregated_extracted_data:
-                        aggregated_extracted_data["items"] = []
-                    aggregated_extracted_data["items"].extend(s_data)
-                elif isinstance(s_data, dict):
-                    aggregated_extracted_data.update(s_data)
-                else:
-                    if "raw" not in aggregated_extracted_data:
-                        aggregated_extracted_data["raw"] = []
-                    aggregated_extracted_data["raw"].append(s_data)
-
-        # Merge top-level extraction data if present (e.g. from mode-specific logic)
-        if request.extraction and "items" not in aggregated_extracted_data and not aggregated_extracted_data:
-            # Check if any crawl results had it directly
-            for r in crawl_results:
-                if r.get("extracted_content"):
-                    ec = r["extracted_content"]
-                    if isinstance(ec, dict): aggregated_extracted_data.update(ec)
-                    elif isinstance(ec, list):
-                        aggregated_extracted_data.setdefault("items", []).extend(ec)
 
         response = {
             "query": request.query,
@@ -1586,179 +1606,31 @@ class InternetCapabilityService:
         crawl_results: List[Dict[str, Any]],
         request: InternetSearchRequest,
     ) -> List[Dict[str, Any]]:
-        if not request.extraction:
-            return crawl_results
-
-        extraction = dict(request.extraction or {})
-        extraction_type = extraction.get("type")
-        schema = extraction.get("schema")
-        instruction = extraction.get("instruction")
-        target_selectors = extraction.get("target_selectors") or {}
+        try:
+            spec = extraction_spec(request.extraction)
+        except ValueError:
+            spec = None
 
         extracted_results = []
-        for result in crawl_results:
-            html = result.get("html") or result.get("cleaned_html") or ""
-            markdown = result.get("markdown") or ""
-            text = result.get("text") or ""
-
-            # Crawling is data acquisition, not an inference authorization.
-            # Preserve deterministic native extraction if it actually ran.
-            extracted = result.get("extracted_content")
-            if extraction_type == "llm":
-                extracted = None
-            elif not extracted:
-                if extraction_type == "xpath":
-                    extracted = self._extract_xpath(html, target_selectors)
-                elif extraction_type == "css":
-                    extracted = self._extract_css(html, target_selectors)
-                elif schema:
-                    extracted = self._extract_schema(markdown, text, html, schema)
-                elif target_selectors:
-                    extracted = self._extract_css(html, target_selectors)
-                elif instruction:
-                    extracted = self._extract_instruction(text, instruction)
-
-            if extracted:
-                result = dict(result)
-                result["extracted_content"] = extracted
-                result["extraction_type"] = "structured"
-            elif extraction_type == "llm":
-                result = dict(result)
-                result.pop("extracted_content", None)
-
-            extracted_results.append(result)
-
-        return extracted_results
-
-    def _extract_jsonld(self, html: str) -> List[Dict[str, Any]]:
-        import re
-        import json
-
-        if not html:
-            return []
-
-        matches = re.findall(r'<script[^>]+type="application/ld\+json"[^>]*>(.*?)</script>', html, re.DOTALL | re.IGNORECASE)
-        results = []
-        for match in matches:
-            try:
-                data = json.loads(match)
-                if isinstance(data, dict):
-                    results.append(data)
-                elif isinstance(data, list):
-                    results.extend([item for item in data if isinstance(item, dict)])
-            except json.JSONDecodeError:
-                continue
-        return results
-
-    def _extract_css(self, html: str, selectors: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        from bs4 import BeautifulSoup
-
-        if not html or not selectors:
-            return None
-
-        soup = BeautifulSoup(html, "html.parser")
-        extracted: Dict[str, Any] = {}
-
-        for field, selector in selectors.items():
-            if isinstance(selector, str):
-                elements = soup.select(selector)
-                if elements:
-                    extracted[field] = elements[0].get_text(strip=True)
-            elif isinstance(selector, dict):
-                css = selector.get("css") or selector.get("selector")
-                attr = selector.get("attr")
-                if css:
-                    elements = soup.select(css)
-                    if elements:
-                        if attr:
-                            extracted[field] = elements[0].get(attr, "")
-                        else:
-                            extracted[field] = elements[0].get_text(strip=True)
-
-        return extracted or None
-
-    def _extract_xpath(self, html: str, selectors: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        try:
-            from lxml import etree
-
-            if not html or not selectors:
-                return None
-
-            tree = etree.HTML(html)
-            extracted: Dict[str, Any] = {}
-
-            for field, selector in selectors.items():
-                if isinstance(selector, str):
-                    nodes = tree.xpath(selector)
-                    if nodes:
-                        text = nodes[0].text_content() if hasattr(nodes[0], "text_content") else str(nodes[0])
-                        extracted[field] = text.strip()
-                elif isinstance(selector, dict):
-                    xpath = selector.get("xpath") or selector.get("selector")
-                    attr = selector.get("attr")
-                    if xpath:
-                        nodes = tree.xpath(xpath)
-                        if nodes:
-                            if attr:
-                                extracted[field] = nodes[0].get(attr, "")
-                            else:
-                                text = nodes[0].text_content() if hasattr(nodes[0], "text_content") else str(nodes[0])
-                                extracted[field] = text.strip()
-
-            return extracted or None
-        except ImportError:
-            logger.debug("lxml not available for XPath extraction")
-            return None
-
-    def _extract_schema(
-        self,
-        markdown: str,
-        text: str,
-        html: str,
-        schema: Any,
-    ) -> Optional[Dict[str, Any]]:
-        if not schema:
-            return None
-
-        if isinstance(schema, dict):
-            fields = schema.get("fields", schema)
-        elif isinstance(schema, list):
-            fields = {item: "" for item in schema}
-        else:
-            return None
-
-        source = markdown or text or html
-        if not source:
-            return None
-
-        extracted: Dict[str, Any] = {}
-        for field, pattern in fields.items() if isinstance(fields, dict) else []:
-            if isinstance(pattern, str):
-                import re
-                match = re.search(pattern, source, re.IGNORECASE)
-                if match:
-                    extracted[field] = match.group(1) if match.groups() else match.group(0)
-            elif callable(pattern):
+        for page in crawl_results:
+            result = dict(page)
+            # Never elevate arbitrary crawler-native output into a field receipt.
+            result.pop("extracted_content", None)
+            result.pop("_structured_extraction", None)
+            if spec is not None:
                 try:
-                    extracted[field] = pattern(source)
-                except Exception:
-                    continue
-
-        return extracted or None
-
-    def _extract_instruction(self, text: str, instruction: str) -> Optional[Dict[str, Any]]:
-        if not text or not instruction:
-            return None
-
-        instruction_lower = instruction.lower()
-        if "list" in instruction_lower or "extract all" in instruction_lower:
-            lines = [line.strip() for line in text.splitlines() if line.strip()]
-            return {"items": lines[:50], "count": len(lines[:50])}
-
-        if "summary" in instruction_lower or "summarize" in instruction_lower:
-            return {"summary": self._summarize_text(text, 500)}
-
-        return {"text": self._summarize_text(text, 1000)}
+                    record = extract_page(result, spec)
+                except ImportError:
+                    # Optional parser unavailable; do not fabricate extracted data.
+                    logger.warning("Structured extraction parser unavailable", extra={"method": spec.method})
+                else:
+                    result["_structured_extraction"] = record
+                    if record.fields:
+                        result["extracted_content"] = {
+                            name: field["value"] for name, field in record.fields.items()
+                        }
+            extracted_results.append(result)
+        return extracted_results
 
     async def _extract_llm_fallback(
         self,
@@ -1785,7 +1657,10 @@ class InternetCapabilityService:
             if isinstance(item, dict):
                 if item.get("success") is False:
                     continue
-                normalized.append(item)
+                normalized.append({
+                    key: value for key, value in item.items()
+                    if key not in {"_structured_extraction", "extracted_content"}
+                })
                 continue
 
             if getattr(item, "success", True) is False:
@@ -1933,15 +1808,20 @@ class InternetCapabilityService:
                 or urlparse(url).netloc
             )
             clean_passages = self.processor._chunk([result])
-            if not clean_passages:
+            extraction = result.get("_structured_extraction")
+            extracted_fields = extraction.fields if isinstance(extraction, PageExtraction) else None
+            if not clean_passages and not extracted_fields:
                 continue
-            preview_source = clean_passages[0]["content"]
+            preview_source = (
+                clean_passages[0]["content"] if clean_passages else
+                next(iter(extracted_fields.values()))["evidence"]
+            )
             readable_content = self.processor.readable_preview(result)
             # Keep the actual document separate from the ranked excerpt. Bounded
             # inline content is a preview, never silently described as complete.
             document = str(result.get("markdown") or result.get("text") or "")
             max_inline_chars = 32000
-            article_complete = len(document) <= max_inline_chars
+            article_complete = bool(document) and len(document) <= max_inline_chars
             article_body = document[:max_inline_chars]
             bounded_markdown = article_body if article_complete else None
             content_hash = hashlib.sha256(document.encode()).hexdigest()
@@ -1966,7 +1846,7 @@ class InternetCapabilityService:
                     "content_ref": f"content:{content_hash[:16]}",
                     "article_id": result.get("article_id"),
                     "content_hash": content_hash[:16],
-                    "extracted_data": None,  # Raw structured output is not a consumer-safe unbounded field.
+                    "extracted_data": extracted_fields,  # Only bounded, locally validated field receipts.
                     "publishedDate": reported_publication_date(
                         metadata.get("published_date") or metadata.get("article:published_time")
                     )[0],

@@ -426,7 +426,8 @@ export function ExtractedDataPanel({ response }: PanelProps) {
         <div className="mt-5 flex flex-wrap gap-3">
           <MetricPill label="Schema" value={response.mode || 'default'} />
           <MetricPill label="Payload Size" value={`${(JSON.stringify(copiedPayload).length / 1024).toFixed(1)} KB`} />
-          <MetricPill label="Status" value="Verified" />
+          <MetricPill label="Status" value={response.mode === 'structured_extract' && typeof response.extractedData?.status === 'string'
+            ? response.extractedData.status : response.diagnostics?.degraded ? 'Degraded' : response.status || 'Returned'} />
         </div>
       </div>
 

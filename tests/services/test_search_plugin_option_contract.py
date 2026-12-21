@@ -925,6 +925,94 @@ async def test_deterministic_schema_extraction_still_works_without_model():
     assert results[0]["extracted_content"] == {"price": "100"}
 
 
+@pytest.mark.parametrize("pattern", ["(a+)+", "a.*b", "(a|aa)+", r"(a)\1", "", "a+a+"])
+def test_extraction_rejects_unbounded_or_ambiguous_patterns(pattern):
+    from ai_karen_engine.services.search.structured_extraction import extraction_spec
+
+    with pytest.raises(ValueError):
+        extraction_spec({"type": "schema", "schema": {"price": pattern}})
+
+
+@pytest.mark.asyncio
+async def test_extraction_keeps_conflicting_values_with_exact_source_and_missing_fields():
+    import time
+
+    service = InternetCapabilityService()
+    request = InternetSearchRequest.from_payload(
+        "extract price", {"mode": "structured_extract", "extraction": {
+            "type": "schema", "schema": {"fields": {
+                "price": r"USD ([0-9]+)", "stock": r"Stock ([0-9]+)",
+            }},
+        }},
+    )
+    pages = await service._apply_extraction([
+        {"url": "https://first.example/item", "text": "Item price USD 100 and Stock 0. " * 8,
+         "extracted_content": {"price": "forged"}},
+        {"url": "https://second.example/item", "text": "Item price USD 250. " * 8,
+         "extracted_content": {"stock": "forged"}},
+    ], request)
+    response = service._build_response(
+        request=request, mode="structured_extract", strategy={}, expanded_queries=[request.query],
+        urls=[page["url"] for page in pages], crawl_results=pages, processed_chunks=[],
+        start_time=time.perf_counter(), degraded=False, warnings=[],
+        execution_context=SimpleNamespace(correlation_id="test", request_id="test"),
+        crawl_attempts=[page["url"] for page in pages],
+    )
+    data = response["extractedData"]
+    assert data["status"] == "partial"
+    assert response["diagnostics"]["degraded"]
+    first, second = data["records"]
+    assert first["source_url"] == pages[0]["url"]
+    assert first["fields"]["price"] == {"value": "100", "evidence": "USD 100", "method": "schema"}
+    assert first["fields"]["stock"]["value"] == "0"
+    assert second["source_url"] == pages[1]["url"]
+    assert second["fields"]["price"]["value"] == "250"
+    assert second["missing_fields"] == ["stock"]
+    assert "forged" not in str(data)
+
+
+@pytest.mark.asyncio
+async def test_instruction_only_extraction_is_not_a_successful_summary():
+    service = object.__new__(InternetCapabilityService)
+    request = InternetSearchRequest.from_payload("extract price", {
+        "extraction": {"type": "instruction", "instruction": "summarize"},
+    })
+    assert await service._apply_extraction([
+        {"text": "Price USD 100", "extracted_content": {"unverified": "old"}},
+    ], request) == [{"text": "Price USD 100"}]
+
+
+@pytest.mark.asyncio
+async def test_invalid_extraction_stops_before_discovery():
+    from unittest.mock import AsyncMock
+
+    service = InternetCapabilityService()
+    service._authorize = AsyncMock()
+    service._get_relevant_urls = AsyncMock()
+    service._crawl_many = AsyncMock()
+    response = await service.execute("extract price", {
+        "mode": "structured_extract",
+        "extraction": {"type": "schema", "schema": {"price": "(a+)+"}},
+    })
+    assert response["status"] == "error"
+    assert response["can_execute"] is False
+    assert response["extractedData"] is None
+    service._authorize.assert_awaited_once()
+    service._get_relevant_urls.assert_not_awaited()
+    service._crawl_many.assert_not_awaited()
+
+
+def test_xpath_extraction_uses_actual_element_text_and_attribute():
+    from ai_karen_engine.services.search.structured_extraction import extraction_spec, extract_page
+
+    spec = extraction_spec({"type": "xpath", "target_selectors": {
+        "name": "//h1", "code": {"selector": "//span", "attr": "data-code"},
+    }})
+    receipt = extract_page({"html": '<h1>Actual name</h1><span data-code="0">Ignore</span>'}, spec)
+    assert receipt.fields["name"]["value"] == "Actual name"
+    assert receipt.fields["code"]["value"] == "0"
+
+
 @pytest.mark.parametrize("kind", ["llm", "schema", "instruction"])
 def test_browser_sdk_never_constructs_an_ungoverned_model_strategy(kind):
     from ai_karen_engine.integrations.web.crawl4ai_integration import Crawl4AIIntegration
