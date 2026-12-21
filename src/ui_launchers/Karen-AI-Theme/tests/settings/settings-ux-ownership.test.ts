@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const settings = readFileSync(resolve(process.cwd(), 'src/components/settings/SettingsDialog.tsx'), 'utf8');
+const dashboard = readFileSync(resolve(process.cwd(), 'src/app/dashboard/page.tsx'), 'utf8');
 const models = readFileSync(resolve(process.cwd(), 'src/components/settings/ModelSettings.tsx'), 'utf8');
 const expression = readFileSync(resolve(process.cwd(), 'src/components/settings/ExpressionSettings.tsx'), 'utf8');
 const downloads = readFileSync(resolve(process.cwd(), 'src/components/settings/ModelDownloads.tsx'), 'utf8');
@@ -130,6 +131,15 @@ describe('settings UX ownership contract', () => {
     expect(privacy).toContain('setRequestStatus(null)');
     expect(privacy).toContain('setRequestStatus(response)');
     expect(privacy).toContain('setLastRequest(response)');
+  });
+
+  it('keeps durable Facts out of Application Settings ownership', () => {
+    expect(settings).not.toContain("id: 'personal-facts'");
+    expect(settings).not.toContain("<PersonalFactsSettings />");
+    expect(dashboard).toContain('import PersonalFactsSettings from "@/components/settings/PersonalFactsSettings";');
+    expect(dashboard).toContain('personalFacts: (');
+    expect(dashboard).toContain('<PersonalFactsSettings />');
+    expect(facts).toContain('What KAREN remembers about you');
   });
 
   it('keeps notification local draft status synchronized with backend save outcomes', () => {
