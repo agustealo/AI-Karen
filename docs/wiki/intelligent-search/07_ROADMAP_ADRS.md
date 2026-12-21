@@ -129,8 +129,8 @@ The three shipped clients display the actual returned mode and never retry a
 denied runtime request via the plugin. Explicit extraction, crawl and
 specialized mode controls remain on the existing governed plugin route.
 
-Original dependency order: #1628 canonical mode selection and #1629 article
-authority were incorporated into #1631; #1632 implemented provider filter,
+Original dependency order: #1628 canonical mode selection was incorporated into
+#1631; #1629 supplied article authority and #1632 implemented provider filter,
 research and extraction contracts separately. The consolidated candidate below
 now carries all four slices for joint review and exact-head acceptance.
 54 focused UI contracts passed; 9 resolver/binding cases and 4 refusals passed.
@@ -145,9 +145,11 @@ not implied by these source checks. Production hold remains active.
   provenance, daily window, clarification/resume and all other main changes.
   The four overlapping files were merged against the verified common base;
   the ledger's concurrent append was resolved by preserving both entries.
-- Integrate #1632 at `9ef7355cb215` into the same candidate. The #1628/#1629
-  changes are already ancestors of #1631. The four shared search/contract
-  files merged without textual conflicts. No duplicated authority, new
+- Integrate #1632 at `9ef7355cb215` into the same candidate. #1628 is an ancestor of #1631. The four shared
+  search/contract files merged without textual conflicts. Final ancestry audit
+  showed #1629 was not yet included; merge its exact three-file source changes
+  (lazy scoped article service, regression tests and ownership ledger) and add
+  that PR head as a merge parent. No duplicated authority, new
   router, provider, graph, or execution path is introduced by integration.
 - Keep predecessor PRs as review evidence until the consolidated candidate
   is independently reviewed and passes merge-stage gates. Their prior
@@ -156,3 +158,5 @@ not implied by these source checks. Production hold remains active.
 - Structured extraction continues to require explicit deterministic field
   rules. General semantic extraction, live acquisition, signed-in end-to-end
   acceptance and model-specific capability qualification are not proven.
+
+- Focused integrated checks: 54/54 Search API and payload tests passed; 24 sprint Python files compiled, eight invalid patterns rejected and eight isolated extraction/response cases passed. The final article-wiring follow-up compiled; durable article readback and complete backend/live verification remain pending.

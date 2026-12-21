@@ -29,7 +29,16 @@ class WebSearchTool(BaseTool):
 
     def _get_service(self):
         if self._service is None:
-            self._service = InternetCapabilityService()
+            # Both governed search entrypoints use the same configured,
+            # scoped article authority. Resolve it lazily after tool admission
+            # so discovery does not initialize persistence on rejected calls.
+            from ai_karen_engine.services.database.repositories.repository_factory import (
+                get_runtime_search_article_service,
+            )
+
+            self._service = InternetCapabilityService(
+                article_service=get_runtime_search_article_service(),
+            )
         return self._service
 
     def _create_metadata(self) -> ToolMetadata:

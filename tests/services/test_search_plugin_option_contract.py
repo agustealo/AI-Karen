@@ -672,11 +672,13 @@ async def test_discovery_filters_disallowed_sources_before_crawling():
 
 
 @pytest.mark.asyncio
-async def test_web_search_tool_preserves_declared_retrieval_restrictions():
-    from unittest.mock import AsyncMock
+@pytest.mark.parametrize("storage_available", [True, False])
+async def test_web_search_tool_preserves_declared_retrieval_restrictions(monkeypatch, storage_available):
+    from unittest.mock import AsyncMock, MagicMock
 
+    from ai_karen_engine.services.database.repositories import repository_factory
     from ai_karen_engine.services.tooling.tool_service import ToolInput
-    from ai_karen_engine.tools.web_search_tool import WebSearchTool
+    from ai_karen_engine.tools import web_search_tool
 
     from ai_karen_engine.auth.models import UserData
     from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
@@ -701,9 +703,14 @@ async def test_web_search_tool_preserves_declared_retrieval_restrictions():
     meter = ExecutionBudgetMeter(plan.budget)
     runtime.bind_runtime_model_authority(plan, meter)
     assert await meter.reserve_tool_call()
-    tool = WebSearchTool()
+    article_service = object() if storage_available else None
+    article_factory = MagicMock(return_value=article_service)
     service = SimpleNamespace(execute=AsyncMock(return_value={"results": []}))
-    tool._service = service
+    acquisition_factory = MagicMock(return_value=service)
+    monkeypatch.setattr(repository_factory, "get_runtime_search_article_service", article_factory)
+    monkeypatch.setattr(web_search_tool, "InternetCapabilityService", acquisition_factory)
+    tool = web_search_tool.WebSearchTool()
+    article_factory.assert_not_called()
     result = await tool.execute(ToolInput(
         tool_name="web_search",
         parameters={
@@ -728,6 +735,10 @@ async def test_web_search_tool_preserves_declared_retrieval_restrictions():
     ))
     assert result.success
     assert service.execute.await_args.kwargs["execution_meter"] is meter
+    article_factory.assert_called_once_with()
+    acquisition_factory.assert_called_once_with(article_service=article_service)
+    assert tool._get_service() is service
+    article_factory.assert_called_once_with()
     options = service.execute.await_args.kwargs["config_override"]
     request = InternetSearchRequest.from_payload("release notes", options)
     assert request.allowed_domains == ["example.org"]
@@ -1156,16 +1167,20 @@ async def test_unbound_search_cannot_use_generic_tool_ingress_or_cache(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_raw_search_tool_without_original_authority_never_acquires():
-    from unittest.mock import AsyncMock
-    from ai_karen_engine.tools.web_search_tool import WebSearchTool
+async def test_raw_search_tool_without_original_authority_never_acquires(monkeypatch):
+    from unittest.mock import MagicMock
+    from ai_karen_engine.services.database.repositories import repository_factory
+    from ai_karen_engine.tools import web_search_tool
 
-    tool = WebSearchTool()
-    acquisition = AsyncMock()
-    tool._service = SimpleNamespace(execute=acquisition)
+    article_factory = MagicMock()
+    acquisition_factory = MagicMock()
+    monkeypatch.setattr(repository_factory, "get_runtime_search_article_service", article_factory)
+    monkeypatch.setattr(web_search_tool, "InternetCapabilityService", acquisition_factory)
+    tool = web_search_tool.WebSearchTool()
     with pytest.raises(PermissionError, match="Original runtime search authority"):
         await tool._execute({"query": "release notes"}, {
             "user_id": "user-1", "tenant_id": "tenant-1",
             "allowed_capabilities": ["web.search"],
         })
-    acquisition.assert_not_awaited()
+    article_factory.assert_not_called()
+    acquisition_factory.assert_not_called()
