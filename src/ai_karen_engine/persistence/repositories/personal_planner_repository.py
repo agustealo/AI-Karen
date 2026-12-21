@@ -44,14 +44,17 @@ class PersonalPlannerRepository:
         """Read bounded canonical commitments, never across ownership scopes."""
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 20:
             raise ValueError("Planner read limit must be between 1 and 20")
+        # Validate the window before touching storage so callers always get a
+        # deterministic contract error, never an empty-looking result.
+        params = {"tenant": tenant_id, "owner": owner_id, "limit": limit}
+        date_filter = ""
+        if due_range:
+            start, end = due_range
+            if start.utcoffset() is None or end.utcoffset() is None or start >= end:
+                raise ValueError("Invalid planner date range")
+            date_filter = " AND due_at >= :start AND due_at < :end"
+            params.update(start=start, end=end)
         async with async_transaction_scope(str(tenant_id)) as session:
-            date_filter = " AND due_at >= :start AND due_at < :end" if due_range else ""
-            params = {"tenant": tenant_id, "owner": owner_id, "limit": limit}
-            if due_range:
-                start, end = due_range
-                if start.utcoffset() is None or end.utcoffset() is None or start >= end:
-                    raise ValueError("Invalid planner date range")
-                params.update(start=start, end=end)
             result = await session.execute(
                 text(f"""SELECT {_COLUMNS} FROM public.personal_planner_commitments
                             WHERE tenant_id=:tenant AND owner_id=:owner {date_filter}

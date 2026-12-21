@@ -1350,7 +1350,7 @@ class ChatRuntime:
                         user_id=ctx.user_id,
                         attribute="timezone",
                     )
-                    if decision.intent == "time.current" else None
+                    if decision.intent in {"time.current", "planner.read"} else None
                 )
                 direct_result = (
                     await self._execute_personal_planner_mutation(request, decision, plan, meter)

@@ -8,7 +8,7 @@ executes tasks, creates memory, or permits caller-supplied ownership scope.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -75,13 +75,24 @@ class PersonalPlannerService:
             tenant_id=identity.tenant_id, owner_id=identity.owner_id, limit=limit,
         )
 
+    @staticmethod
+    def local_day_window(timezone: str, on_date: date) -> tuple[datetime, datetime]:
+        """Half-open aware window [local midnight, next local midnight).
+
+        Computing the next boundary from the local date (not from
+        ``start + 24h``) keeps DST-transition days correct: 23h in spring,
+        25h in autumn.
+        """
+        zone = ZoneInfo(timezone)
+        start = datetime.combine(on_date, time.min, zone)
+        end = datetime.combine(on_date + timedelta(days=1), time.min, zone)
+        return start, end
+
     async def list_today(self, *, user: UserData, timezone: str) -> list[PersonalCommitment]:
         identity = PlannerPrincipal.from_authenticated_user(user)
         _authorize(user, Permission.PLANNER_READ)
-        zone = ZoneInfo(timezone)
-        today = datetime.now(zone).date()
-        start = datetime.combine(today, time.min, zone)
-        end = datetime.combine(today + timedelta(days=1), time.min, zone)
+        today = datetime.now(ZoneInfo(timezone)).date()
+        start, end = self.local_day_window(timezone, today)
         return await self._repository.list_owned(
             tenant_id=identity.tenant_id, owner_id=identity.owner_id,
             due_range=(start, end),
