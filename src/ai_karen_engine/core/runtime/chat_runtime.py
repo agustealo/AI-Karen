@@ -4482,6 +4482,7 @@ class ChatRuntime:
             request, canonical_history_verified=canonical_history_verified,
         ):
             self._resolve_pending_weather_followup(request)
+            self._resolve_pending_planner_timezone_followup(request)
 
     @staticmethod
     def _discard_untrusted_clarification_metadata(
@@ -5329,6 +5330,62 @@ class ChatRuntime:
             **dict(request.metadata or {}),
             "weather_followup_location": location,
             "weather_followup_resolved": True,
+        }
+
+    @staticmethod
+    def _resolve_pending_planner_timezone_followup(
+        request: ChatExecutionRequest,
+    ) -> None:
+        """Complete a pending planner-timezone question from this transcript.
+
+        Only an immediately preceding, explicit assistant clarification may
+        supply the timezone; the attended user's own reply is the recognized
+        ``user_selected`` provenance. Never inferred from device, profile, or
+        unrelated timezone mentions.
+        """
+        import re
+
+        messages = request.messages
+        if len(messages) < 3:
+            return
+        current = messages[-1]
+        previous = messages[-2]
+        if (
+            str(current.get("role", "")).lower() != "user"
+            or str(previous.get("role", "")).lower() != "assistant"
+        ):
+            return
+        if (
+            str(previous.get("content", "")).strip()
+            != "What timezone should I use to check today's planner?"
+        ):
+            return
+        timezone_value = " ".join(str(current.get("content", "")).split())
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_+\-/]{0,63}", timezone_value):
+            return
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            ZoneInfo(timezone_value)
+        except (ZoneInfoNotFoundError, ValueError):
+            return
+        # Require the preceding user turn to be an actual planner read.
+        preceding_user = next(
+            (str(msg.get("content", "")) for msg in reversed(messages[:-2])
+             if str(msg.get("role", "")).lower() == "user"),
+            "",
+        )
+        from ai_karen_engine.core.cortex.routing_intents import (
+            resolve_capability_decision,
+        )
+
+        if resolve_capability_decision(preceding_user).intent != "planner.read":
+            return
+        current["content"] = "What are we doing today, do I have anything planned?"
+        request.metadata = {
+            **dict(request.metadata or {}),
+            "timezone": timezone_value,
+            "timezone_source": "user_selected",
         }
 
     async def _decide(self, request: ChatExecutionRequest) -> ExecutionDecision:
