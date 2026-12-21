@@ -8,7 +8,9 @@ executes tasks, creates memory, or permits caller-supplied ownership scope.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from ai_karen_engine.auth.models import UserData
 from ai_karen_engine.auth.rbac_middleware import Permission, get_rbac_manager
@@ -73,13 +75,64 @@ class PersonalPlannerService:
             tenant_id=identity.tenant_id, owner_id=identity.owner_id, limit=limit,
         )
 
+    @staticmethod
+    def local_day_window(timezone: str, on_date: date) -> tuple[datetime, datetime]:
+        """Half-open aware window [local midnight, next local midnight).
+
+        Computing the next boundary from the local date (not from
+        ``start + 24h``) keeps DST-transition days correct: 23h in spring,
+        25h in autumn.
+        """
+        zone = ZoneInfo(timezone)
+        start = datetime.combine(on_date, time.min, zone)
+        end = datetime.combine(on_date + timedelta(days=1), time.min, zone)
+        return start, end
+
+    async def list_today(self, *, user: UserData, timezone: str) -> list[PersonalCommitment]:
+        identity = PlannerPrincipal.from_authenticated_user(user)
+        _authorize(user, Permission.PLANNER_READ)
+        today = datetime.now(ZoneInfo(timezone)).date()
+        start, end = self.local_day_window(timezone, today)
+        return await self._repository.list_owned(
+            tenant_id=identity.tenant_id, owner_id=identity.owner_id,
+            due_range=(start, end),
+        )
+
+    _OPEN_STATUSES = ["todo", "in_progress"]
+
+    async def list_overdue(self, *, user: UserData, timezone: str,
+                           limit: int = 5) -> list[PersonalCommitment]:
+        """Bounded open commitments whose due time precedes today's local start."""
+        identity = PlannerPrincipal.from_authenticated_user(user)
+        _authorize(user, Permission.PLANNER_READ)
+        today = datetime.now(ZoneInfo(timezone)).date()
+        start, _end = self.local_day_window(timezone, today)
+        return await self._repository.list_owned(
+            tenant_id=identity.tenant_id, owner_id=identity.owner_id,
+            limit=limit, due_before=start, statuses=list(self._OPEN_STATUSES),
+        )
+
+    async def list_undated(self, *, user: UserData,
+                           limit: int = 5) -> list[PersonalCommitment]:
+        """Bounded open commitments without any due time ("Unscheduled")."""
+        identity = PlannerPrincipal.from_authenticated_user(user)
+        _authorize(user, Permission.PLANNER_READ)
+        return await self._repository.list_owned(
+            tenant_id=identity.tenant_id, owner_id=identity.owner_id,
+            limit=limit, undated=True, statuses=list(self._OPEN_STATUSES),
+        )
+
     async def list_presentation(
         self, *, user: UserData, correlation_id: str, limit: int = 20,
+        today_timezone: str | None = None,
     ) -> dict:
         """Read-only presentation derived exclusively from authorized planner records."""
         if not isinstance(correlation_id, str) or not 1 <= len(correlation_id) <= 120:
             raise ValueError("Valid planner correlation ID required")
-        commitments = await self.list_owned(user=user, limit=limit)
+        commitments = (
+            await self.list_today(user=user, timezone=today_timezone)
+            if today_timezone else await self.list_owned(user=user, limit=limit)
+        )
         if not commitments:
             return {"presentation": None, "empty": True}
         candidate = {

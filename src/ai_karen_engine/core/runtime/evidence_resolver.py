@@ -163,6 +163,7 @@ class RuntimeEvidenceResolver:
             "residence_location": "where do i live",
             "work_location": "where do i work",
             "current_location": "where am i currently",
+            "timezone": "what is my timezone",
         }
         return canonical_queries.get(attribute, query)
 
