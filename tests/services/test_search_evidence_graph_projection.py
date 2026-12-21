@@ -149,3 +149,34 @@ def test_workspace_projection_bounds_passages_and_rejects_malformed_rows():
     assert len(result["results"]) == MAX_EVIDENCE_PASSAGES - 2
     assert result["evidenceGraph"]["truncated"] is True
     assert all(len(row["content"]) == 1500 and "score" not in row for row in result["results"])
+
+
+def test_workspace_diagnostics_preserve_observation_and_reject_unvalidated_data():
+    from ai_karen_engine.services.search.evidence_graph_projection import (
+        project_search_workspace_evidence,
+    )
+
+    diag = {
+        "mode": "news", "status": "ok", "strategy": "default", "degraded": True,
+        "latencyMs": 220, "sourceCount": 2, "urlsFound": 3, "pagesCrawled": 1,
+        "chunksProduced": 4, "warnings": ["One crawl failed"], "secret": "ignored",
+    }
+    crawl = {
+        "enabled": True, "engine": "crawl4ai", "status": "degraded",
+        "pages_requested": 2, "pages_succeeded": 1, "pages_failed": 1,
+        "latency_ms": 120, "capabilities": {"deep_traversal": False, "unknown": True},
+        "degraded": True, "degradation_reason": "One crawl failed", "secret": "ignored",
+    }
+    acquisition = {"mode": "news", "diagnostics": diag, "crawl": crawl, "insights": ["Observed evidence"]}
+    projected = project_search_workspace_evidence([], [], acquisition=acquisition)
+    assert projected["diagnostics"] == {k: v for k, v in diag.items() if k != "secret"}
+    assert projected["crawl"] == {
+        **{k: v for k, v in crawl.items() if k not in ("secret", "capabilities")},
+        "capabilities": {"deep_traversal": False},
+    }
+    assert projected["insights"] == acquisition["insights"]
+    invalid = project_search_workspace_evidence([], [], acquisition={
+        **acquisition, "diagnostics": {**diag, "mode": "docs"},
+        "crawl": {**crawl, "pages_requested": True},
+    })
+    assert "diagnostics" not in invalid and "crawl" not in invalid

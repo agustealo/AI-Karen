@@ -60,3 +60,26 @@ def test_search_retrieval_ingress_reuses_canonical_validation():
     for invalid in ({"max_urls": True}, {"max_urls": 26}, {"prefer_recent": "false"}, {"authorized_plan": {}}):
         with pytest.raises(ValidationError):
             ChatStreamRequest(message="release notes", search_retrieval_options=invalid)
+
+
+def test_advanced_search_ingress_validation_and_transport_parity():
+    import pytest
+    from pydantic import ValidationError
+    from ai_karen_engine.api_routes.chat.runtime import ChatRequest, ChatStreamRequest
+
+    for options in (
+        {"mode": "news", "time_range": "w", "prefer_recent": False},
+        {"mode": "docs", "product": "FastAPI", "version": "0.115", "target_doc_types": ["reference"]},
+        {"mode": "deep_research", "max_subqueries": 3},
+    ):
+        http = ChatRequest(messages=[{"content": "topic"}], search_retrieval_options=options)
+        sse = ChatStreamRequest(message="topic", search_retrieval_options=options)
+        assert http.search_retrieval_options.to_runtime() == sse.search_retrieval_options.to_runtime()
+        assert http.search_retrieval_options.to_runtime().mode == options["mode"]
+    for invalid in (
+        {"mode": "auto"}, {"mode": "news", "product": "FastAPI"},
+        {"mode": "deep_research", "max_subqueries": True},
+        {"mode": "deep_research", "max_subqueries": 6},
+    ):
+        with pytest.raises(ValidationError):
+            ChatStreamRequest(message="topic", search_retrieval_options=invalid)

@@ -1797,9 +1797,9 @@ class InternetCapabilityService:
         degraded: bool,
     ) -> List[str]:
         insights = [
-            f"Mode classified as {mode}.",
+            f"Search mode: {mode}.",
             f"Discovered {urls_found} candidate URLs and crawled {pages_crawled} pages.",
-            f"Prepared {len(results)} ranked result cards from live crawl output.",
+            f"Prepared {len(results)} ranked result cards from available search evidence.",
         ]
 
         if sources:

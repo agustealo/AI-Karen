@@ -134,6 +134,8 @@ def project_search_evidence_graph(
 def project_search_workspace_evidence(
     sources: Sequence[Mapping[str, Any]],
     passages: object,
+    *,
+    acquisition: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Bound the live workspace projection to sources delivered by ChatRuntime.
 
@@ -177,4 +179,57 @@ def project_search_workspace_evidence(
             fetched_passages.append(row)
     graph = project_search_evidence_graph(source_rows, fetched_passages)
     graph["truncated"] = graph["truncated"] or len(rows) > MAX_EVIDENCE_PASSAGES
-    return {"results": ranked, "evidenceGraph": graph}
+    result = {"results": ranked, "evidenceGraph": graph}
+    if acquisition is not None:
+        result.update(_project_workspace_diagnostics(acquisition))
+    return result
+
+
+def _project_workspace_diagnostics(acquisition: Mapping[str, Any]) -> dict[str, Any]:
+    """Allowlist observed acquisition data; never manufacture counters."""
+    def count(value: object) -> bool:
+        return type(value) is int and 0 <= value <= (2 ** 53 - 1)
+
+    def texts(value: object) -> list[str]:
+        return [item[:512] for item in value[:8] if isinstance(item, str)] if isinstance(value, list) else []
+
+    projected: dict[str, Any] = {}
+    diag = acquisition.get("diagnostics")
+    metrics = ("latencyMs", "sourceCount", "urlsFound", "pagesCrawled", "chunksProduced")
+    if (
+        isinstance(diag, Mapping)
+        and diag.get("mode") == acquisition.get("mode")
+        and diag.get("status") in ("ok", "degraded")
+        and isinstance(diag.get("strategy"), str)
+        and type(diag.get("degraded")) is bool
+        and all(count(diag.get(key)) for key in metrics)
+    ):
+        projected["diagnostics"] = {
+            "mode": diag["mode"], "status": diag["status"],
+            "strategy": diag["strategy"][:100], "degraded": diag["degraded"],
+            "warnings": texts(diag.get("warnings")),
+            **{key: diag[key] for key in metrics},
+        }
+    crawl = acquisition.get("crawl")
+    counters = ("pages_requested", "pages_succeeded", "pages_failed", "latency_ms")
+    if (
+        isinstance(crawl, Mapping)
+        and crawl.get("engine") in ("crawl4ai", "unavailable")
+        and crawl.get("status") in ("ok", "degraded")
+        and type(crawl.get("enabled")) is bool
+        and type(crawl.get("degraded")) is bool
+        and all(count(crawl.get(key)) for key in counters)
+        and isinstance(crawl.get("capabilities"), Mapping)
+        and type(crawl["capabilities"].get("deep_traversal")) is bool
+    ):
+        projected["crawl"] = {
+            "engine": crawl["engine"], "status": crawl["status"],
+            "enabled": crawl["enabled"], "degraded": crawl["degraded"],
+            "capabilities": {"deep_traversal": crawl["capabilities"]["deep_traversal"]},
+            **{key: crawl[key] for key in counters},
+            **({"degradation_reason": crawl["degradation_reason"][:512]}
+               if isinstance(crawl.get("degradation_reason"), str) else {}),
+        }
+    if isinstance(acquisition.get("insights"), list):
+        projected["insights"] = texts(acquisition["insights"])
+    return projected

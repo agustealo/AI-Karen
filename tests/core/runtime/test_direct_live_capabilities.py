@@ -2260,3 +2260,49 @@ def test_delegation_recognition_does_not_consume_compound_or_factual_requests(te
     from ai_karen_engine.core.cortex.routing_intents import is_delegated_choice_reply
 
     assert not is_delegated_choice_reply(text)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["news", "docs", "deep_research"])
+@pytest.mark.parametrize("matched", [True, False])
+async def test_workspace_advanced_mode_reaches_authorized_tool_without_downgrade(mode, matched):
+    from ai_karen_engine.core.runtime.chat_runtime_contract import SearchRetrievalOptions
+
+    decider = CortexExecutionDecider(force_graph=False)
+    decider._intelligence = SimpleNamespace(analyze=AsyncMock(return_value=_analysis()))
+    request = _request("Public transport in Nairobi")
+    request.search_retrieval_options = SearchRetrievalOptions(
+        mode=mode, allowed_domains=("example.org",),
+    )
+    decision = await decider.decide(request)
+    assert decision.intent == "search.general"
+    plan = _plan(tools=["web_search"], plugins=["intelligent-search"], capabilities=["web.search"])
+    meter = ExecutionBudgetMeter(plan.budget)
+    meter.start()
+    tool_service = SimpleNamespace(execute_tool=AsyncMock(return_value=SimpleNamespace(
+        success=True, error=None, result={
+            "mode": mode if matched else "general", "status": "ok",
+            "sources": [{
+                "url": "https://example.org/report", "title": "Report",
+                "snippet": "Observed evidence",
+            }],
+        },
+    )))
+    with (
+        patch("ai_karen_engine.core.runtime.direct_capability_executor.get_tool_service", return_value=tool_service),
+        patch("ai_karen_engine.core.runtime.direct_capability_executor.get_plugin_service") as plugin,
+    ):
+        result = await DirectCapabilityExecutor().execute(
+            request=request, decision=decision, plan=plan, meter=meter,
+        )
+    call = tool_service.execute_tool.await_args.args[0]
+    assert call.parameters == {
+        "query": "Public transport in Nairobi", "mode": mode, "allowed_domains": ["example.org"],
+    }
+    assert call.user_context["authorized_plan"] is plan
+    assert call.user_context["execution_meter"] is meter
+    assert result.success is matched
+    plugin.assert_not_called()
+    if not matched:
+        assert not result.sources
+        assert any(row.get("error") == "advanced_search_fallback_unverified" for row in result.attempts)

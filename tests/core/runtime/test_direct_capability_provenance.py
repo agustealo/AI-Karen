@@ -104,3 +104,48 @@ def test_governed_fallback_requires_remaining_original_quota():
     assert deny("search.general", None, "intelligent-search", context, plan, meter, "weather")
     asyncio.run(meter.reserve_external_request())
     assert deny("search.general", None, "intelligent-search", context, plan, meter, "general") == "search_fallback_external_budget_exhausted"
+
+
+def test_workspace_modes_preserve_typed_mode_specific_options_and_receipts():
+    from ai_karen_engine.core.runtime.chat_runtime_contract import SearchRetrievalOptions
+    from ai_karen_engine.core.runtime.direct_capability_executor import DirectCapabilityExecutor
+
+    cases = [
+        (SearchRetrievalOptions(mode="news", time_range="w", prefer_recent=False),
+         {"time_range": "w", "prefer_recent": False}),
+        (SearchRetrievalOptions(mode="docs", product="FastAPI", version="0.115", target_doc_types=("reference",)),
+         {"docs_hints": {"product": "FastAPI", "version": "0.115", "target_doc_types": ["reference"]}}),
+        (SearchRetrievalOptions(mode="deep_research", max_subqueries=3),
+         {"max_subqueries": 3}),
+    ]
+    matches = DirectCapabilityExecutor._matches_search_retrieval
+    for options, expected in cases:
+        assert DirectCapabilityExecutor._tool_parameters("topic", options.mode, options) == {
+            "query": "topic", "mode": options.mode, **expected,
+        }
+        assert matches({"mode": options.mode, "status": "ok"}, options)
+        assert matches({"mode": options.mode, "status": "degraded"}, options)
+        assert not matches({"mode": "general", "status": "ok"}, options)
+        assert not matches({"status": "ok"}, options)
+        assert not matches({"mode": options.mode, "status": "permission_denied"}, options)
+        assert DirectCapabilityExecutor._search_plugin_fallback_denial(
+            "search.general", options, "intelligent-search", mode=options.mode,
+        ) == "advanced_search_fallback_unverified"
+
+
+def test_workspace_modes_reject_foreign_or_out_of_range_options():
+    import pytest
+    from ai_karen_engine.core.runtime.chat_runtime_contract import SearchRetrievalOptions
+
+    for invalid in (
+        {"mode": "auto"},
+        {"mode": "weather"},
+        {"mode": "news", "product": "FastAPI"},
+        {"mode": "docs", "target_doc_types": ("",)},
+        {"mode": "docs", "target_doc_types": ("a",) * 6},
+        {"mode": "docs", "max_subqueries": 2},
+        {"mode": "deep_research", "max_subqueries": True},
+        {"mode": "deep_research", "max_subqueries": 6},
+    ):
+        with pytest.raises(ValueError):
+            SearchRetrievalOptions(**invalid)

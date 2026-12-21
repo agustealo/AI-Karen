@@ -1905,7 +1905,7 @@ class ChatRuntime:
             and direct_result is not None
             and direct_result.success
             and direct_result.source_id in {"web_search", "intelligent-search"}
-            and direct_result.payload.get("mode") == "general"
+            and direct_result.payload.get("mode") == request.search_retrieval_options.mode
             and direct_result.payload.get("status") in {"ok", "degraded"}
             and provider_meta.get("answer_composition_status") in {
                 "grounded_model", "retrieved_evidence",
@@ -1916,6 +1916,7 @@ class ChatRuntime:
             )
             result.search_workspace_evidence = project_search_workspace_evidence(
                 result.sources, direct_result.payload.get("results"),
+                acquisition=direct_result.payload,
             )
         result.metadata.extra["trajectory_id"] = trajectory.trajectory_id
         result.metadata.extra["capability_receipt"] = self._build_capability_receipt(
@@ -6850,12 +6851,24 @@ class ChatRuntime:
                 research_paper = True
         if not sources or not await meter.consume_model_call():
             return None
+        # Mode and documentation hints are user-selected retrieval scope,
+        # not evidence. Keep the original question and authorized passages;
+        # the renderer can only summarize what was actually acquired.
+        retrieval_scope = {}
+        options = getattr(request, "search_retrieval_options", None)
+        if decision.intent == "search.general" and isinstance(options, SearchRetrievalOptions):
+            retrieval_scope = {"mode": options.mode}
+            if options.mode == "docs":
+                retrieval_scope.update(options.tool_parameters().get("docs_hints", {}))
         contract = ResponseContract(
             purpose="chat" if is_observation else "tool_synthesis",
             intent=decision.intent,
             subtype="research_paper" if research_paper else None,
             latest_user_message=query, requires_live_data=True,
-            allow_llm_only=False, tool_results=[{"sources": sources}],
+            allow_llm_only=False, tool_results=[{
+                "sources": sources,
+                **({"requested_search_scope": retrieval_scope} if retrieval_scope else {}),
+            }],
             max_words=(36 if decision.intent == "time.current"
                        else 72 if decision.intent == "search.weather" else None),
             allow_markdown=not is_observation,
@@ -6864,7 +6877,10 @@ class ChatRuntime:
                 "Do not invent readings, times, dates, units, forecasts or numerical values. "
                 "Do not cite or reveal internal evidence metadata."
                 if is_observation else
-                "Respond naturally, directly, and helpfully to the user's latest message."
+                "Respond naturally, directly, and helpfully to the user's latest message. "
+                "When a search scope is supplied, use it as the requested focus, not factual "
+                "evidence. Do not infer freshness, official status, version, or completeness "
+                "from the search mode alone."
             ),
         )
         from ai_karen_engine.core.expression.contracts import ExpressionTask

@@ -49,6 +49,7 @@ from ai_karen_engine.core.runtime.chat_runtime_contract import (
     ChatExecutionContext,
     PersonalModelAdmissionDenied,
     SearchRetrievalOptions,
+    WorkspaceSearchMode,
     ChatExecutionRequest,
     ChatExecutionResult,
     ChatExecutionStatus,
@@ -100,6 +101,11 @@ class SearchRetrievalInput(BaseModel):
     time_range: Optional[StrictStr] = None
     prefer_recent: Optional[StrictBool] = None
     max_urls: Optional[StrictInt] = None
+    mode: WorkspaceSearchMode = "general"
+    product: Optional[StrictStr] = None
+    version: Optional[StrictStr] = None
+    target_doc_types: tuple[StrictStr, ...] = ()
+    max_subqueries: Optional[StrictInt] = None
 
     def to_runtime(self) -> SearchRetrievalOptions:
         return SearchRetrievalOptions(**self.model_dump())

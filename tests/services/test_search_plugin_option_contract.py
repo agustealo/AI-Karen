@@ -313,6 +313,65 @@ async def test_search_tool_rejects_unbound_meter_before_service():
     service.execute.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,extra,expected", [
+    ("docs", {"docs_hints": {"product": "FastAPI", "version": "0.115", "target_doc_types": ["reference"]}},
+     {"docs_query_terms": ("FastAPI", "0.115", "reference")}),
+    ("deep_research", {"max_subqueries": 3}, {"max_subqueries": 3}),
+])
+async def test_web_search_tool_preserves_advanced_mode_specific_options(mode, extra, expected):
+    from unittest.mock import AsyncMock
+    from ai_karen_engine.auth.models import UserData
+    from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionContext
+    from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
+    from ai_karen_engine.core.runtime.policy import PolicyEvaluationRequest, RuntimePolicyEnforcer
+    from ai_karen_engine.services.tooling.tool_service import ToolInput
+    from ai_karen_engine.tools.web_search_tool import WebSearchTool
+
+    runtime = ChatExecutionContext(
+        user_id="user-1", tenant_id="tenant-1", session_id="session-1",
+        request_id="req-1", correlation_id="corr-1",
+        authenticated_user=UserData(user_id="user-1", tenant_id="tenant-1"),
+    )
+    issuer = RuntimePolicyEnforcer()
+    decision = await issuer.evaluate(PolicyEvaluationRequest(
+        user_id=runtime.user_id, tenant_id=runtime.tenant_id,
+        session_id=runtime.session_id, correlation_id=runtime.correlation_id,
+        action="web_search", tool_id="web_search",
+        requested_capabilities=["web.search"],
+    ))
+    assert decision.allowed
+    plan = decision.to_authorized_plan()
+    issuer.bind_chat_model_policy(context=runtime, decision=decision)
+    meter = ExecutionBudgetMeter(plan.budget)
+    runtime.bind_runtime_model_authority(plan, meter)
+    assert await meter.reserve_tool_call()
+    tool = WebSearchTool()
+    service = SimpleNamespace(execute=AsyncMock(return_value={"mode": mode, "status": "ok"}))
+    tool._service = service
+    result = await tool.execute(ToolInput(
+        tool_name="web_search",
+        parameters={"query": "topic", "mode": mode, **extra},
+        user_context={
+            **{key: getattr(runtime, key) for key in (
+                "user_id", "tenant_id", "session_id", "request_id", "correlation_id", "conversation_id",
+            )},
+            "policy_decision_id": plan.policy_decision_id,
+            "authorized_plan": plan, "execution_meter": meter,
+            "runtime_search_context": runtime,
+        },
+        governed_execution=True,
+    ))
+    assert result.success
+    args = service.execute.await_args.kwargs
+    assert args["authorized_plan"] is plan
+    assert args["execution_meter"] is meter
+    request = InternetSearchRequest.from_payload("topic", args["config_override"])
+    assert request.mode == mode
+    for key, value in expected.items():
+        assert getattr(request, key) == value
+
+
 def test_docs_hints_apply_to_discovery_not_original_question():
     service = InternetCapabilityService(search_client=_SearchClient(), max_expanded_queries=2)
     request = InternetSearchRequest.from_payload(

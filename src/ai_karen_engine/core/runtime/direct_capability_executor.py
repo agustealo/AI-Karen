@@ -2674,6 +2674,11 @@ class DirectCapabilityExecutor:
                 "Search retrieval options are not supported by this capability.",
                 attempts,
             )
+        if retrieval_options is not None:
+            # The workspace selects an explicit retrieval product, not an
+            # authorization or a new execution topology. CORTEX admitted the
+            # web.search intent before reaching this point.
+            mode = retrieval_options.mode
 
         if decision.intent == "search.weather":
             from ai_karen_engine.core.runtime.location_context import resolve_location
@@ -2783,6 +2788,7 @@ class DirectCapabilityExecutor:
             tool_ok = bool(
                 tool_result.success
                 and self._payload_succeeded(decision.intent, payload)
+                and self._matches_search_retrieval(payload, retrieval_options)
             )
             tool_error = (
                 tool_result.error
@@ -2888,6 +2894,7 @@ class DirectCapabilityExecutor:
             plugin_ok = (
                 plugin_result.status is ExecutionStatus.COMPLETED
                 and self._payload_succeeded(decision.intent, payload)
+                and self._matches_search_retrieval(payload, retrieval_options)
             )
             plugin_error = (
                 plugin_result.error
@@ -3003,6 +3010,14 @@ class DirectCapabilityExecutor:
         )
 
     @staticmethod
+    def _matches_search_retrieval(payload: Dict[str, Any], options: Optional[SearchRetrievalOptions]) -> bool:
+        """A successful adapter receipt must attest the requested mode."""
+        return options is None or (
+            payload.get("mode") == options.mode
+            and payload.get("status") in ("ok", "degraded")
+        )
+
+    @staticmethod
     def _search_plugin_fallback_denial(
         intent: str, retrieval_options: Any, plugin_id: Optional[str] = None,
         runtime_context: Any = None, plan: Any = None, meter: Any = None,
@@ -3013,6 +3028,8 @@ class DirectCapabilityExecutor:
             return "restricted_search_fallback_unverified" if (
                 retrieval_options is not None and retrieval_options.tool_parameters()
             ) else None
+        if retrieval_options is not None and retrieval_options.mode != "general":
+            return "advanced_search_fallback_unverified"
         if (
             plugin_id != "intelligent-search"
             or mode not in (None, "general")
