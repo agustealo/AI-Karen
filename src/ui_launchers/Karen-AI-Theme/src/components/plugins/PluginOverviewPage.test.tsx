@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import React from 'react';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocked = vi.hoisted(() => ({
@@ -29,6 +29,7 @@ vi.mock('@/lib/api', () => ({
 }));
 
 import PluginOverviewPage from './PluginOverviewPage';
+import { apiClient } from '@/lib/api';
 
 const installed = [
   {
@@ -110,6 +111,41 @@ describe('Plugins and Tools Kari OS workspace', () => {
     expect(card.textContent).toContain('unverified');
     expect(card.textContent).toContain('broken');
     expect(card.textContent).not.toContain('UI installation error');
+  });
+
+  it('a failed lifecycle consent does not fabricate a broken backend or UI installation error', async () => {
+    mocked.usePluginRegistry.mockReturnValue({
+      plugins: [{ ...installed[0], rawStatus: 'disabled' }],
+      loading: false,
+      error: null,
+      refresh: vi.fn(),
+    });
+    mocked.usePluginHealth.mockReturnValue({
+      backendState: 'disabled',
+      frontendMountState: 'idle',
+      permissionVisible: true,
+      errorMessage: '',
+    });
+    vi.mocked(apiClient.post).mockRejectedValueOnce(
+      new Error('Lifecycle approval or global revision is no longer executable'),
+    );
+
+    render(<PluginOverviewPage />);
+    fireEvent.click(screen.getByRole('button', { name: 'Enable' }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText('Lifecycle approval or global revision is no longer executable'),
+      ).toBeTruthy();
+    });
+
+    const card = screen.getByTestId('plugin-integration-card');
+    // The backend stayed disabled and the UI package stayed installed;
+    // a rejected consent is not evidence of a broken backend or a failed install.
+    expect(card.textContent).toContain('disabled');
+    expect(card.textContent).not.toContain('broken');
+    expect(card.textContent).toContain('installed');
+    expect(screen.queryByText('error')).toBeNull();
   });
 
   it('renders voice plugin lifecycle guidance without a missing icon crash', () => {
