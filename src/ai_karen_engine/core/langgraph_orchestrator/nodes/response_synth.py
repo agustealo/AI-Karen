@@ -130,9 +130,12 @@ class ResponseSynthesisNode:
             integrated_context=dict(state.get("memory_context") or {}),
             profile=profile_dict,
             workflow_context={
+                # Admission-surface facts only. Graph reasoning stays in state
+                # for fallback synthesis and metadata; a checkpoint may not
+                # smuggle nested reasoning into the generation contract
+                # (workflow_evidence_receipt_required).
                 "plan": state.get("execution_plan"),
                 "tool_results": tool_results,
-                "reasoning_result": reasoning_result,
                 "safety_evaluation": state.get("safety_evaluation"),
             },
             cortex_intent=self._cortex_intent(state, request_context),
