@@ -876,7 +876,11 @@ async def test_search_tool_rejects_unbound_meter_before_service():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode,extra,expected", [
     ("docs", {"docs_hints": {"product": "FastAPI", "version": "0.115", "target_doc_types": ["reference"]}},
-     {"docs_query_terms": ("FastAPI", "0.115", "reference")}),
+     {
+         "docs_product": "FastAPI",
+         "docs_version": "0.115",
+         "docs_target_doc_types": ("reference",),
+     }),
     ("deep_research", {"max_subqueries": 3}, {"max_subqueries": 3}),
 ])
 async def test_web_search_tool_preserves_advanced_mode_specific_options(mode, extra, expected):
