@@ -356,6 +356,19 @@ async def run_canonical_runtime_bootstrap(settings: Any, app: Optional[FastAPI] 
             except Exception as exc:
                 logger.warning("Failed to register configured provider %s: %s", provider_id, exc)
 
+        # 4a. publish enabled persisted provider records too. Registration must
+        #     not depend on a request probing the provider or on an operator
+        #     re-saving it after every restart. The projection remains
+        #     fail-closed: only records the execution path would accept appear.
+        try:
+            published = registry.sync_persisted_provider_endpoints()
+            logger.info(
+                "Registered persisted provider endpoints at startup: %s",
+                ", ".join(endpoint.provider_id for endpoint in published) or "none",
+            )
+        except Exception as exc:
+            logger.warning("Persisted provider endpoint registration failed: %s", exc)
+
         # 4b. Sync local OpenAI-compatible endpoints from ProviderRegistryService into LLMRegistry
         try:
             from ai_karen_engine.integrations.llm_registry import get_registry, LLMRegistry

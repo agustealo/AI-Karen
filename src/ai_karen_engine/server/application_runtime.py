@@ -216,6 +216,26 @@ async def initialize_application_runtime(app: FastAPI) -> None:
     from ai_karen_engine.core.runtime.composition import get_runtime_composition
     from ai_karen_engine.integrations.memory.profile_service import get_profile_service
 
+    # Publish enabled provider records before the runtime or extension layer
+    # can ask for a provider. The registry projection is the execution view:
+    # disabled, uncredentialed or mismatched records publish nothing, so a
+    # restart never resurrects an unqualified endpoint.
+    from ai_karen_engine.core.model_runtime.provider_registry_service import (
+        get_provider_registry_service,
+    )
+
+    try:
+        published = get_provider_registry_service().sync_persisted_provider_endpoints()
+        logger.info(
+            "Provider registry startup sync: %s",
+            ", ".join(endpoint.provider_id for endpoint in published) or "none",
+        )
+    except Exception as exc:
+        logger.warning(
+            "Provider registry startup sync degraded",
+            extra={"error_type": type(exc).__name__},
+        )
+
     composition = get_runtime_composition()
     workflow_orchestrator = create_orchestrator(profile_service=get_profile_service())
     set_default_orchestrator(workflow_orchestrator)
