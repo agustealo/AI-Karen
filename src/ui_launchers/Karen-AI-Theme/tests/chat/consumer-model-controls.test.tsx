@@ -148,6 +148,19 @@ describe("consumer provider and model controls", () => {
     expect(change).not.toHaveBeenCalled();
   });
 
+  it("retires a stale local request through the invalidation callback without overwriting preference", async () => {
+    api.getRuntimeProviderCatalog.mockResolvedValueOnce({ ...inventory, providers: [] });
+    const change = vi.fn();
+    const invalidated = vi.fn();
+    render(<KarenComposerRuntimeCatalog
+      selection={{ provider: "saved-provider", model: "saved-model" }}
+      onSelectionChange={change}
+      onSelectionInvalidated={invalidated}
+    />);
+    await waitFor(() => expect(invalidated).toHaveBeenCalledTimes(1));
+    expect(change).not.toHaveBeenCalled();
+  });
+
   it("does not invent a model when no healthy configured provider exists", async () => {
     api.getRuntimeProviderCatalog.mockResolvedValueOnce({
       catalog_version: "live",

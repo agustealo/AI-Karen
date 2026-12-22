@@ -52,12 +52,15 @@ function selectableModels(provider: RuntimeProviderCatalogProvider | undefined):
 export function KarenComposerRuntimeCatalog({
   selection,
   onSelectionChange,
+  onSelectionInvalidated,
   onOpenProviders,
   disabled = false,
   personalConnectionsAllowed = true,
 }: {
   selection: ComposerModelRequest;
   onSelectionChange: (selection: ComposerModelRequest) => void;
+  /** Retire a stale local request without persisting a new preference. */
+  onSelectionInvalidated?: () => void;
   onOpenProviders?: () => void;
   disabled?: boolean;
   /** UI compatibility only; backend policy remains authoritative. */
@@ -142,10 +145,13 @@ export function KarenComposerRuntimeCatalog({
     const selected = catalog.providers.find((provider) => provider.id === selection.provider);
     if (!selectableModels(selected).some((model) => model.id === selection.model)) {
       // An inventory change must not leave an obsolete per-message request
-      // silently attached to the next CopilotKit run.
-      onSelectionChange(null);
+      // silently attached to the next CopilotKit run. A persisted account
+      // preference may have arrived before the catalog did; dropping it
+      // locally is not a reason to overwrite the saved preference.
+      if (onSelectionInvalidated) onSelectionInvalidated();
+      else onSelectionChange(null);
     }
-  }, [catalog, selection, onSelectionChange, disabled]);
+  }, [catalog, selection, onSelectionChange, onSelectionInvalidated, disabled]);
 
   // Search is presentation only. Every row keeps its original provider/model
   // pair; provider labels or duplicate model IDs are not routing identities.
