@@ -5,7 +5,7 @@ Karen's primary installation experience is the web setup flow. `curl` and direct
 ## Normal first run
 
 1. Start Karen with the deployment profile you intend to use.
-2. Open the Web UI, normally `http://localhost:8010`.
+2. Open the Web UI, normally `http://localhost:8080`.
 3. On a fresh installation, Karen checks backend installation state and opens `/setup`.
 4. Karen verifies the API, authentication service, and durable database before allowing account creation.
 5. Create the installation owner with your name, email, and a strong unique password.

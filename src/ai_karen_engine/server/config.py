@@ -127,7 +127,7 @@ class Settings(BaseSettings):
     enable_long_lived_tokens: bool = True
     database_url: str = "postgresql://postgres:postgres@localhost:54322/postgres"
     kari_cors_origins: str = Field(
-        default="http://localhost:8010,http://127.0.0.1:8010,http://localhost:8020,http://127.0.0.1:8020,http://localhost:3000,http://127.0.0.1:3000,http://localhost:8000,http://127.0.0.1:8000",
+        default="http://localhost:8080,http://127.0.0.1:8080,http://localhost:8010,http://127.0.0.1:8010,http://localhost:8020,http://127.0.0.1:8020,http://localhost:3000,http://127.0.0.1:3000,http://localhost:8000,http://127.0.0.1:8000",
         alias="cors_origins",
     )
     prometheus_enabled: bool = True
