@@ -3,7 +3,7 @@
 
 import React, { useCallback } from "react";
 import useAuth from "@/lib/useAuth";
-import { captureApiPrincipalScope, isCurrentApiPrincipalScope, type ApiPrincipalScope } from "@/lib/api";
+import { apiClient, captureApiPrincipalScope, isCurrentApiPrincipalScope, type ApiPrincipalScope } from "@/lib/api";
 import { AutomationListNotice } from "@/components/automation/AutomationListNotice";
 import { AutomationWorkflowHeader } from "@/components/automation/AutomationWorkflowHeader";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter } from "@/components/ui/card";
@@ -11,9 +11,11 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { Workflow, PlusCircle, Trash2, Info, Play, GripVertical, FilePlus2, Bot, Settings, ScrollText } from "lucide-react";
+import { Workflow, PlusCircle, Trash2, Info, Play, Bot, Network } from "lucide-react";
+import { JobWorkflowCanvas, type WorkflowTask } from "@/components/automation/JobWorkflowCanvas";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 
 type JobEvidence = {
   job_id: string;
@@ -74,24 +76,6 @@ interface Task {
   primaryAgent?: string;
   acceptanceCriteria?: string;
 }
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
-  DialogFooter,
-  DialogClose,
-} from "@/components/ui/dialog";
-
-type SequenceTask = {
-  name: string;
-  instructions?: string;
-  id: string;
-  primaryAgent?: string;
-};
-
 /**
  * @file SequencesPage.tsx
  * @description Page for creating and managing multi-step Jobs (formerly Sequences) via /api/automation/jobs.
@@ -117,8 +101,11 @@ export default function SequencesPage() {
   const tasksRevision = React.useRef(0);
   const [jobsOwner, setJobsOwner] = React.useState<string | null>(null);
   const [formOwner, setFormOwner] = React.useState(principal);
+  const creating = React.useRef(new Set<string>());
+  const [creatingOwners, setCreatingOwners] = React.useState<ReadonlySet<string>>(new Set());
   const [tasksOwner, setTasksOwner] = React.useState<string | null>(null);
   const [jobs, setJobs] = React.useState<Job[]>([]);
+  const [previewId, setPreviewId] = React.useState<string | null>(null);
   const [availableTasks, setAvailableTasks] = React.useState<Task[]>([]);
   const [isLoading, setIsLoading] = React.useState(true);
   const [jobsFetchError, setJobsFetchError] = React.useState(false);
@@ -128,7 +115,7 @@ export default function SequencesPage() {
   // State for the creation form
   const [jobName, setJobName] = React.useState("");
   const [jobDescription, setJobDescription] = React.useState("");
-  const [jobTrigger, setJobTrigger] = React.useState("Manual Run");
+
 
   const fetchJobs = useCallback(async (scope?: ApiPrincipalScope) => {
     const owner = principal;
@@ -142,7 +129,7 @@ export default function SequencesPage() {
     }
     setIsLoading(true); setJobsOwner(null); setJobsFetchError(false); setErrorMsg("");
     try {
-      const { apiClient } = await import("@/lib/api");
+
       if (!current() || jobsRevision.current !== revision) return;
       const data = await apiClient.get<Job[]>("/api/automation/jobs/", scope);
       if (!current() || jobsRevision.current !== revision) return;
@@ -167,7 +154,7 @@ export default function SequencesPage() {
     }
     setIsTasksLoading(true); setTasksOwner(null);
     try {
-      const { apiClient } = await import("@/lib/api");
+
       if (principalRef.current !== owner || tasksRevision.current !== revision) return;
       const data = await apiClient.get<Task[]>("/api/tasks/");
       if (principalRef.current !== owner || tasksRevision.current !== revision) return;
@@ -189,9 +176,10 @@ export default function SequencesPage() {
   }, [isAuthLoading, fetchJobs, fetchTasks]);
 
   React.useEffect(() => {
+    setPreviewId(null);
     setFormOwner(principal);
-    setNewJobTasks([]); setJobName(""); setJobDescription(""); setJobTrigger("Manual Run");
-    setEditingConfig(null); setTempInstructions("");
+    setNewJobTasks([]); setJobName(""); setJobDescription("");
+
   }, [principal]);
 
   const verifiedJobs = !!principal && jobsOwner === principal;
@@ -199,40 +187,8 @@ export default function SequencesPage() {
   const visibleTasks = verifiedTasks ? availableTasks : [];
 
   // State for the task list
-  const [newJobTasks, setNewJobTasks] = React.useState<SequenceTask[]>([]);
+  const [newJobTasks, setNewJobTasks] = React.useState<WorkflowTask[]>([]);
   const visibleJobTasks = formOwner === principal ? newJobTasks : [];
-
-  // State for the instruction editing dialog
-  const [editingConfig, setEditingConfig] = React.useState<{ taskName: string; instructions: string; onSave: (newInstructions: string) => void; } | null>(null);
-  const [tempInstructions, setTempInstructions] = React.useState("");
-
-  const handleAddTaskToJob = (task: Task) => {
-    if (!verifiedTasks || formOwner !== principal || task.acceptanceCriteria?.trim()) return;
-    setNewJobTasks([...newJobTasks, {
-      name: task.name,
-      instructions: task.instructions || '',
-      id: task.id,
-      primaryAgent: task.primaryAgent,
-    }]);
-  };
-
-  const handleRemoveTaskFromJob = (index: number) => {
-    const updated = [...newJobTasks];
-    updated.splice(index, 1);
-    setNewJobTasks(updated);
-  };
-  
-  const openInstructionEditor = (taskName: string, instructions: string, onSave: (newInstructions: string) => void) => {
-    setTempInstructions(instructions);
-    setEditingConfig({ taskName, instructions, onSave });
-  };
-  
-  const handleSaveInstructions = () => {
-    if (editingConfig) {
-      editingConfig.onSave(tempInstructions);
-      setEditingConfig(null);
-    }
-  };
 
   const inspectExecution = async (id: string) => {
     if (!verifiedJobs || !user?.tenant_id || !user.user_id) return;
@@ -242,7 +198,7 @@ export default function SequencesPage() {
     const current = () => evidenceRevision.current === revision && isCurrentApiPrincipalScope(scope);
     setEvidence({ scope, jobId: id, loading: true });
     try {
-      const { apiClient } = await import("@/lib/api");
+
       if (!current()) return;
       const result = await apiClient.get<JobEvidence>(
         `/api/automation/jobs/${encodeURIComponent(id)}/interruption-evidence`, scope,
@@ -276,7 +232,7 @@ export default function SequencesPage() {
     const current = () => isCurrentApiPrincipalScope(scope) && evidenceRevision.current === revision;
     setEvidence({ scope, jobId: id, loading: true });
     try {
-      const { apiClient } = await import("@/lib/api");
+
       if (!current()) return;
       await apiClient.post(`/api/automation/jobs/${encodeURIComponent(id)}/abandon-interruption`,
         { expected_revision: result.reconciliation_revision, acknowledge_unknown_effects: true }, {}, scope);
@@ -300,7 +256,7 @@ export default function SequencesPage() {
     if (!confirm("Are you sure you want to delete this job?")) return;
     const actionPrincipal = principal;
     try {
-      const { apiClient } = await import('@/lib/api');
+
       if (principalRef.current !== actionPrincipal) return;
       await apiClient.delete(`/api/automation/jobs/${id}`);
       if (principalRef.current !== actionPrincipal) return;
@@ -331,7 +287,7 @@ export default function SequencesPage() {
     let idempotencyKey = retryKey;
     try {
       idempotencyKey ??= globalThis.crypto.randomUUID();
-      const { apiClient } = await import('@/lib/api');
+
       if (!current()) return;
       await apiClient.post(`/api/automation/jobs/${encodeURIComponent(id)}/execute`,
         { idempotency_key: idempotencyKey }, {}, scope);
@@ -371,18 +327,22 @@ export default function SequencesPage() {
       setErrorMsg("Sign in to manage jobs.");
       return;
     }
-    if (!jobName.trim()) {
-      alert("Please provide a name for the job.");
+    if (!jobName.trim() || !jobDescription.trim()) {
+      setErrorMsg("A job name and description are required.");
       return;
     }
     if (visibleJobTasks.length === 0) {
-      alert("Please add at least one task to the job.");
+      setErrorMsg("Add at least one saved task to the job.");
       return;
     }
 
     const actionPrincipal = principal;
+    if (creating.current.has(actionPrincipal)) return;
+    creating.current.add(actionPrincipal);
+    setCreatingOwners(new Set(creating.current));
+    setErrorMsg("");
     try {
-      const { apiClient } = await import('@/lib/api');
+
       if (principalRef.current !== actionPrincipal) return;
       await apiClient.post('/api/automation/jobs/', {
         name: jobName,
@@ -391,7 +351,7 @@ export default function SequencesPage() {
           task_id: t.id,
           instructions: t.instructions,
         })),
-        trigger: jobTrigger
+        trigger: "Manual Run"
       });
       if (principalRef.current !== actionPrincipal) return;
       
@@ -413,7 +373,10 @@ export default function SequencesPage() {
         setErrorMsg("A selected task has an invalid verification contract. Correct it in Task Management before saving the sequence.");
         return;
       }
-      alert("Failed to create job: " + (err instanceof Error ? err.message : String(err)));
+      setErrorMsg("Failed to create job: " + (err instanceof Error ? err.message : String(err)));
+    } finally {
+      creating.current.delete(actionPrincipal);
+      setCreatingOwners(new Set(creating.current));
     }
   };
 
@@ -430,12 +393,42 @@ export default function SequencesPage() {
         
         {errorMsg && (
           <Alert variant="destructive">
-            <AlertTitle>Error Loading Jobs</AlertTitle>
+            <AlertTitle>Job management notice</AlertTitle>
             <AlertDescription>{errorMsg}</AlertDescription>
           </Alert>
         )}
 
-        <div className="grid min-w-0 grid-cols-1 gap-6 xl:grid-cols-3">
+        <Card className="karen-automation-card">
+          <CardHeader>
+            <CardTitle>Create job</CardTitle>
+            <CardDescription>Compose a sequence of saved tasks. Saving creates a manual job; it does not schedule or run it.</CardDescription>
+          </CardHeader>
+          <fieldset disabled={creatingOwners.has(principal)} className="min-w-0">
+          <CardContent className="space-y-4">
+            <div className="grid gap-4 md:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label htmlFor="job-name">Job name</Label>
+                <Input id="job-name" placeholder="e.g. Daily content pipeline" value={formOwner === principal ? jobName : ""} onChange={e => setJobName(e.target.value)} />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="job-desc">Description</Label>
+                <Textarea id="job-desc" rows={2} placeholder="Describe the goal of this job." value={formOwner === principal ? jobDescription : ""} onChange={e => setJobDescription(e.target.value)} />
+              </div>
+            </div>
+            <JobWorkflowCanvas key={principal} tasks={visibleJobTasks} library={visibleTasks}
+              libraryState={isTasksLoading || isAuthLoading ? "loading" : verifiedTasks ? "ready" : "unavailable"}
+              onRetry={() => void fetchTasks()}
+              onChange={next => { if (principalRef.current === principal && formOwner === principal && verifiedTasks) setNewJobTasks(next); }} />
+          </CardContent>
+          <CardFooter>
+            <Button onClick={() => void handleCreateJob()} disabled={!principal || !verifiedTasks || formOwner !== principal || !visibleJobTasks.length || !jobName.trim() || !jobDescription.trim() || creatingOwners.has(principal)}>
+              <PlusCircle className="mr-2 h-4 w-4" /> {creatingOwners.has(principal) ? "Saving…" : "Save job definition"}
+            </Button>
+          </CardFooter>
+          </fieldset>
+        </Card>
+
+        <div className="min-w-0">
           {/* Job List */}
           <div className="min-w-0 space-y-4 xl:col-span-2">
             <div className="flex items-center justify-between">
@@ -465,6 +458,8 @@ export default function SequencesPage() {
                       <CardDescription className="text-xs">{job.description}</CardDescription>
                     </div>
                     <div className="flex flex-wrap items-center gap-1">
+                        <Button variant="ghost" size="icon" aria-label={`View workflow ${job.name}`}
+                          onClick={() => setPreviewId(job.id)}><Network className="h-4 w-4" /></Button>
                         <Button variant="ghost" size="icon" aria-label={`Run job ${job.name}`}
                           disabled={pendingRuns.has(runKey(job.id)) || job.status === "Running" || job.status === "Abandoned" || job.tasks?.some(task => task.review_required || !task.task_id)}
                           onClick={() => handleExecuteJob(job.id)}>
@@ -557,122 +552,6 @@ export default function SequencesPage() {
             ))}
           </div>
 
-          {/* Create New Job Form */}
-          <div className="min-w-0 xl:col-span-1">
-            <Card className="karen-automation-card xl:sticky xl:top-20">
-              <CardHeader>
-                <CardTitle className="flex items-center"><FilePlus2 className="mr-2 h-5 w-5"/>Define New Job</CardTitle>
-                <CardDescription>Chain existing tasks into a sequence.</CardDescription>
-              </CardHeader>
-              <CardContent className="space-y-4">
-                <div className="space-y-1.5">
-                    <Label htmlFor="job-name">Job Name</Label>
-                    <Input 
-                      id="job-name" 
-                      placeholder="e.g., Daily Content Pipeline" 
-                      value={formOwner === principal ? jobName : ""}
-                      onChange={(e) => setJobName(e.target.value)}
-                    />
-                </div>
-                <div className="space-y-1.5">
-                    <Label htmlFor="job-desc">Description</Label>
-                    <Textarea 
-                      id="job-desc" 
-                      placeholder="Describe the goal of this job." 
-                      rows={2} 
-                      value={formOwner === principal ? jobDescription : ""}
-                      onChange={(e) => setJobDescription(e.target.value)}
-                    />
-                </div>
-                <div className="space-y-1.5">
-                    <Label htmlFor="job-trigger">Trigger Type</Label>
-                    <Input 
-                      id="job-trigger" 
-                      placeholder="Manual Run, Cron, Event..." 
-                      value={formOwner === principal ? jobTrigger : "Manual Run"}
-                      onChange={(e) => setJobTrigger(e.target.value)}
-                    />
-                </div>
-                <div className="space-y-1.5">
-                  <Label>Workflow Chain (Steps)</Label>
-                  <div className="p-3 border rounded-md h-64 overflow-y-auto space-y-2 bg-muted/30">
-                      {visibleJobTasks.length === 0 ? (
-                          <p className="text-xs text-center text-muted-foreground py-2">No tasks in job. Click &quot;Add Task Step&quot; to begin.</p>
-                      ) : (
-                          visibleJobTasks.map((task, index) => (
-                          <div key={`${task.name}-${index}`} className="flex items-center space-x-2 p-2 rounded-md bg-background border">
-                              <GripVertical className="h-4 w-4 text-muted-foreground" />
-                              <span className="text-sm flex-1 truncate">{task.name}</span>
-                              <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => openInstructionEditor(task.name, task.instructions || '', (newInstructions) => {
-                                const updatedTasks = [...newJobTasks];
-                                updatedTasks[index].instructions = newInstructions;
-                                setNewJobTasks(updatedTasks);
-                              })}>
-                                <Settings className="h-4 w-4 text-muted-foreground hover:text-primary"/>
-                              </Button>
-                              <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => handleRemoveTaskFromJob(index)}>
-                                <Trash2 className="h-3 w-3 text-muted-foreground hover:text-destructive"/>
-                              </Button>
-                          </div>
-                          ))
-                      )}
-                  </div>
-                  <Dialog>
-                    <DialogTrigger asChild>
-                        <Button variant="outline" className="w-full mt-2" disabled={isTasksLoading || !verifiedTasks || visibleTasks.length === 0}>
-                            <PlusCircle className="mr-2 h-4 w-4" />
-                            {isTasksLoading ? "Loading Tasks..." : "Add Task Step"}
-                        </Button>
-                    </DialogTrigger>
-                    <DialogContent>
-                        <DialogHeader>
-                            <DialogTitle>Add Step to Sequence</DialogTitle>
-                            <DialogDescription>
-                                Select a live task to add to the chain.
-                            </DialogDescription>
-                        </DialogHeader>
-                        <div className="py-2 max-h-[50vh] overflow-y-auto">
-                            <div className="flex flex-col space-y-2">
-                                {visibleTasks.map(task => (
-                                <div key={task.id} className="flex items-center justify-between p-3 rounded-md border bg-muted/40">
-                                    <div className="flex-1 pr-4">
-                                        <div className="flex items-center space-x-3">
-                                            <ScrollText className="h-4 w-4 text-muted-foreground" />
-                                            <p className="text-sm font-medium">{task.name}</p>
-                                        </div>
-                                        <p className="text-xs text-muted-foreground mt-1 pl-7 truncate">{task.description}</p>
-                                        {task.acceptanceCriteria?.trim() && <p className="text-xs text-muted-foreground mt-1 pl-7">Requires human review; run in Task Management.</p>}
-                                    </div>
-                                    <Button 
-                                    size="sm"
-                                    disabled={!!task.acceptanceCriteria?.trim()}
-                                    onClick={() => handleAddTaskToJob(task)}
-                                    variant="secondary"
-                                    >
-                                    <PlusCircle className="mr-2 h-4 w-4" />
-                                    Add
-                                    </Button>
-                                </div>
-                                ))}
-                            </div>
-                        </div>
-                         <DialogFooter>
-                            <DialogClose asChild>
-                                <Button type="button">Done</Button>
-                            </DialogClose>
-                        </DialogFooter>
-                    </DialogContent>
-                  </Dialog>
-                </div>
-              </CardContent>
-              <CardFooter>
-                <Button className="w-full" onClick={handleCreateJob} disabled={!principal || !verifiedTasks || formOwner !== principal || visibleJobTasks.length === 0}>
-                  <PlusCircle className="mr-2 h-4 w-4" />
-                  Save Job Definition
-                </Button>
-              </CardFooter>
-            </Card>
-          </div>
         </div>
 
         <Alert>
@@ -701,28 +580,22 @@ export default function SequencesPage() {
         </Alert>
       </div>
 
-      {/* Instruction Editor Dialog */}
-      <Dialog open={formOwner === principal && !!editingConfig} onOpenChange={(isOpen) => !isOpen && setEditingConfig(null)}>
-        <DialogContent>
+      <Dialog open={verifiedJobs && !!previewId} onOpenChange={open => !open && setPreviewId(null)}>
+        <DialogContent className="max-h-[90vh] w-[95vw] max-w-[95vw] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle>Configure Step: <span className="text-primary">{editingConfig?.taskName}</span></DialogTitle>
-            <DialogDescription>
-               Provide specific instructions or parameters for this task, just for this step in the job. This will override the task&apos;s default instructions.
-            </DialogDescription>
+            <DialogTitle>{verifiedJobs ? jobs.find(job => job.id === previewId)?.name || "Job workflow" : "Job workflow"}</DialogTitle>
+            <DialogDescription>Saved sequence. Select a step to inspect its recorded configuration.</DialogDescription>
           </DialogHeader>
-          <div className="py-4">
-            <Textarea
-              value={tempInstructions}
-              onChange={(e) => setTempInstructions(e.target.value)}
-              placeholder="e.g., {'topic': 'AI in 2024', 'tone': 'formal'} or 'Summarize the attached document.'"
-              rows={10}
-              className="font-mono text-xs"
-            />
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setEditingConfig(null)}>Cancel</Button>
-            <Button onClick={handleSaveInstructions}>Save Step Instructions</Button>
-          </DialogFooter>
+          {verifiedJobs && previewId && (() => {
+            const job = jobs.find(item => item.id === previewId);
+            if (!job) return null;
+            return <JobWorkflowCanvas key={job.id} readOnly startLabel={job.trigger || "Start"}
+              tasks={(job.tasks || []).map((task, index) => ({
+                id: task.task_id || `unavailable-${index}`, name: task.name || "Unavailable task",
+                instructions: task.instructions || "", primaryAgent: task.primaryAgent || undefined,
+              }))}
+              library={[]} libraryState="ready" onChange={() => {}} onRetry={() => {}} />;
+          })()}
         </DialogContent>
       </Dialog>
     </>
