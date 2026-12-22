@@ -5,6 +5,10 @@ from hashlib import sha256
 import json
 from typing import Any, Literal, TYPE_CHECKING
 
+from ai_karen_engine.core.model_runtime.model_qualification_authority import (
+    SEARCH_SEMANTIC_EXTRACTION_SCHEMA_VERSION as SEMANTIC_EXTRACTION_VERSION,
+)
+
 if TYPE_CHECKING:
     from ai_karen_engine.core.reasoning.belief.contracts import FormalDerivation
 
@@ -32,7 +36,6 @@ class ResearchPassage:
 
 # Independent qualification dimension for web-field extraction. This is an
 # ephemeral proposal contract, not a source acquisition or model admission.
-SEMANTIC_EXTRACTION_VERSION = "search_semantic_extraction_v1"
 SEMANTIC_EXTRACTION_MAX_FIELDS = 8
 SEMANTIC_EXTRACTION_MAX_SOURCES = 4
 SEMANTIC_EXTRACTION_SYSTEM = (

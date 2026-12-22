@@ -23,6 +23,7 @@ from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import UUID
 
+from ai_karen_engine.core.model_runtime.model_qualification_authority import require_qualified_search_model
 from ai_karen_engine.core.model_runtime.provider_endpoint import ProviderEndpoint
 from ai_karen_engine.core.model_runtime.runtime_engine import (
     EndpointKind,
@@ -1095,6 +1096,7 @@ async def execute_structured_provider_endpoint(
     timeout_ms: int | None = None,
 ) -> StructuredChatResult:
     """Canonical provider transport used by governed LangChain adapters."""
+    require_qualified_search_model(messages=messages)
     _require_enabled_endpoint(
         endpoint, denial="personal_model_transport_denied"
         if personal_model_grant is not None else "tool_call_provider_not_eligible",
@@ -1260,6 +1262,7 @@ async def execute_provider_endpoint(
     For a governed structured task, reservation and completion issuance share
     this transport boundary. Ordinary callers retain the existing contract.
     """
+    require_qualified_search_model(response_schema=response_schema, messages=messages)
     admission = None
     input_sha256 = None
     task_id = None
@@ -1275,6 +1278,7 @@ async def execute_provider_endpoint(
 
         if type(governed_task) is not ExpressionTask:
             raise PermissionError("governed_structured_task_invalid")
+        require_qualified_search_model(task=governed_task)
         admission = governed_task.execution_admission
         if not (
             type(admission) is GovernedToolModelAdmission
@@ -1525,6 +1529,7 @@ async def stream_provider_endpoint(
     """
     if endpoint.protocol is not EndpointProtocol.OPENAI_COMPATIBLE:
         raise ProviderExecutionError("unsupported_core_provider_protocol")
+    require_qualified_search_model(messages=messages)
     _require_enabled_endpoint(endpoint, denial="provider_stream_not_supported")
     if not endpoint.supports_streaming:
         raise ProviderExecutionError("provider_stream_not_supported")

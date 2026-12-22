@@ -25,6 +25,9 @@ from ai_karen_engine.core.expression.settings import (
     MAX_EXECUTION_TIMEOUT_MS,
     resolve_default_execution_budget_ms,
 )
+from ai_karen_engine.core.model_runtime.model_qualification_authority import (
+    SEARCH_SEMANTIC_EXTRACTION_CAPABILITY, is_search_semantic_extraction_claim,
+)
 from ai_karen_engine.core.runtime.contracts import (
     GENERATED_TEXT_ARTIFACT_CAPABILITY,
     AuthorizedExecutionPlan,
@@ -1586,6 +1589,22 @@ class RuntimePolicyEnforcer:
                 reason_codes=[PolicyReasonCode.MISSING_IDENTITY],
                 denied_capabilities=["all"],
                 denied_reasoning_modes=list(request.requested_reasoning_modes),
+                evaluated_at=evaluated_at,
+            )
+
+        # Search semantic extraction requires executed-revision qualification.
+        # An ordinary (even admin or mixed) request cannot issue that grant.
+        if (is_search_semantic_extraction_claim(request.action)
+                or any(is_search_semantic_extraction_claim(capability)
+                       for capability in request.requested_capabilities)):
+            return PolicyDecision(
+                decision_id=decision_id,
+                policy_version=policy_version,
+                allowed=False,
+                reason_codes=[PolicyReasonCode.INSUFFICIENT_PERMISSION],
+                denied_capabilities=[SEARCH_SEMANTIC_EXTRACTION_CAPABILITY],
+                denied_reasoning_modes=list(request.requested_reasoning_modes),
+                risk_level="high",
                 evaluated_at=evaluated_at,
             )
 
