@@ -491,7 +491,7 @@ if (taskContinuityAcceptance && (
     process.env.KAREN_SPECIALIST_ORDINARY_CHAT_ACCEPTANCE === "true" ||
     process.env.KAREN_SANITIZED_ACCOUNT !== "true" ||
     process.env.VERCEL_AUTOMATION_BYPASS_SECRET !== undefined ||
-    approvedUrl !== "http://127.0.0.1:8010" ||
+    approvedUrl !== "http://127.0.0.1:8080" ||
     !expectedRevision || !/^[0-9a-f]{40}$/.test(expectedRevision) ||
     !approvedEmail?.trim() || !approvedPassword
 )) throw new Error("Task continuity proof requires approved sanitized loopback, explicit credentials, exact revision and local executor identity");
@@ -513,7 +513,7 @@ if (generatedDocumentAcceptance && (
     process.env.KAREN_LOCAL_SEARCH_ACCEPTANCE !== "1" ||
     process.env.KAREN_SEARCH_ACCEPTANCE_REQUIRED !== "true" ||
     process.env.VERCEL_AUTOMATION_BYPASS_SECRET !== undefined ||
-    approvedUrl !== "http://127.0.0.1:8010" ||
+    approvedUrl !== "http://127.0.0.1:8080" ||
     !expectedRevision || !/^[0-9a-f]{40}$/.test(expectedRevision) ||
     documentAccounts.some(a => !a.email?.trim() || !a.password || !canonicalDocumentUuid.test(a.tenant || "") || !canonicalDocumentUuid.test(a.user || "")) ||
     new Set(documentAccounts.map(a => a.email?.trim().toLowerCase())).size !== 3 ||
@@ -530,7 +530,7 @@ if (standaloneTaskAcceptance && (
     process.env.KAREN_STANDALONE_TASK_MUTATION_APPROVED !== "true" ||
     process.env.KAREN_SANITIZED_ACCOUNT !== "true" ||
     process.env.VERCEL_AUTOMATION_BYPASS_SECRET !== undefined ||
-    approvedUrl !== "http://127.0.0.1:8010" ||
+    approvedUrl !== "http://127.0.0.1:8080" ||
     !expectedRevision || !/^[0-9a-f]{40}$/.test(expectedRevision) ||
     !approvedEmail?.trim() || !approvedPassword ||
     !canonicalDocumentUuid.test(standaloneOwner.user) || !canonicalDocumentUuid.test(standaloneOwner.tenant)
@@ -560,7 +560,7 @@ const localSpecialistMode = ordinarySpecialistAcceptance && localMode && !releas
   process.env.KAREN_SEARCH_ACCEPTANCE_PLATFORM === "local" &&
   process.env.KAREN_LOCAL_SEARCH_ACCEPTANCE === "1" &&
   process.env.KAREN_SANITIZED_ACCOUNT === "true" &&
-  approvedUrl === "http://127.0.0.1:8010";
+  approvedUrl === "http://127.0.0.1:8080";
 const signedSpecialistMode = releaseMode && !localMode &&
   process.env.KAREN_SEARCH_ACCEPTANCE_PLATFORM === "docker";
 if (approvedSpecialist && ((!signedSpecialistMode && !localSpecialistMode) ||

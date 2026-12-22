@@ -72,7 +72,7 @@ export default defineConfig({
       ],
 
   use: {
-    baseURL: process.env.KAREN_BASE_URL || 'http://localhost:8010',
+    baseURL: process.env.KAREN_BASE_URL || 'http://localhost:8080',
     headless: localBenchmark || !!process.env.CI,
     viewport: { width: 1280, height: 720 },
     screenshot: privateBrowserRun ? 'off' : 'only-on-failure',

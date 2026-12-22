@@ -48,7 +48,7 @@ case "$mode" in
       [[ "${KAREN_LOCAL_CHAT_ACCEPTANCE:-}" == 1 &&
          "${KAREN_CHAT_BOOT_ACCEPTANCE:-}" != 1 &&
          "${KAREN_SANITIZED_ACCOUNT:-}" == true &&
-         "${KAREN_BASE_URL:-}" == http://127.0.0.1:8010 &&
+         "${KAREN_BASE_URL:-}" == http://127.0.0.1:8080 &&
          -z "${KAREN_E2E_AUTH_STATE:-}" ]] ||
         { echo "::error::Local specialist acceptance requires explicit sanitized loopback mode"; exit 1; }
       actual_revision="$(git rev-parse HEAD)"

@@ -30,7 +30,7 @@ def test_release_requires_https_and_reviewed_commit() -> None:
     assert 'if (!releaseMode && !localSpecialistMode && !generatedDocumentAcceptance && !taskContinuityAcceptance && !standaloneTaskAcceptance) return;' in source
     assert 'if (localSpecialistMode || generatedDocumentAcceptance || taskContinuityAcceptance || standaloneTaskAcceptance) {' in source
     assert 'const localSpecialistMode = ordinarySpecialistAcceptance && localMode && !releaseMode &&' in source
-    assert 'approvedUrl === "http://127.0.0.1:8010"' in source
+    assert 'approvedUrl === "http://127.0.0.1:8080"' in source
     assert 'expect(body).toEqual({ status: "ok", revision: expectedRevision });' in source
     assert 'new URL("/api/deployment-revision", target)' in source
     assert "await requireReviewedRevision(page, target)" in source
@@ -287,7 +287,7 @@ def test_kcon776_ci_lists_real_six_by_ten_local_benchmark_without_credentials() 
         'KAREN_LOCAL_LATENCY_BENCHMARK: "1"',
         'KAREN_LOCAL_CHAT_ACCEPTANCE: "1"',
         'KAREN_CHAT_BOOT_ACCEPTANCE: "0"',
-        "KAREN_BASE_URL: http://127.0.0.1:8010",
+        "KAREN_BASE_URL: http://127.0.0.1:8080",
         "kcon776-list@example.invalid",
         "npx playwright test e2e/copilotkit-consumer-boot.spec.ts",
         "--config=e2e/playwright.config.ts --project=chromium",
@@ -377,7 +377,7 @@ def test_task_continuity_reuses_approved_canonical_browser_and_receipt_contract(
         "!localMode", "releaseMode", "authState", "personalContextAcceptance",
         "kcon770FaultAcceptance", "generatedDocumentAcceptance",
         'process.env.KAREN_SANITIZED_ACCOUNT !== "true"',
-        'approvedUrl !== "http://127.0.0.1:8010"',
+        'approvedUrl !== "http://127.0.0.1:8080"',
         "!expectedRevision", "!approvedEmail", "!approvedPassword",
         "KAREN_SPECIALIST_ORDINARY_CHAT_ACCEPTANCE", "VERCEL_AUTOMATION_BYPASS_SECRET",
     ):
