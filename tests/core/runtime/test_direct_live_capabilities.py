@@ -1798,7 +1798,9 @@ def test_live_search_never_accepts_evidence_free_success(payload: dict) -> None:
 def test_live_search_requires_renderable_attributed_passage() -> None:
     payload = {
         "status": "success",
-        "results": [
+        # Canonical acquisition records own response provenance; ranked result
+        # rows are derived and must not create source records on their own.
+        "sources": [
             {
                 "url": "https://example.org/verified-report",
                 "snippet": "A retrieved report with its publication source.",
@@ -1940,7 +1942,7 @@ async def test_colloquial_news_request_executes_authorized_search_without_model(
     tool_service = SimpleNamespace(
         execute_tool=AsyncMock(return_value=SimpleNamespace(
             success=True,
-            result={"status": "success", "results": [{
+            result={"status": "success", "sources": [{
                 "url": "https://example.org/news/1",
                 "title": "Detroit civic update",
                 "published_at": "2026-10-16",
@@ -2260,3 +2262,131 @@ def test_delegation_recognition_does_not_consume_compound_or_factual_requests(te
     from ai_karen_engine.core.cortex.routing_intents import is_delegated_choice_reply
 
     assert not is_delegated_choice_reply(text)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["news", "docs", "deep_research"])
+@pytest.mark.parametrize("matched", [True, False])
+async def test_workspace_advanced_mode_reaches_authorized_tool_without_downgrade(mode, matched):
+    from ai_karen_engine.core.runtime.chat_runtime_contract import SearchRetrievalOptions
+
+    decider = CortexExecutionDecider(force_graph=False)
+    decider._intelligence = SimpleNamespace(analyze=AsyncMock(return_value=_analysis()))
+    request = _request("Public transport in Nairobi")
+    request.search_retrieval_options = SearchRetrievalOptions(
+        mode=mode, allowed_domains=("example.org",),
+    )
+    decision = await decider.decide(request)
+    assert decision.intent == "search.general"
+    plan = _plan(tools=["web_search"], plugins=["intelligent-search"], capabilities=["web.search"])
+    meter = ExecutionBudgetMeter(plan.budget)
+    meter.start()
+    tool_service = SimpleNamespace(execute_tool=AsyncMock(return_value=SimpleNamespace(
+        success=True, error=None, result={
+            "mode": mode if matched else "general", "status": "ok",
+            "sources": [{
+                "url": "https://example.org/report", "title": "Report",
+                "snippet": "Observed evidence",
+            }],
+        },
+    )))
+    with (
+        patch("ai_karen_engine.core.runtime.direct_capability_executor.get_tool_service", return_value=tool_service),
+        patch("ai_karen_engine.core.runtime.direct_capability_executor.get_plugin_service") as plugin,
+    ):
+        result = await DirectCapabilityExecutor().execute(
+            request=request, decision=decision, plan=plan, meter=meter,
+        )
+    call = tool_service.execute_tool.await_args.args[0]
+    assert call.parameters == {
+        "query": "Public transport in Nairobi", "mode": mode, "allowed_domains": ["example.org"],
+    }
+    assert call.user_context["authorized_plan"] is plan
+    assert call.user_context["execution_meter"] is meter
+    assert result.success is matched
+    plugin.assert_not_called()
+    if not matched:
+        assert not result.sources
+        assert any(row.get("error") == "advanced_search_fallback_unverified" for row in result.attempts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query, expected", [
+    ("Public transport in Nairobi", "general"),
+    ("Latest news about Nairobi", "news"),
+    ("Official documentation for FastAPI", "docs"),
+    ("Deep research on solar power", "deep_research"),
+    ("Latest stock market news", "stock_market"),
+])
+async def test_workspace_auto_binds_cortex_mode_to_original_tool(query, expected):
+    from ai_karen_engine.core.runtime.chat_runtime_contract import SearchRetrievalOptions
+
+    decider = CortexExecutionDecider(force_graph=False)
+    decider._intelligence = SimpleNamespace(analyze=AsyncMock(return_value=_analysis()))
+    request = _request(query)
+    request.search_retrieval_options = SearchRetrievalOptions(mode="auto")
+    decision = await decider.decide(request)
+    assert decision.intent == "search.general"
+    assert decision.automatic_search_mode == expected
+    plan = _plan(tools=["web_search"], plugins=["intelligent-search"], capabilities=["web.search"])
+    meter = ExecutionBudgetMeter(plan.budget)
+    meter.start()
+    tool_service = SimpleNamespace(execute_tool=AsyncMock(return_value=SimpleNamespace(
+        success=True, error=None, result={
+            "mode": expected, "status": "ok",
+            "sources": [{"url": "https://example.org/evidence", "snippet": "Verified retrieval"}],
+        },
+    )))
+    with (
+        patch("ai_karen_engine.core.runtime.direct_capability_executor.get_tool_service", return_value=tool_service),
+        patch("ai_karen_engine.core.runtime.direct_capability_executor.get_plugin_service") as plugin,
+    ):
+        result = await DirectCapabilityExecutor().execute(request=request, decision=decision, plan=plan, meter=meter)
+    call = tool_service.execute_tool.await_args.args[0]
+    assert call.parameters["mode"] == expected
+    assert call.user_context["authorized_plan"] is plan
+    assert call.user_context["execution_meter"] is meter
+    assert result.success and result.payload["mode"] == expected
+    plugin.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_workspace_auto_weather_clarifies_without_acquiring_or_falling_back():
+    from ai_karen_engine.core.runtime.chat_runtime_contract import SearchRetrievalOptions
+
+    decider = CortexExecutionDecider(force_graph=False)
+    decider._intelligence = SimpleNamespace(analyze=AsyncMock(return_value=_analysis()))
+    request = _request("weather")
+    request.search_retrieval_options = SearchRetrievalOptions(mode="auto")
+    decision = await decider.decide(request)
+    assert decision.intent == "search.weather"
+    assert decision.automatic_search_mode == "weather"
+    plan = _plan(tools=["web_search"], plugins=["intelligent-search"], capabilities=["web.search"])
+    meter = ExecutionBudgetMeter(plan.budget)
+    meter.start()
+    with (
+        patch("ai_karen_engine.core.runtime.direct_capability_executor.get_tool_service") as tool,
+        patch("ai_karen_engine.core.runtime.direct_capability_executor.get_plugin_service") as plugin,
+    ):
+        result = await DirectCapabilityExecutor().execute(request=request, decision=decision, plan=plan, meter=meter)
+    assert result.source == "missing_context"
+    assert result.payload["mode"] == "weather"
+    assert result.payload["status"] == "needs_input"
+    assert not result.sources
+    tool.assert_not_called()
+    plugin.assert_not_called()
+    assert request.search_retrieval_options.effective_for(decision).mode == "weather"
+    assert SearchRetrievalOptions(mode="auto", allowed_domains=("example.org",)).effective_for(decision) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", ["What time is it?", "Research my private notes", "latest news without web search"])
+async def test_workspace_auto_does_not_admit_nonweb_intents(query):
+    from ai_karen_engine.core.runtime.chat_runtime_contract import SearchRetrievalOptions
+
+    decider = CortexExecutionDecider(force_graph=False)
+    decider._intelligence = SimpleNamespace(analyze=AsyncMock(return_value=_analysis()))
+    request = _request(query, metadata={"automatic_search_mode": "general"})
+    request.search_retrieval_options = SearchRetrievalOptions(mode="auto")
+    decision = await decider.decide(request)
+    assert request.search_retrieval_options.effective_for(decision) is None

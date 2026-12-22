@@ -14,6 +14,8 @@ from .response_contracts import (
     PremiseFormalizationInspection,
     ResearchAssessmentInput, ResearchAssessmentLabel, ResearchAssessmentProposal,
     ResearchPassage, ResearchProseUnit, ResearchUnitJudgment,
+    SemanticExtractionInput, SemanticExtractionCell, SemanticExtractionProposal,
+    SEMANTIC_EXTRACTION_VERSION,
 )
 
 logger = logging.getLogger(__name__)
@@ -417,6 +419,61 @@ class ResponseValidator:
             ),
             "valid", reported,
         )
+
+    @staticmethod
+    def parse_semantic_extraction(
+        raw: str, binding: SemanticExtractionInput,
+    ) -> SemanticExtractionProposal | None:
+        """Validate complete source spans, never certify semantic correctness."""
+        if (type(binding) is not SemanticExtractionInput or type(raw) is not str
+                or not raw or len(raw) > 65536):
+            return None
+        try:
+            # Reject mutated/forged input before checking its digest.
+            binding.__post_init__()
+            digest = binding.input_sha256
+            payload = json.loads(raw, object_pairs_hook=_unique_json_object)
+        except (ValueError, TypeError, RecursionError, UnicodeError, AttributeError):
+            return None
+        if (type(payload) is not dict or set(payload) != {"schema_version", "input_sha256", "rows"}
+                or payload["schema_version"] != SEMANTIC_EXTRACTION_VERSION
+                or payload["input_sha256"] != digest or type(payload["rows"]) is not list
+                or len(payload["rows"]) != len(binding.sources) * len(binding.fields)):
+            return None
+        cells = []
+        index = 0
+        for source_id, source in enumerate(binding.sources):
+            for field_id, requested in enumerate(binding.fields):
+                row = payload["rows"][index]
+                index += 1
+                if (type(row) is not dict or set(row) != {"source", "field", "value", "evidence"}
+                        or type(row["source"]) is not int or row["source"] != source_id
+                        or type(row["field"]) is not int or row["field"] != field_id):
+                    return None
+                value, evidence = row["value"], row["evidence"]
+                if value is None and evidence is None:
+                    cells.append(SemanticExtractionCell(
+                        source.url, source.content_sha256, requested.name, None, None,
+                    ))
+                    continue
+                if (type(value) is not str or not value.strip() or len(value) > 256
+                        or type(evidence) is not str or not evidence.strip() or len(evidence) > 512):
+                    return None
+                start = source.content.find(evidence)
+                offset = evidence.find(value)
+                # Include overlapping occurrences. Ambiguous evidence must abstain.
+                if (start < 0 or source.content.find(evidence, start + 1) >= 0
+                        or offset < 0 or evidence.find(value, offset + 1) >= 0):
+                    return None
+                end = start + len(evidence)
+                value_start = start + offset
+                cells.append(SemanticExtractionCell(
+                    source.url, source.content_sha256, requested.name,
+                    source.content[value_start:value_start + len(value)],
+                    source.content[start:end], start, end,
+                    value_start, value_start + len(value),
+                ))
+        return SemanticExtractionProposal(digest, tuple(cells))
 
     @staticmethod
     def parse_research_assessment(

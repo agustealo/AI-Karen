@@ -38,6 +38,7 @@ export interface SearchResultItem {
   snippet?: string;
   content?: string;
   score?: number;
+  ranking_basis?: 'passage_lexical' | 'source_context';
   markdown?: string;
   extracted_data?: Record<string, unknown>;
 }

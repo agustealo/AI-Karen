@@ -110,3 +110,22 @@ def test_transcript_persistence_allowlists_answer_composition_status():
     assert '"answer_composition_status": provider_meta["answer_composition_status"]' in source
     for status in ("grounded_model", "retrieved_evidence", "source_observation", "capability_unavailable"):
         assert f'"{status}"' in source
+
+
+def test_grounded_answer_citations_are_only_the_accepted_answer_urls():
+    runtime = _composition_harness(("Answer", {
+        "actual_provider": "provider", "actual_model": "model",
+        "verified_citation_receipt_v1": {"urls": ("https://b.example/a",)},
+    }))
+    sources = [{"url": "https://a.example/a"}, {"url": "https://b.example/a"}]
+    answer, receipt = asyncio.run(runtime._compose_direct_capability_answer(
+        None, SimpleNamespace(intent="search.general"), None, None,
+        SimpleNamespace(success=True, text="Retrieved"),
+        {"sources": sources, "citations": [
+            {"url": "https://a.example/a"}, {"url": "https://b.example/a"},
+            {"url": "https://b.example/a"}, {"url": "https://unrelated.example/a"},
+        ]},
+    ))
+    assert answer == "Answer"
+    assert receipt["citations"] == [{"url": "https://b.example/a"}]
+    assert receipt["sources"] == sources

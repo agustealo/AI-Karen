@@ -19,9 +19,9 @@ Content-Type: application/json
 }
 ```
 
-An explicit advanced mode includes `parameters.mode`. Automatic mode intentionally omits the mode property in `useSearchPayload.ts`. Payload builder also places non-crawl options in `parameters.context`, and optional crawl controls in `parameters.crawl`. The canonical plugin dispatcher wraps typed `ExtensionExecutionContext` into `InternetExecutionContext` before calling `InternetCapabilityService.execute()`; never use the arbitrary request `context` object as identity or permission authority.
+The current payload builder explicitly includes the selected mode, including `auto`. Omitted mode remains an automatic request at standalone plugin ingress. With supported retrieval controls, Automatic, General, News, Docs and Deep Research use the typed `/api/chat` request; specialized controls use the existing plugin ingress. CORTEX selects Automatic mode on the server and the runtime validates the matching provider receipt before presentation. Payload builder also places non-crawl options in `parameters.context`, and optional crawl controls in `parameters.crawl`. The canonical plugin dispatcher wraps typed `ExtensionExecutionContext` into `InternetExecutionContext` before calling `InternetCapabilityService.execute()`; never use the arbitrary request `context` object as identity or permission authority.
 
-**Do not use `docs/INTELLIGENT_SEARCH_COMPLETION.md`'s historical dedicated `/api/plugins/intelligent-search/run` examples as current consumer ingress proof.** The UI's active wired path is `/api/plugins/execute`. If a dedicated legacy route still exists elsewhere, its ownership and use must be verified independently.
+**Do not use `docs/INTELLIGENT_SEARCH_COMPLETION.md`'s historical dedicated `/api/plugins/intelligent-search/run` examples as current consumer ingress proof.** The UI uses the governed `/api/chat` workspace contract for supported retrieval requests and `/api/plugins/execute` for standalone specialized modes/options. If a dedicated legacy route still exists elsewhere, its ownership and use must be verified independently.
 
 ### Envelope and normalization
 
@@ -60,7 +60,7 @@ In canonical `_build_sources`, `article_complete`, `article_preview`, `article_c
 | `news` | Recent reports | timeRange, preferRecent, domain filters | results, sources, extractedData, diagnostics |
 | `docs` | Technical docs | product, version, document type hints, max URLs, domain filters | results, sources, extractedData, diagnostics |
 | `deep_research` | Multi-source investigation | maxSubqueries, max URLs, domain filters, crawl | results, sources, extractedData, insights, diagnostics |
-| `structured_extract` | Structured information | schema, extractive instruction, max URLs, domain filters | results, sources, extractedData, diagnostics |
+| `structured_extract` | Structured information | named field patterns (JSON), max URLs, domain filters | results, sources, extractedData, diagnostics |
 | `weather` | Current observation and forecast | location | results, extractedData, diagnostics |
 | `stock_market` | Market context | ticker/company | results, sources, extractedData, diagnostics |
 

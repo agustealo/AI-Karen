@@ -127,6 +127,25 @@ def _calibration_annotation_definition() -> PromptDefinition:
     )
 
 
+
+def _search_semantic_extraction_definition() -> PromptDefinition:
+    from ai_karen_engine.services.response.response_contracts import (
+        SEMANTIC_EXTRACTION_SYSTEM, SEMANTIC_EXTRACTION_VERSION,
+        semantic_extraction_response_schema,
+    )
+
+    return PromptDefinition(
+        prompt_id="karen.search.semantic_extraction", version="v1.0.0",
+        name="Source-bound search field proposals",
+        description="Qualification-only literal field proposals from bounded fetched excerpts.",
+        system_instructions=SEMANTIC_EXTRACTION_SYSTEM,
+        output_schema=semantic_extraction_response_schema(),
+        token_budget=8192, status=PromptLifecycleStatus.ACTIVE, is_default=True,
+        metadata={"source": "builtin", "owner": "prompt_runtime",
+                  "purpose": SEMANTIC_EXTRACTION_VERSION, "execution_authority": "none",
+                  "persistence_authority": "none", "qualification_required": True},
+    )
+
 class PromptRegistry:
     """Registry for prompt definitions with versioning and management."""
     
@@ -145,6 +164,7 @@ class PromptRegistry:
         self._ensure_builtin_native_specialist_prompts()
         self._ensure_builtin_generated_text_prompt()
         self._ensure_builtin_calibration_annotation_prompt()
+        self._ensure_builtin_search_semantic_extraction_prompt()
     
     @staticmethod
     def _storage_key(prompt_id: str, version: PromptVersion) -> str:
@@ -449,6 +469,27 @@ class PromptRegistry:
                 or prompt.metadata != expected.metadata
                 or self._calculate_prompt_hash(prompt) != self._calculate_prompt_hash(expected)):
             raise RegistryError("calibration annotation prompt contract mismatch")
+        return prompt
+
+    def _ensure_builtin_search_semantic_extraction_prompt(self) -> None:
+        prompt = _search_semantic_extraction_definition()
+        version = prompt.parsed_version
+        if version in self._version_index.get(prompt.prompt_id, {}):
+            return
+        key = self._storage_key(prompt.prompt_id, version)
+        self._prompts[key] = prompt
+        self._version_index.setdefault(prompt.prompt_id, {})[version] = key
+        self._active_versions.setdefault(prompt.prompt_id, version)
+        self._sync_default_flags(prompt.prompt_id)
+
+    def get_search_semantic_extraction_prompt(self) -> PromptDefinition:
+        """Return an exact pinned prompt, never model qualification or permission."""
+        expected = _search_semantic_extraction_definition()
+        prompt = deepcopy(self.get_prompt(expected.prompt_id, expected.version))
+        if (prompt.status != PromptLifecycleStatus.ACTIVE
+                or prompt.metadata != expected.metadata
+                or self._calculate_prompt_hash(prompt) != self._calculate_prompt_hash(expected)):
+            raise RegistryError("search semantic extraction prompt contract mismatch")
         return prompt
 
     def _ensure_builtin_deepagents_research_prompt(self) -> None:

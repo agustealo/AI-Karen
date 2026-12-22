@@ -12,6 +12,9 @@ from ..errors import (
     ExecutionDeadlineExceeded,
     PrivateEvidenceAuthorizationError,
 )
+from ...model_runtime.model_qualification_authority import (
+    SearchSemanticExtractionUnqualified, require_qualified_search_model,
+)
 from ...model_runtime.provider_execution import (
     execute_provider_endpoint,
     stream_provider_endpoint,
@@ -41,6 +44,10 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
     """
 
     async def generate(self, task: ExpressionTask) -> ExpressionResult:
+        try:
+            require_qualified_search_model(task=task)
+        except SearchSemanticExtractionUnqualified as exc:
+            raise ExecutionAdmissionRejected(str(exc)) from None
         started = time.perf_counter()
         is_cloud = self.engine_id == "cloud"
 

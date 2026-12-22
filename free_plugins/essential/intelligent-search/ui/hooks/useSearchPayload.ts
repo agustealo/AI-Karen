@@ -58,7 +58,7 @@ export function useSearchPayload() {
     });
 
     const payload: Record<string, unknown> = {
-      ...(mode === 'auto' ? {} : { mode }),
+      mode,
       query,
       context,
     };

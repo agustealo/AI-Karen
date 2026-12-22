@@ -1,17 +1,24 @@
 """Executable synthesis-gate tests: scoped article access must precede model calls."""
 
 from types import SimpleNamespace
+import hashlib
 
 import pytest
 
 from ai_karen_engine.core.runtime.chat_runtime import ChatRuntime
 from ai_karen_engine.core.runtime.contracts import ExecutionBudget
 from ai_karen_engine.services.database.repositories import repository_factory
+from ai_karen_engine.services.search.search_result_processor import SearchResultProcessor
+
+
+def _document(text):
+    return text + ". This source provides the recorded observations and a detailed account of the subject under discussion."
+
 
 
 class ArticleServiceDouble:
     def __init__(self, document):
-        self.document = document
+        self.document = _document(document) if isinstance(document, str) else document
         self.calls = []
 
     async def read_for_chat(self, *, execution_context, article_id, source_url=None):
@@ -43,16 +50,33 @@ def request():
     )
 
 
-def retrieved(*, source="plugin", article_id="article-1"):
+def retrieved(*, source="plugin", article_id="article-1", document="Scoped verified document", query=None):
+    url = "https://example.org/article"
+    text = _document(document)
+    processor = SearchResultProcessor()
+    page = {"url": url, "markdown": text}
+    chunk = (processor.process([page], query) if query else processor._chunk([page]))[0]
+    digest = chunk["content_hash"]
+    record = {
+        "id": "source_0", "evidence_id": "evidence_0", "url": url,
+        "evidence_level": "fetched_page", "article_id": article_id,
+        "content_hash": digest,
+        "content": "Untrusted inline fallback must not enter synthesis",
+    }
+    passage = {
+        "id": chunk["chunk_id"], "url": url, "content": chunk["content"],
+        "evidence_level": "fetched_page", "score": 1.0,
+        "metadata": {
+            "source_id": record["id"], "evidence_id": record["evidence_id"],
+            "evidence_level": "fetched_page", "ranking_basis": "passage_lexical",
+            "content_hash": digest,
+            "passage_sha256": hashlib.sha256(chunk["content"].encode()).hexdigest(),
+        },
+    }
     return SimpleNamespace(
         success=True, degraded=False, source=source, source_id="intelligent-search",
         attempts=[{"type": source, "id": "intelligent-search", "status": "success"}],
-        sources=[{
-            "url": "https://example.org/article",
-            "evidence_level": "fetched_page",
-            "article_id": article_id,
-            "content": "Untrusted inline fallback must not enter synthesis",
-        }],
+        sources=[record], payload={"status": "ok", "results": [passage]},
     )
 
 
@@ -100,7 +124,9 @@ async def test_authorized_scoped_document_reaches_model_budget_gate(monkeypatch)
 
 @pytest.mark.asyncio
 async def test_scoped_evidence_is_composed_via_gateway_with_model_receipt(monkeypatch):
-    articles = ArticleServiceDouble("Verified scoped article evidence")
+    document = ("Background material lists historical records and describes observations. " * 56
+                + "Verified scoped article evidence describes the requested result.")
+    articles = ArticleServiceDouble(document)
     monkeypatch.setattr(repository_factory, "get_runtime_search_article_service", lambda: articles)
     captured = []
 
@@ -129,7 +155,7 @@ async def test_scoped_evidence_is_composed_via_gateway_with_model_receipt(monkey
     )
     answer = await ChatRuntime._synthesize_search_evidence(
         RuntimeHarness(), request(), decision, plan,
-        MeterDouble(allow=True), retrieved(),
+        MeterDouble(allow=True), retrieved(document=document, query="Verified scoped article evidence"),
     )
     assert answer is not None
     assert answer[0] == "The source establishes the result. https://example.org/article"
@@ -143,6 +169,11 @@ async def test_scoped_evidence_is_composed_via_gateway_with_model_receipt(monkey
     prompt = str(captured[0].messages)
     assert "Verified scoped article evidence" in prompt
     assert "Untrusted inline fallback must not enter synthesis" not in prompt
+    expected = retrieved(document=document, query="Verified scoped article evidence").payload["results"][0]["content"]
+    import json
+    assert json.loads(captured[0].messages[-1]["content"].split("Tool results for context:\n", 1)[1])[0]["sources"][0]["content"] == expected
+    assert len(expected) <= 1500
+    assert document.index("Verified scoped article evidence") > 2500
 
 
 @pytest.mark.asyncio
@@ -173,7 +204,7 @@ async def test_validation_rejection_does_not_emit_grounded_model_receipt(monkeyp
             allowed_plugins=["intelligent-search"],
             budget=ExecutionBudget(max_duration_ms=8000),
         ),
-        MeterDouble(allow=True), retrieved(),
+        MeterDouble(allow=True), retrieved(document="Scoped trusted storage text"),
     )
     assert result is None
     assert articles.calls == [("owner", "tenant-a", "article-1")]
@@ -200,4 +231,47 @@ async def test_forged_source_url_never_reaches_model_composition(monkeypatch):
     )
     assert answer is None
     assert articles.urls == ["https://example.org/article"]
+    assert meter.model_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_stored_revision_and_passage_substitution_fail_before_meter(monkeypatch):
+    articles = ArticleServiceDouble("Scoped verified document")
+    monkeypatch.setattr(repository_factory, "get_runtime_search_article_service", lambda: articles)
+    for fault in ("revision", "passage", "missing_rank", "discovery", "source_id"):
+        result = retrieved(document="Different revision" if fault == "revision" else "Scoped verified document")
+        row = result.payload["results"][0]
+        if fault == "passage":
+            row["content"] = "Substituted claim with fresh matching passage digest."
+            row["metadata"]["passage_sha256"] = hashlib.sha256(row["content"].encode()).hexdigest()
+        elif fault == "missing_rank":
+            result.payload["results"] = []
+        elif fault == "discovery":
+            row["evidence_level"] = "search_snippet"
+        elif fault == "source_id":
+            row["metadata"]["source_id"] = "another_source"
+        meter = MeterDouble(allow=True)
+        assert await ChatRuntime._synthesize_search_evidence(
+            object(), request(), SimpleNamespace(intent="search.general"),
+            SimpleNamespace(allowed_plugins=["intelligent-search"]), meter, result,
+        ) is None
+        assert meter.model_calls == 0, fault
+
+
+@pytest.mark.asyncio
+async def test_inline_complete_document_rejects_corrupt_ranked_passage(monkeypatch):
+    result = retrieved(article_id=None)
+    result.sources[0].update(article_complete=True, full_content=_document("Scoped verified document"))
+    meter = MeterDouble()
+    assert await ChatRuntime._synthesize_search_evidence(
+        object(), request(), SimpleNamespace(intent="search.general"),
+        SimpleNamespace(allowed_plugins=["intelligent-search"]), meter, result,
+    ) is None
+    assert meter.model_calls == 1
+    result.sources[0]["full_content"] = _document("Changed inline revision")
+    meter = MeterDouble(allow=True)
+    assert await ChatRuntime._synthesize_search_evidence(
+        object(), request(), SimpleNamespace(intent="search.general"),
+        SimpleNamespace(allowed_plugins=["intelligent-search"]), meter, result,
+    ) is None
     assert meter.model_calls == 0

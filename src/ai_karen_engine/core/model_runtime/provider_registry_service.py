@@ -15,6 +15,7 @@ import threading
 import time
 from collections import OrderedDict
 from urllib.parse import urlsplit
+from weakref import WeakValueDictionary
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -170,6 +171,9 @@ class ProviderRegistryService:
         # No synthetic benchmark import or background polling.
         self._workload_residency: OrderedDict[tuple[str, str, str], BoundOllamaRevisionInventory] = OrderedDict()
         self._workload_residency_refreshes: set[tuple[str, str, str]] = set()
+        # Only actual bounded inventory reads are eligible for corroboration.
+        # Weak identity references do not retain model inventory or become a cache.
+        self._issued_revision_observations: WeakValueDictionary[int, BoundOllamaRevisionInventory] = WeakValueDictionary()
         self.llm_router = None
 
         self._lock = threading.RLock()
@@ -668,10 +672,24 @@ class ProviderRegistryService:
         bound = BoundOllamaRevisionInventory(
             fence, observations, observed_monotonic=observed_monotonic,
             running_models=running_models,
+            read_completed_monotonic=time.monotonic(),
         )
-        if not bound.is_current(self):
-            raise ProviderExecutionError("revision_inventory_expired_or_changed")
+        with self._lock:
+            if not bound.is_current(self):
+                raise ProviderExecutionError("revision_inventory_expired_or_changed")
+            self._issued_revision_observations[id(bound)] = bound
         return bound
+
+    def verifies_revision_inventory_observation(self, bound: BoundOllamaRevisionInventory) -> bool:
+        """Verify this registry performed the read; matching values are insufficient."""
+        with self._lock:
+            return (
+                type(bound) is BoundOllamaRevisionInventory
+                and self._issued_revision_observations.get(id(bound)) is bound
+                and type(bound.read_completed_monotonic) in (int, float)
+                and bound.observed_monotonic <= bound.read_completed_monotonic <= time.monotonic()
+                and bound.is_current(self)
+            )
 
     def publish_endpoint_health(
         self, endpoint: ProviderEndpoint, registration: Optional[object], *,

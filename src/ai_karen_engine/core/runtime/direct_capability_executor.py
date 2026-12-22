@@ -2785,17 +2785,23 @@ class DirectCapabilityExecutor:
                         attempts,
                     )
                 query = continuation
-        retrieval_options = getattr(request, "search_retrieval_options", None)
-        if retrieval_options is not None and (
-            not isinstance(retrieval_options, SearchRetrievalOptions)
-            or decision.intent != "search.general"
-            or tool_name != "web_search"
+        requested_options = getattr(request, "search_retrieval_options", None)
+        retrieval_options = (
+            requested_options.effective_for(decision)
+            if isinstance(requested_options, SearchRetrievalOptions) else None
+        )
+        if requested_options is not None and (
+            retrieval_options is None or tool_name != "web_search"
         ):
             return self._unavailable(
                 started, capability, tool_name or preferred_plugin,
                 "Search retrieval options are not supported by this capability.",
                 attempts,
             )
+        if retrieval_options is not None:
+            # Effective mode is either explicitly requested or selected by
+            # CORTEX. The original plan and meter still authorize execution.
+            mode = retrieval_options.mode
 
         if decision.intent == "search.weather":
             from ai_karen_engine.core.runtime.location_context import resolve_location
@@ -2819,6 +2825,7 @@ class DirectCapabilityExecutor:
                     source_id="weather_location",
                     payload={
                         "status": "needs_input",
+                        **({"mode": "weather"} if retrieval_options is not None else {}),
                         "required_capability": capability,
                         "missing_requirement": "weather_location",
                         "next_action": "ask_location",
@@ -2902,9 +2909,29 @@ class DirectCapabilityExecutor:
                 })
                 return None
             payload = self._normalize_payload(tool_result.result)
+            if (
+                retrieval_options is not None and retrieval_options.mode == "weather"
+                and tool_result.success and payload.get("mode") == "weather"
+                and payload.get("status") == "needs_location"
+                and payload.get("can_execute") is False
+                and payload.get("missing_requirements") == ["location.current"]
+                and payload.get("provider") == "open_meteo"
+                and not payload.get("sources") and not payload.get("extractedData")
+            ):
+                # A provider-reported input requirement is not a completed
+                # observation and must not trigger another acquisition route.
+                return DirectCapabilityResult(
+                    handled=True, success=True, source="missing_context", source_id="weather_location",
+                    text="Which city or location should I check the weather for?",
+                    payload={"mode": "weather", "status": "needs_input", "required_capability": capability,
+                             "missing_requirement": "weather_location", "next_action": "ask_location"},
+                    latency_ms=(time.perf_counter() - started) * 1000.0,
+                    attempts=attempts + [{"type": "tool", "id": tool_name, "status": "needs_input"}],
+                )
             tool_ok = bool(
                 tool_result.success
                 and self._payload_succeeded(decision.intent, payload)
+                and self._matches_search_retrieval(payload, retrieval_options)
             )
             tool_error = (
                 tool_result.error
@@ -3010,6 +3037,7 @@ class DirectCapabilityExecutor:
             plugin_ok = (
                 plugin_result.status is ExecutionStatus.COMPLETED
                 and self._payload_succeeded(decision.intent, payload)
+                and self._matches_search_retrieval(payload, retrieval_options)
             )
             plugin_error = (
                 plugin_result.error
@@ -3125,6 +3153,14 @@ class DirectCapabilityExecutor:
         )
 
     @staticmethod
+    def _matches_search_retrieval(payload: Dict[str, Any], options: Optional[SearchRetrievalOptions]) -> bool:
+        """A successful adapter receipt must attest the requested mode."""
+        return options is None or (
+            payload.get("mode") == options.mode
+            and payload.get("status") in ("ok", "degraded")
+        )
+
+    @staticmethod
     def _search_plugin_fallback_denial(
         intent: str, retrieval_options: Any, plugin_id: Optional[str] = None,
         runtime_context: Any = None, plan: Any = None, meter: Any = None,
@@ -3132,9 +3168,9 @@ class DirectCapabilityExecutor:
     ) -> Optional[str]:
         """Permit general fallback only on the original governed execution."""
         if intent != "search.general":
-            return "restricted_search_fallback_unverified" if (
-                retrieval_options is not None and retrieval_options.tool_parameters()
-            ) else None
+            return "restricted_search_fallback_unverified" if retrieval_options is not None else None
+        if retrieval_options is not None and retrieval_options.mode != "general":
+            return "advanced_search_fallback_unverified"
         if (
             plugin_id != "intelligent-search"
             or mode not in (None, "general")
@@ -3255,28 +3291,11 @@ class DirectCapabilityExecutor:
         attempts: List[Dict[str, Any]],
     ) -> DirectCapabilityResult:
         text = self._render(intent, query, payload)
-        # Search adapters may return article records under "results" rather
-        # than "sources". Preserve source provenance for response/UI consumers
-        # without inventing URLs, timestamps, or synthetic citations.
+        # The canonical acquisition source records own response provenance.
+        # Ranked passages and discovery previews cannot create source records.
         sources = [
             item for item in list(payload.get("sources") or []) if isinstance(item, dict)
         ]
-        if intent == "search.general":
-            seen_urls = {
-                str(item.get("url") or "").strip()
-                for item in sources
-                if str(item.get("url") or "").strip()
-            }
-            for item in payload.get("results") or []:
-                if not isinstance(item, dict):
-                    continue
-                url = str(item.get("url") or "").strip()
-                if not url.startswith(("http://", "https://")) or url in seen_urls:
-                    continue
-                if not str(item.get("snippet") or item.get("content") or "").strip():
-                    continue
-                sources.append(dict(item))
-                seen_urls.add(url)
         citations = [
             item
             for item in list(payload.get("citations") or [])
@@ -3587,7 +3606,9 @@ class DirectCapabilityExecutor:
                 else "Live weather measurements are unavailable from the configured providers."
             )
 
-        if intent in {"search.weather", "search.general"}:
+        if intent == "search.general":
+            # Weather is observation-only above; generic search excerpts must
+            # never be rendered as a current measurement.
             extracted = payload.get("extractedData")
             if isinstance(extracted, dict) and extracted:
                 compact = ", ".join(
@@ -3599,10 +3620,7 @@ class DirectCapabilityExecutor:
                     return compact
 
             results = [
-                item
-                for item in list(
-                    payload.get("results") or payload.get("sources") or []
-                )
+                item for item in list(payload.get("sources") or [])
                 if isinstance(item, dict)
             ]
             passages = []
@@ -3619,6 +3637,7 @@ class DirectCapabilityExecutor:
                     or item.get("published")
                     or item.get("publication_date")
                     or item.get("publishedAt")
+                    or item.get("publishedDate")
                     or ""
                 ).strip()[:80]
                 details = []
@@ -3629,23 +3648,7 @@ class DirectCapabilityExecutor:
                 details.extend((excerpt, f"Source: {source_url}"))
                 passages.append("\n".join(details))
             if passages:
-                prefix = (
-                    "Live weather evidence (retrieved excerpts, not a generated forecast):"
-                    if intent == "search.weather"
-                    else "Retrieved evidence (not a synthesized answer):"
-                )
-                return prefix + "\n\n" + "\n\n".join(passages)
-
-            # Weather tool measurements can be useful even when the provider
-            # supplies no page URL; do not discard legitimate weather data.
-            if intent == "search.weather":
-                measurements = [
-                    str(item.get("snippet") or item.get("content") or "").strip()[:400]
-                    for item in results[:3]
-                    if item.get("snippet") or item.get("content")
-                ]
-                if measurements:
-                    return "Weather information returned by the live capability (source URL unavailable):\n\n" + "\n\n".join(measurements)
+                return "Retrieved evidence (not a synthesized answer):" + "\n\n" + "\n\n".join(passages)
 
             summary = str(payload.get("summary") or "").strip()
             if summary:

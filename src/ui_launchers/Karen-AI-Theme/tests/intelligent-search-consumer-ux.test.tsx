@@ -65,6 +65,26 @@ describe('Intelligent Search human-first evidence presentation', () => {
     expect(screen.queryByText(/People shaped the island/)).toBeNull();
   });
 
+  it('shows selected bounded passages only inside their fetched source preview', () => {
+    const ranked = response();
+    ranked.results = [
+      { id: 'first', url: history[0].url, title: 'First', content: 'Relevant passage from the article tail.',
+        ranking_basis: 'passage_lexical', score: 1 },
+      { id: 'second', url: history[0].url, title: 'Second', content: 'Contextual evidence only.',
+        ranking_basis: 'source_context', score: 0.5 },
+      { id: 'other', url: history[1].url, title: 'Discovery', content: 'Unfetched passage.',
+        ranking_basis: 'passage_lexical', score: 1 },
+    ];
+    render(<ResultsPanel response={ranked} />);
+    expect(screen.queryByText('Relevant passage from the article tail.')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Read source' }));
+    expect(screen.getByRole('region', { name: 'Selected search passages' })).toBeTruthy();
+    expect(screen.getByText('Relevant passage from the article tail.')).toBeTruthy();
+    expect(screen.getByText('Query-term match')).toBeTruthy();
+    expect(screen.getByText('Source-topic context')).toBeTruthy();
+    expect(screen.queryByText('Unfetched passage.')).toBeNull();
+  });
+
   it('keeps the full untrusted extraction available only after explicit selection', () => {
     render(<ResultsPanel response={response()} />);
     fireEvent.click(screen.getByRole('button', { name: 'Read source' }));

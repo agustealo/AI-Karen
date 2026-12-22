@@ -6,10 +6,11 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
-from typing import Any, Dict, List, Literal, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Literal, Optional, TYPE_CHECKING, get_args
 
 if TYPE_CHECKING:
     from ai_karen_engine.auth.models import UserData
+    from ai_karen_engine.core.runtime.execution_decision import ExecutionDecision
     from ai_karen_engine.core.runtime.automation_receipt_contract import StandaloneTaskProposalBinding
     from ai_karen_engine.persistence.repositories.chat_run_repository import ChatRunLease, ChatRunModelSelection
     from ai_karen_engine.services.database.repositories.artifact_store import VerifiedArtifactText
@@ -596,6 +597,9 @@ class PersonaExecutionSnapshot:
         )
 
 
+WorkspaceSearchMode = Literal["general", "news", "docs", "deep_research", "auto", "weather", "stock_market"]
+
+
 @dataclass(frozen=True)
 class SearchRetrievalOptions:
     """Internal retrieval preferences, never an authorization or evidence receipt."""
@@ -605,8 +609,34 @@ class SearchRetrievalOptions:
     time_range: Optional[str] = None
     prefer_recent: Optional[bool] = None
     max_urls: Optional[int] = None
+    mode: WorkspaceSearchMode = "general"
+    product: Optional[str] = None
+    version: Optional[str] = None
+    target_doc_types: tuple[str, ...] = ()
+    max_subqueries: Optional[int] = None
 
     def __post_init__(self) -> None:
+        if self.mode not in get_args(WorkspaceSearchMode):
+            raise ValueError("Unsupported runtime search mode")
+        if not isinstance(self.target_doc_types, tuple) or len(self.target_doc_types) > 5:
+            raise ValueError("Invalid documentation types")
+        hints = self.target_doc_types + tuple(
+            value for value in (self.product, self.version) if value is not None
+        )
+        if any(
+            not isinstance(value, str) or not value.strip() or len(value) > 160
+            for value in hints
+        ):
+            raise ValueError("Invalid documentation search hint")
+        if self.mode != "docs" and (
+            self.product is not None or self.version is not None or self.target_doc_types
+        ):
+            raise ValueError("Documentation hints require docs mode")
+        if self.max_subqueries is not None and (
+            self.mode != "deep_research" or type(self.max_subqueries) is not int
+            or not 1 <= self.max_subqueries <= 5
+        ):
+            raise ValueError("Invalid deep research subquery limit")
         for domains in (self.allowed_domains, self.blocked_domains):
             if not isinstance(domains, tuple) or len(domains) > 50 or any(
                 not isinstance(domain, str) or not domain.strip() or len(domain) > 253
@@ -626,8 +656,26 @@ class SearchRetrievalOptions:
         ):
             raise ValueError("Invalid search source limit")
 
+    def effective_for(self, decision: "ExecutionDecision") -> Optional["SearchRetrievalOptions"]:
+        """Consume CORTEX's selected mode without classifying or granting access."""
+        mode = decision.automatic_search_mode if self.mode == "auto" else self.mode
+        if mode == "weather":
+            # Do not silently drop source filters from a structured observation.
+            if decision.intent != "search.weather" or self.tool_parameters():
+                return None
+        elif mode not in {"general", "news", "docs", "deep_research", "stock_market"} or decision.intent != "search.general":
+            return None
+        return replace(self, mode=mode) if mode != self.mode else self
+
     def tool_parameters(self) -> Dict[str, Any]:
+        docs_hints = {
+            **({"product": self.product} if self.product is not None else {}),
+            **({"version": self.version} if self.version is not None else {}),
+            **({"target_doc_types": list(self.target_doc_types)} if self.target_doc_types else {}),
+        }
         return {
+            **({"docs_hints": docs_hints} if docs_hints else {}),
+            **({"max_subqueries": self.max_subqueries} if self.max_subqueries is not None else {}),
             **({"allowed_domains": list(self.allowed_domains)} if self.allowed_domains else {}),
             **({"blocked_domains": list(self.blocked_domains)} if self.blocked_domains else {}),
             **({"time_range": self.time_range} if self.time_range is not None else {}),
@@ -834,6 +882,8 @@ class ChatExecutionResult:
     sources: List[Dict[str, Any]] = field(default_factory=list)
     attachments: List[Dict[str, Any]] = field(default_factory=list)
     artifacts: List[Dict[str, Any]] = field(default_factory=list)
+    # Live HTTP workspace evidence; never part of persisted rich chat data.
+    search_workspace_evidence: Optional[Dict[str, Any]] = None
 
 
 try:

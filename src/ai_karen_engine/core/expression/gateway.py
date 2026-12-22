@@ -16,6 +16,9 @@ from .registry import get_engine
 from ai_karen_engine.core.errors.response_validation import validate_response_text
 from ai_karen_engine.core.expression.settings import ExpressionSettings, get_expression_settings
 from ai_karen_engine.core.logging.events import RoutingEvents
+from ..model_runtime.model_qualification_authority import (
+    SearchSemanticExtractionUnqualified, require_qualified_search_model,
+)
 from ..model_runtime.provider_contracts import NativeRetirementUnverified
 from ..model_runtime.provider_policy import evaluate_provider_policy
 
@@ -124,6 +127,10 @@ class ExpressionGateway:
         }
 
     async def generate(self, task: ExpressionTask) -> ExpressionResult:
+        try:
+            require_qualified_search_model(task=task)
+        except SearchSemanticExtractionUnqualified as exc:
+            raise ExecutionAdmissionRejected(str(exc)) from None
         if task.response_schema is not None and task.token_sink is not None:
             raise EngineUnavailableError("structured_response_streaming_unsupported")
         if type(task.timeout_ms) is not int or task.timeout_ms <= 0:
