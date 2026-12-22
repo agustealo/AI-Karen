@@ -3,7 +3,9 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional
 
-from ai_karen_engine.core.runtime.contracts import GENERATED_TEXT_ARTIFACT_CAPABILITY
+from ai_karen_engine.core.runtime.contracts import (
+    GENERATED_TEXT_ARTIFACT_CAPABILITY, RecurringBriefingRequest,
+)
 _OWNER_CODE_ARTIFACT_COMMAND = re.compile(
     r"^(?:please\s+)?(?:show|view|display)\s+"
     r"(?:me\s+)?my\s+code\s+artifact\s+"
@@ -583,6 +585,7 @@ class CapabilityDecision:
     requires_chat_capable_model: bool = True
     missing_requirements: List[str] = field(default_factory=list)
     outcome_evidence: Optional[RequestOutcomeEvidence] = None
+    recurring_briefing: Optional[RecurringBriefingRequest] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -1115,14 +1118,6 @@ _CONVERSATIONAL_AUTOMATION_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
-@dataclass(frozen=True, slots=True)
-class RecurringBriefingRequest:
-    """Inert interpretation of a requested recurring deliverable."""
-
-    purpose: str
-    frequency: str = "daily"
-
-
 def parse_recurring_briefing_request(query: Any) -> Optional[RecurringBriefingRequest]:
     """Resolve a bounded desire + deliverable + cadence + subject expression.
 
@@ -1331,11 +1326,12 @@ def resolve_capability_decision(
     # Specialized routes use bounded intent patterns, not substring hits. This
     # keeps deterministic fallback available when Intelligence is offline while
     # avoiding hijacks such as "what time complexity..." or incidental "latest".
-    if handoff_question is None and parse_recurring_briefing_request(query) is not None:
+    briefing = parse_recurring_briefing_request(query) if handoff_question is None else None
+    if briefing is not None:
         return CapabilityDecision(
             intent="automation.create", confidence=confidence,
             requires_tool=True, requires_live_data=True,
-            capability="automation.create", allow_llm_only=False,
+            capability="automation.create", recurring_briefing=briefing, allow_llm_only=False,
             requires_chat_capable_model=False,
             outcome_evidence=RequestOutcomeEvidence(
                 user_goal="create_recurring_automation",

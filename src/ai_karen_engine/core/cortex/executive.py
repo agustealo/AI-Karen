@@ -314,12 +314,10 @@ class CortexExecutionDecider:
         # authorizes any access through policy and tenant-scoped memory.
         # A live weather request without a named place needs user context,
         # regardless of whether Intelligence supplied a memory hint.
-        capability_route = resolve_capability_decision(
-            routing_text, research_continuation=research_continuation is not None,
-        )
+        capability_route = analysis.get("capability_decision")
         needs_location_recall = (
             analysis.get("intent") == "search.weather"
-            and "location.current" in capability_route.missing_requirements
+            and "location.current" in getattr(capability_route, "missing_requirements", ())
         )
         from ai_karen_engine.core.memory.signals.semantic_classifier import (
             is_personal_memory_recall_query,
@@ -368,7 +366,7 @@ class CortexExecutionDecider:
             user_content, request.messages
         )
         personal_recall_query = (
-            capability_route.intent != "artifact.code.read"
+            getattr(capability_route, "intent", None) != "artifact.code.read"
             and (
                 is_personal_memory_recall_query(user_content)
                 or resolved_discourse_attribute is not None
@@ -598,6 +596,11 @@ class CortexExecutionDecider:
             topology=topology,
             intent=analysis.get("intent", "general_assist"),
             intent_confidence=float(analysis.get("intent_confidence", 0.0)),
+            recurring_briefing=(
+                getattr(analysis.get("capability_decision"), "recurring_briefing", None)
+                if analysis.get("direct_capability") and analysis.get("intent") == "automation.create"
+                else None
+            ),
             risk_level=risk_level,
             reasoning_depth=reasoning_depth,
             reasoning_modes=reasoning_modes,
@@ -645,10 +648,7 @@ class CortexExecutionDecider:
             return self._default_analysis()
 
         routing_text = text
-        capability_decision = resolve_capability_decision(
-            routing_text, has_search_options=has_search_options,
-            research_continuation=research_continuation,
-        )
+        capability_decision = None
         handoff_question = parse_research_handoff_question(routing_text)
         if handoff_question is not None:
             text = handoff_question
@@ -666,6 +666,11 @@ class CortexExecutionDecider:
             )
             intent_value = analysis.intent or "general_assist"
             confidence = analysis.intent_confidence or 0.0
+            capability_decision = resolve_capability_decision(
+                routing_text, confidence=float(confidence),
+                has_search_options=has_search_options,
+                research_continuation=research_continuation,
+            )
 
             topology = self._infer_topology_from_analysis(analysis, user_text=text)
             capabilities = self._infer_capabilities_from_analysis(analysis)
@@ -687,12 +692,6 @@ class CortexExecutionDecider:
             workflow = self._infer_workflow_from_analysis(analysis)
             risk_level = self._assess_risk_level(analysis)
 
-            capability_decision = resolve_capability_decision(
-                routing_text,
-                confidence=float(confidence),
-                has_search_options=has_search_options,
-                research_continuation=research_continuation,
-            )
             direct_capability = self._apply_direct_capability_route(
                 capability_decision,
                 topology=topology,
@@ -781,6 +780,7 @@ class CortexExecutionDecider:
                     else confidence
                 ),
                 "direct_capability": direct_capability,
+                "capability_decision": capability_decision,
                 "task_complexity": getattr(analysis, "task_complexity", "simple"),
                 "topics": list(getattr(analysis, "topics", []) or []),
                 "memory_relevance": getattr(analysis, "memory_relevance", 0.0),
@@ -838,6 +838,12 @@ class CortexExecutionDecider:
         except Exception as exc:
             logger.warning("CORTEX analysis failed, using safe defaults: %s", exc)
             fallback = self._default_analysis()
+            if capability_decision is None:
+                capability_decision = resolve_capability_decision(
+                    routing_text, has_search_options=has_search_options,
+                    research_continuation=research_continuation,
+                )
+            fallback["capability_decision"] = capability_decision
             topology = {
                 "tool_requirements": fallback["tool_requirements"],
                 "plugin_candidates": fallback["plugin_candidates"],

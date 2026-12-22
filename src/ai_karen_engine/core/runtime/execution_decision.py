@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional
 from ai_karen_engine.core.cognitive.state import CognitiveState
 from ai_karen_engine.core.context.contracts import CognitiveContext
 from ai_karen_engine.core.reasoning.contracts import normalize_reasoning_modes
-from ai_karen_engine.core.runtime.contracts import ExecutionTopology
+from ai_karen_engine.core.runtime.contracts import ExecutionTopology, RecurringBriefingRequest
 
 
 class RuntimeExecutionMode(str, Enum):
@@ -89,6 +89,7 @@ class ExecutionDecision:
 
     reason_codes: List[str] = field(default_factory=list)
     policy_constraints: Dict[str, Any] = field(default_factory=dict)
+    recurring_briefing: Optional[RecurringBriefingRequest] = None
 
     def __post_init__(self) -> None:
         self.reasoning_modes = normalize_reasoning_modes(self.reasoning_modes)
