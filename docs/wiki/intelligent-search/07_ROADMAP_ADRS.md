@@ -160,3 +160,14 @@ not implied by these source checks. Production hold remains active.
   acceptance and model-specific capability qualification are not proven.
 
 - Focused integrated checks: 54/54 Search API and payload tests passed; 24 sprint Python files compiled, eight invalid patterns rejected and eight isolated extraction/response cases passed. The final article-wiring follow-up compiled; durable article readback and complete backend/live verification remain pending.
+
+### KIS-05E / KIS-06A — Separate provider prerequisite, advance evidence retrieval
+
+KIS-05E is blocked on immutable executed-revision evidence from a supported
+local provider; not an authorization to bypass qualification or extend the
+runtime with speculative engines. Continue independent Intelligent Search work.
+KIS-06A closes source-level URL/revision, ranked result and citation projection
+drift with a single selected-source authority, actual redirect destination,
+explicit unscored discovery previews, and retained retrieval bounds. The
+security/provenance ledger records scope, controlled proof and outstanding
+live acceptance; no release gate was waived.

@@ -25,6 +25,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import re
 import time
 import uuid
@@ -36,6 +37,9 @@ from urllib.parse import parse_qs, unquote, urldefrag, urljoin, urlparse
 
 from prometheus_client import Counter, Histogram
 
+from ..search.evidence_graph_projection import (
+    MAX_EVIDENCE_PASSAGES, MAX_EVIDENCE_SOURCES, project_search_evidence_graph,
+)
 from ..search.search_query_planner import SearchQueryPlanner
 from ..search.search_result_processor import SearchResultProcessor
 from ..search.structured_extraction import (
@@ -1155,9 +1159,9 @@ class InternetCapabilityService:
                 ):
                     continue
                 page["depth"] = depth
-                if request.mode == "structured_extract" or request.extraction:
-                    # Attribute extracted values to the actual fetched destination.
-                    page["url"] = destination
+                # All fetched evidence belongs to the admitted final destination,
+                # not merely the seed URL. Discovery retains the original link.
+                page["url"] = destination
                 successful.append(page)
             succeeded.extend(successful)
 
@@ -1214,48 +1218,39 @@ class InternetCapabilityService:
     ) -> Dict[str, Any]:
         execution_time_ms = int((time.perf_counter() - start_time) * 1000)
 
-        sources = self._build_sources(crawl_results)
-        fetched_urls = {item["url"] for item in sources}
+        # The selected source records, not raw crawler output, own the public
+        # evidence boundary. A ranked passage can never create a new source.
+        sources = (
+            self._build_sources(crawl_results, ranked_chunks=processed_chunks)
+            if status != "permission_denied" else []
+        )
+        source_urls = {item["url"] for item in sources}
         if status != "permission_denied":
             for discovered in discovered_sources:
-                if discovered["url"] not in fetched_urls:
-                    snippet_text = self.processor.clean_excerpt(str(discovered.get("snippet") or ""), 1000)
-                    sources.append({
-                        "id": f"source_{len(sources)}",
-                        **discovered,
-                        "domain": urlparse(discovered["url"]).netloc,
-                        "content": snippet_text,
-                        "full_content": snippet_text,
-                        "markdown": snippet_text,
-                    })
-                    fetched_urls.add(discovered["url"])
-        results = self._build_results(processed_chunks)
-        if not results and sources:
-            # When crawl yields no chunks, preserve discovered search snippets as evidence cards
-            results = self._build_results([
-                {
-                    "chunk_id": f"chunk_snippet_{idx}",
-                    "content": s.get("snippet") or s.get("title") or "",
-                    "url": s.get("url") or "",
-                    "score": 0.5,
-                    "metadata": {
-                        "evidence_level": s.get("evidence_level", "search_snippet"),
-                        "provider": s.get("search_provider", "unknown"),
-                    },
-                }
-                for idx, s in enumerate(sources)
-                if s.get("snippet") or s.get("title")
-            ])
+                url = self._normalize_url(discovered.get("url"))
+                if not url or url in source_urls:
+                    continue
+                snippet = self.processor.clean_excerpt(discovered.get("snippet") or "", 1000)
+                title = self.processor.clean_excerpt(discovered.get("title") or "", 300)
+                sources.append({
+                    **self._source_identity(len(sources), url),
+                    "url": url,
+                    "title": title or urlparse(url).netloc,
+                    "domain": urlparse(url).netloc,
+                    "snippet": snippet,
+                    "content": snippet,
+                    "publishedDate": discovered.get("publishedDate"),
+                    "search_provider": discovered.get("search_provider") or "unknown",
+                    "evidence_level": "search_snippet",
+                })
+                source_urls.add(url)
+        results = self._build_results(processed_chunks, sources)
         if not sources and not results and status == "ok":
             status = "no_results"
         # Read-only provenance projection over this already-authorized response.
         # Never treat the resulting graph as persisted memory or inferred claims.
-        from ai_karen_engine.services.search.evidence_graph_projection import (
-            project_search_evidence_graph,
-        )
-
         evidence_graph = project_search_evidence_graph(sources, results)
-        citations = self._generate_citations(crawl_results, processed_chunks)
+        citations = self._generate_citations(sources, results)
         research_insight = None
         if mode == "deep_research" and status != "permission_denied":
             research_insight, research_warning = self._research_coverage(
@@ -1694,72 +1689,51 @@ class InternetCapabilityService:
 
         return normalized
 
+    @staticmethod
+    def _source_identity(index: int, url: str) -> Dict[str, str]:
+        """One response-local identity shared by sources, passages and citations."""
+        return {
+            "id": f"source_{index}",
+            "evidence_id": f"evidence_{index}_{hashlib.md5(url.encode()).hexdigest()[:8]}",
+        }
+
     def _generate_citations(
         self,
-        crawl_results: Sequence[Dict[str, Any]],
-        processed_chunks: Sequence[Dict[str, Any]],
+        sources: Sequence[Dict[str, Any]],
+        results: Sequence[Dict[str, Any]],
     ) -> List[Dict[str, Any]]:
+        """Project retrieved references from delivered fetched evidence only.
+
+        This is not the runtime's answer-claim citation validator. Discovery
+        snippets remain source cards and cannot become fetched citations.
+        """
+        ranked_by_source: Dict[str, str] = {}
+        for result in results:
+            metadata = result.get("metadata") or {}
+            if metadata.get("evidence_level") == "fetched_page" and result.get("content"):
+                ranked_by_source.setdefault(metadata["source_id"], result["content"])
+
         citations: List[Dict[str, Any]] = []
-
-        cited_urls = set()
-        for idx, result in enumerate(list(crawl_results)[:20]):
-            url = result.get("url", "")
-            normalized_url = self._normalize_url(url)
-            if not normalized_url or normalized_url in cited_urls:
+        for source in sources:
+            if source.get("evidence_level") != "fetched_page":
                 continue
-
-            cited_urls.add(normalized_url)
-
-            metadata = result.get("metadata", {}) or {}
-            title = (
-                metadata.get("title")
-                or metadata.get("og:title")
-                or result.get("title")
-                or urlparse(normalized_url).netloc
-            )
-            preview = result.get("text") or result.get("markdown") or ""
-
-            citations.append(
-                {
-                    "id": f"citation_{len(citations)}",
-                    "evidence_id": f"evidence_{len(citations)}_{hashlib.md5(normalized_url.encode()).hexdigest()[:8]}",
-                    "url": normalized_url,
-                    "title": title,
-                    "snippet": self._summarize_text(preview, 240),
-                    "index": len(citations),
-                    "metadata": {
-                        "source": "web_search",
-                        "domain": urlparse(normalized_url).netloc,
-                    },
-                }
-            )
-
-        if citations:
-            return citations
-
-        for idx, chunk in enumerate(list(processed_chunks)[:20]):
-            url = self._normalize_url(chunk.get("url"))
-            if not url or url in cited_urls:
+            excerpt = ranked_by_source.get(source["id"]) or source.get("content") or ""
+            if not excerpt.strip():
                 continue
-
-            cited_urls.add(url)
-            content = chunk.get("content", "") or ""
-
-            citations.append(
-                {
-                    "id": f"citation_{idx}",
-                    "evidence_id": f"evidence_{idx}_{hashlib.md5(url.encode()).hexdigest()[:8]}",
-                    "url": url,
-                    "title": self._chunk_title(content, url, idx),
-                    "snippet": self._summarize_text(content, 240),
-                    "index": idx,
-                    "metadata": {
-                        "source": "processed_chunk",
-                        "domain": urlparse(url).netloc,
-                    },
-                }
-            )
-
+            citations.append({
+                "id": f"citation_{len(citations)}",
+                "sourceId": source["id"],
+                "evidence_id": source["evidence_id"],
+                "url": source["url"],
+                "title": source["title"],
+                "snippet": self._summarize_text(excerpt, 240),
+                "index": len(citations),
+                "metadata": {
+                    "source": "web_search",
+                    "domain": source["domain"],
+                    "evidence_level": "fetched_page",
+                },
+            })
         return citations
 
     async def _persist_article_documents(
@@ -1796,16 +1770,33 @@ class InternetCapabilityService:
     def _build_sources(
         self,
         crawl_results: Sequence[Dict[str, Any]],
+        *, ranked_chunks: Sequence[Dict[str, Any]] = (),
     ) -> List[Dict[str, Any]]:
         sources: List[Dict[str, Any]] = []
         seen_urls = set()
 
-        for result in list(crawl_results)[:10]:
+        # Acquisition is bounded to 25 pages; when the public fetched-source
+        # budget is smaller, reserve slots for actually ranked source URLs
+        # before filling with the remaining acquired pages.
+        candidates = list(crawl_results)[:25]
+        candidate_urls = [self._normalize_url(row.get("url")) for row in candidates]
+        if len(candidates) > MAX_EVIDENCE_SOURCES or len(set(candidate_urls)) != len(candidate_urls):
+            priority = {}
+            for chunk in ranked_chunks:
+                url = self._normalize_url(chunk.get("url"))
+                if url:
+                    priority.setdefault((url, chunk.get("content_hash")), len(priority))
+            candidates.sort(key=lambda row: priority.get((
+                self._normalize_url(row.get("url")),
+                hashlib.sha256(self.processor.document_text(row).encode()).hexdigest(),
+            ), len(priority)))
+
+        for result in candidates:
+            if len(sources) >= MAX_EVIDENCE_SOURCES:
+                break
             url = self._normalize_url(result.get("url"))
             if not url or url in seen_urls:
                 continue
-
-            seen_urls.add(url)
 
             metadata = result.get("metadata", {}) or {}
             title = (
@@ -1819,6 +1810,7 @@ class InternetCapabilityService:
             extracted_fields = extraction.fields if isinstance(extraction, PageExtraction) else None
             if not clean_passages and not extracted_fields:
                 continue
+            seen_urls.add(url)
             preview_source = (
                 clean_passages[0]["content"] if clean_passages else
                 next(iter(extracted_fields.values()))["evidence"]
@@ -1826,7 +1818,7 @@ class InternetCapabilityService:
             readable_content = self.processor.readable_preview(result)
             # Keep the actual document separate from the ranked excerpt. Bounded
             # inline content is a preview, never silently described as complete.
-            document = str(result.get("markdown") or result.get("text") or "")
+            document = self.processor.document_text(result)
             max_inline_chars = 32000
             article_complete = bool(document) and len(document) <= max_inline_chars
             article_body = document[:max_inline_chars]
@@ -1835,8 +1827,7 @@ class InternetCapabilityService:
 
             sources.append(
                 {
-                    "id": f"source_{len(sources)}",
-                    "evidence_id": f"evidence_{len(sources)}_{hashlib.md5(url.encode()).hexdigest()[:8]}",
+                    **self._source_identity(len(sources), url),
                     "url": url,
                     "canonical_url": url,
                     "evidence_level": "fetched_page",
@@ -1850,9 +1841,9 @@ class InternetCapabilityService:
                     "article_preview": article_body if not article_complete else None,
                     "article_complete": article_complete,
                     "article_char_count": len(document),
-                    "content_ref": f"content:{content_hash[:16]}",
+                    "content_ref": f"content:{content_hash}",
                     "article_id": result.get("article_id"),
-                    "content_hash": content_hash[:16],
+                    "content_hash": content_hash,
                     "extracted_data": extracted_fields,  # Only bounded, locally validated field receipts.
                     "publishedDate": reported_publication_date(
                         metadata.get("published_date") or metadata.get("article:published_time")
@@ -1867,26 +1858,64 @@ class InternetCapabilityService:
     def _build_results(
         self,
         processed_chunks: Sequence[Dict[str, Any]],
+        sources: Sequence[Dict[str, Any]],
     ) -> List[Dict[str, Any]]:
+        """Bind every result to a delivered source; retain ranking only when observed."""
+        fetched = {
+            source["url"]: source for source in sources
+            if source.get("evidence_level") == "fetched_page"
+        }
         results: List[Dict[str, Any]] = []
 
-        for chunk in list(processed_chunks)[:12]:
-            content = chunk.get("content", "") or ""
-            url = self._normalize_url(chunk.get("url")) or ""
+        def row(source: Dict[str, Any], *, item_id: str, content: str, title: str) -> Dict[str, Any]:
+            level = source["evidence_level"]
+            return {
+                "id": item_id,
+                "title": title,
+                "url": source["url"],
+                "domain": source["domain"],
+                "snippet": self._summarize_text(content, 280),
+                "content": content[:1500],
+                "evidence_level": level,
+                "metadata": {
+                    "source_id": source["id"],
+                    "evidence_id": source["evidence_id"],
+                    "evidence_level": level,
+                    **({"provider": source["search_provider"]}
+                       if level == "search_snippet" else {}),
+                },
+            }
 
-            results.append(
-                {
-                    "id": chunk.get("chunk_id", f"chunk_{len(results)}"),
-                    "title": self._chunk_title(content, url, len(results)),
-                    "url": url,
-                    "domain": urlparse(url).netloc if url else "",
-                    "snippet": self._summarize_text(content, 280),
-                    "content": content[:1500],
-                    "score": float(chunk.get("score", 0.0) or 0.0),
-                    "metadata": chunk.get("metadata", {}) or {},
-                }
+        for chunk in processed_chunks:
+            if len(results) >= MAX_EVIDENCE_PASSAGES:
+                break
+            url = self._normalize_url(chunk.get("url"))
+            source = fetched.get(url)
+            content = chunk.get("content")
+            if (
+                source is None or chunk.get("content_hash") != source.get("content_hash")
+                or not isinstance(content, str) or not content.strip()
+            ):
+                continue
+            item = row(
+                source, item_id=chunk.get("chunk_id", f"chunk_{len(results)}"),
+                content=content, title=self._chunk_title(content, source["url"], len(results)),
             )
+            score = chunk.get("score")
+            if type(score) in (int, float) and -1e9 <= score <= 1e9 and math.isfinite(score):
+                item["score"] = score
+            results.append(item)
 
+        # A discovery title or a readable source preview is useful in the
+        # absence of ranked passages, but has no observed lexical score.
+        if not results:
+            for source in sources[:MAX_EVIDENCE_PASSAGES]:
+                content = source.get("content") or source.get("snippet") or source.get("title") or ""
+                if content.strip():
+                    results.append(row(
+                        source, item_id=f"preview_{source['id']}", content=content,
+                        title=source["title"],
+                    ))
         return results
 
     def _build_summary(

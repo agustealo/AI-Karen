@@ -134,19 +134,26 @@ class SearchResultProcessor:
             length += len(paragraph) + 2
         return "\n\n".join(paragraphs)
 
+    @staticmethod
+    def document_text(result: Dict[str, Any]) -> str:
+        """Exact selected document representation shared by rank and source projection."""
+        return str(result.get("markdown") or result.get("text") or "")
+
     def _chunk(self, results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         chunks: List[Dict[str, Any]] = []
         for result in results:
-            document = str(result.get("markdown") or result.get("text") or "")
+            document = self.document_text(result)
             url = str(result.get("url") or "")
             if not document or not urlparse(url).netloc:
                 continue
+            content_hash = hashlib.sha256(document.encode()).hexdigest()
             for index, section in enumerate(re.split(r"\n\s*\n", document[:500_000])):
                 if not _is_article_content(section):
                     continue
                 content = _plain_text(section)
                 chunks.append({
                     "url": url,
+                    "content_hash": content_hash,
                     "content": content[:2500],
                     "source_metadata": result.get("metadata", {}),
                     "chunk_id": f"{hashlib.md5(url.encode()).hexdigest()[:8]}_{index}",
