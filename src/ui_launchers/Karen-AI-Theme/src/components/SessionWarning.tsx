@@ -1,125 +1,101 @@
 "use client";
 
-import { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, Clock, RefreshCw } from 'lucide-react';
-import { Alert, AlertDescription } from '@/components/ui/alert';
-import { Button } from '@/components/ui/button';
-import { apiClient } from '@/lib/api';
+import { useCallback, useEffect, useRef, useState } from "react";
+import { AlertTriangle, RefreshCw } from "lucide-react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { apiClient } from "@/lib/api";
+import { authService } from "@/lib/auth";
 
 interface SessionWarningProps {
   onExtendSession?: () => void;
 }
 
 export default function SessionWarning({ onExtendSession }: SessionWarningProps) {
-  const [showWarning, setShowWarning] = useState(false);
-  const [timeUntilExpiry, setTimeUntilExpiry] = useState<number | null>(null);
-  const [isRefreshing, setIsRefreshing] = useState(false);
-  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [expiry, setExpiry] = useState<number | null>(null);
+  const [now, setNow] = useState(Date.now());
+  const [refreshing, setRefreshing] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const inFlight = useRef(false);
+  const mounted = useRef(false);
+  const lastAttempt = useRef(0);
+
+  const extend = useCallback(async (manual = false) => {
+    if (inFlight.current || (!manual && Date.now() - lastAttempt.current < 60_000)) return;
+    inFlight.current = true;
+    lastAttempt.current = Date.now();
+    setRefreshing(true);
+    try {
+      // The existing auth owner coordinates refresh-token rotation across tabs.
+      await authService.refreshToken();
+      if (!mounted.current) return;
+      setExpiry(null);
+      setFailed(false);
+      onExtendSession?.();
+    } catch {
+      if (mounted.current) setFailed(true);
+    } finally {
+      inFlight.current = false;
+      if (mounted.current) setRefreshing(false);
+    }
+  }, [onExtendSession]);
 
   useEffect(() => {
-    const handleSessionWarning = (event: CustomEvent) => {
-      setShowWarning(true);
-      setTimeUntilExpiry(event.detail.timeUntilExpiry);
+    mounted.current = true;
+    const observe = (seconds: number | null) => {
+      if (seconds === null || !Number.isFinite(seconds) || seconds <= 0) return;
+      if (seconds > 600) return;
+      setExpiry(Date.now() + seconds * 1000);
+      void extend();
     };
-
-    const checkSessionStatus = async () => {
+    const check = async () => {
       try {
         const status = await apiClient.checkSessionStatus();
-        if (status.shouldShowWarning && status.timeUntilExpiry) {
-          setShowWarning(true);
-          setTimeUntilExpiry(status.timeUntilExpiry);
-        } else if (!status.isValid) {
-          // Session is invalid, redirect will be handled by API client
-          setShowWarning(false);
-        }
-      } catch (error) {
-        console.error('Failed to check session status:', error);
+        if (!mounted.current) return;
+        if (!status.isValid) setExpiry(null);
+        else if (status.shouldShowWarning) observe(status.timeUntilExpiry);
+        else { setExpiry(null); setFailed(false); }
+      } catch {
+        // A status check cannot establish a new expiry or invalidate a session.
       }
     };
-
-    // Listen for session warning events
-    window.addEventListener('sessionWarning', handleSessionWarning as EventListener);
-
-    // Check session status on mount
-    checkSessionStatus();
-
-    // Check session status every 5 minutes
-    const interval = setInterval(checkSessionStatus, 5 * 60 * 1000);
-
-    return () => {
-      window.removeEventListener('sessionWarning', handleSessionWarning as EventListener);
-      clearInterval(interval);
+    const warning = (event: Event) => {
+      const seconds = (event as CustomEvent<{ timeUntilExpiry?: number }>).detail?.timeUntilExpiry;
+      if (typeof seconds === "number") observe(seconds);
     };
-  }, []);
+    const resume = () => { if (!document.hidden) void check(); };
+    window.addEventListener("sessionWarning", warning);
+    window.addEventListener("focus", resume);
+    document.addEventListener("visibilitychange", resume);
+    void check();
+    const timer = window.setInterval(() => { setNow(Date.now()); void check(); }, 60_000);
+    return () => {
+      mounted.current = false;
+      window.clearInterval(timer);
+      window.removeEventListener("sessionWarning", warning);
+      window.removeEventListener("focus", resume);
+      document.removeEventListener("visibilitychange", resume);
+    };
+  }, [extend]);
 
-  const formatTimeRemaining = (seconds: number): string => {
-    const minutes = Math.floor(seconds / 60);
-    const remainingSeconds = Math.floor(seconds % 60);
+  useEffect(() => {
+    if (!failed) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [failed]);
 
-    if (minutes > 0) {
-      return `${minutes}m ${remainingSeconds}s`;
-    }
-    return `${remainingSeconds}s`;
-  };
-
-  const handleExtendSession = async () => {
-    setIsRefreshing(true);
-    setRefreshError(null);
-    try {
-      // This will trigger a proactive refresh
-      await apiClient.get('/api/auth/me');
-      setShowWarning(false);
-      setTimeUntilExpiry(null);
-      onExtendSession?.();
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Unable to extend session right now.';
-      setRefreshError(message);
-    } finally {
-      setIsRefreshing(false);
-    }
-  };
-
-
-  const refreshErrorHint = useMemo(() => {
-    if (!refreshError) return null;
-    if (refreshError.includes('503') || refreshError.toLowerCase().includes('database unavailable')) {
-      return 'Session service is temporarily unavailable. Your current session remains active until expiry.';
-    }
-    return refreshError;
-  }, [refreshError]);
-
-  if (!showWarning || timeUntilExpiry === null) {
-    return null;
-  }
-
+  if (!failed || expiry === null) return null;
+  const seconds = Math.max(0, Math.ceil((expiry - now) / 1000));
   return (
     <Alert className="border-amber-200 bg-amber-50/50 dark:border-amber-800 dark:bg-amber-950/50">
       <AlertTriangle className="h-4 w-4 text-amber-600" />
-      <AlertDescription className="flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <Clock className="h-4 w-4 text-amber-600" />
-          <span className="text-amber-800 dark:text-amber-200">
-            Your session will expire in {formatTimeRemaining(timeUntilExpiry)}
-          </span>
-        </div>
-        <div className="flex items-center gap-2">
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={handleExtendSession}
-          disabled={isRefreshing}
-          className="border-amber-300 text-amber-700 hover:bg-amber-100 dark:border-amber-700 dark:text-amber-300 dark:hover:bg-amber-900"
-        >
-          {isRefreshing ? (
-            <RefreshCw className="mr-2 h-3 w-3 animate-spin" />
-          ) : (
-            <RefreshCw className="mr-2 h-3 w-3" />
-          )}
-          Extend Session
+      <AlertDescription className="flex items-center justify-between gap-2">
+        <span>Session renewal is temporarily unavailable. {Math.floor(seconds / 60)}m {seconds % 60}s remaining.</span>
+        <Button variant="outline" size="sm" disabled={refreshing} onClick={() => void extend(true)}>
+          <RefreshCw className={refreshing ? "mr-2 h-3 w-3 animate-spin" : "mr-2 h-3 w-3"} />
+          Retry renewal
         </Button>
-        </div>
       </AlertDescription>
-      {refreshErrorHint ? <p className="mt-2 text-xs text-amber-700 dark:text-amber-300">{refreshErrorHint}</p> : null}
     </Alert>
   );
 }

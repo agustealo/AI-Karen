@@ -15,6 +15,31 @@ export type AttachmentSubmissionSnapshot = Readonly<{
   attachmentReferences: ReadonlyArray<Readonly<DraftAttachment>>;
 }>;
 type DraftRecord = { text: string; revision: number; attachment_references: DraftAttachment[] };
+
+// Describe a contiguous edit relative to the last acknowledged server value.
+function draftEdit(base: string, value: string) {
+  let start = 0;
+  while (start < base.length && start < value.length && base[start] === value[start]) start++;
+  let end = base.length;
+  let tail = value.length;
+  while (end > start && tail > start && base[end - 1] === value[tail - 1]) {
+    end--;
+    tail--;
+  }
+  return { start, end, insert: value.slice(start, tail) };
+}
+
+export function reconcileDraftText(base: string, local: string, remote: string): string | null {
+  if (local === remote || remote === base) return local;
+  if (local === base) return remote;
+  const a = draftEdit(base, local);
+  const b = draftEdit(base, remote);
+  // Insertions at the same boundary are ambiguous.
+  if (a.start === b.start || !(a.end <= b.start || b.end <= a.start)) return null;
+  const [first, second] = a.start < b.start ? [a, b] : [b, a];
+  return base.slice(0, first.start) + first.insert +
+    base.slice(first.end, second.start) + second.insert + base.slice(second.end);
+}
 export type RetainedRetryDraft = Readonly<{
   submissionId: string;
   text: string;
@@ -93,6 +118,8 @@ export function useKarenPersistedDraft(conversationId: string) {
   const [version, setVersion] = useState(0);
   const textRef = useRef("");
   const revisionRef = useRef<number | null>(null);
+  const baselineRef = useRef<DraftRecord | null>(null);
+  const reconciliationAttempts = useRef(0);
   const dirtyRef = useRef(false);
   const busyRef = useRef(false);
   const activeRef = useRef(false);
@@ -187,6 +214,8 @@ export function useKarenPersistedDraft(conversationId: string) {
         throw new Error("Canonical draft changed without a new revision");
       }
       revisionRef.current = saved.revision;
+      baselineRef.current = saved;
+      reconciliationAttempts.current = 0;
       textRef.current = saved.text;
       attachmentsRef.current = saved.attachment_references;
       setAttachments(saved.attachment_references);
@@ -201,7 +230,7 @@ export function useKarenPersistedDraft(conversationId: string) {
           readSequenceRef.current !== readSequence) return;
       // Never pass off a local draft as saved after an API failure.
       setStatus("unavailable");
-      setFailureStatus(error instanceof ApiError ? error.status : null);
+      setFailureStatus(error instanceof ApiError ? error.status : error instanceof TypeError ? -1 : null);
       setSynced(false);
     }
   }, [endpoint, setStatus]);
@@ -211,6 +240,8 @@ export function useKarenPersistedDraft(conversationId: string) {
     generationRef.current += 1;
     readSequenceRef.current += 1;
     revisionRef.current = null;
+    baselineRef.current = null;
+    reconciliationAttempts.current = 0;
     textRef.current = "";
     dirtyRef.current = false;
     busyRef.current = false;
@@ -276,6 +307,8 @@ export function useKarenPersistedDraft(conversationId: string) {
       textRef.current = "";
       attachmentsRef.current = [];
       revisionRef.current = null;
+      baselineRef.current = null;
+      reconciliationAttempts.current = 0;
       dirtyRef.current = false;
     };
   }, [conversationId, refresh, setStatus]);
@@ -340,6 +373,8 @@ export function useKarenPersistedDraft(conversationId: string) {
       if (!activeRef.current || generationRef.current !== generation ||
           controller.signal.aborted) return false;
       revisionRef.current = response.revision;
+      baselineRef.current = response;
+      reconciliationAttempts.current = 0;
       readSequenceRef.current += 1;
       announceRevision(response.revision);
       if (textRef.current === sentText && sameAttachments(attachmentsRef.current, sentAttachments)) {
@@ -356,16 +391,56 @@ export function useKarenPersistedDraft(conversationId: string) {
     } catch (error) {
       if (!activeRef.current || generationRef.current !== generation ||
           controller.signal.aborted) return false;
+      if (error instanceof ApiError && error.status === 409 &&
+          baselineRef.current && reconciliationAttempts.current < 2) {
+        // Rebase only unambiguous edits against an authenticated newer revision.
+        reconciliationAttempts.current += 1;
+        try {
+          const remote: unknown = await apiClient.get<DraftRecord>(endpoint + "?include_attachments=true");
+          if (!activeRef.current || generationRef.current !== generation ||
+              controller.signal.aborted) return false;
+          const base = baselineRef.current;
+          if (base && validDraft(remote) && remote.revision > expectedRevision) {
+            const merged = reconcileDraftText(base.text, textRef.current, remote.text);
+            const localRefs = attachmentsRef.current;
+            const localUnchanged = sameAttachments(localRefs, base.attachment_references);
+            const remoteUnchanged = sameAttachments(remote.attachment_references, base.attachment_references);
+            const same = sameAttachments(localRefs, remote.attachment_references);
+            if (merged !== null && (localUnchanged || remoteUnchanged || same) &&
+                merged.length <= MAX_CHARS && new TextEncoder().encode(merged).length <= MAX_BYTES) {
+              const refs = localUnchanged ? remote.attachment_references : localRefs;
+              baselineRef.current = remote;
+              revisionRef.current = remote.revision;
+              readSequenceRef.current += 1;
+              textRef.current = merged;
+              attachmentsRef.current = refs;
+              setDraft(merged);
+              setAttachments(refs);
+              const saved = merged === remote.text && sameAttachments(refs, remote.attachment_references);
+              dirtyRef.current = !saved;
+              setSynced(saved);
+              setStatus("ready");
+              setFailureStatus(null);
+              if (!saved) setVersion(v => v + 1);
+              return saved;
+            }
+          }
+        } catch {
+          // Preserve local input if the authenticated readback fails.
+        }
+        if (!activeRef.current || generationRef.current !== generation ||
+            controller.signal.aborted) return false;
+      }
       setSynced(false);
       setStatus(error instanceof ApiError && error.status === 409 ?
         "conflict" : "unavailable");
-      setFailureStatus(error instanceof ApiError ? error.status : null);
+      setFailureStatus(error instanceof ApiError ? error.status : error instanceof TypeError ? -1 : null);
       return false;
     } finally {
       if (abortRef.current === controller) abortRef.current = null;
       if (generationRef.current === generation) busyRef.current = false;
     }
-  }, [commitDraftWrite, announceRevision, setStatus]);
+  }, [commitDraftWrite, announceRevision, endpoint, setStatus]);
 
   const startSave = useCallback((): Promise<boolean> => {
     if (pendingSaveRef.current) return pendingSaveRef.current;
@@ -411,6 +486,8 @@ export function useKarenPersistedDraft(conversationId: string) {
       if (!activeRef.current || generationRef.current !== generation ||
           controller.signal.aborted) return false;
       revisionRef.current = response.revision;
+      baselineRef.current = response;
+      reconciliationAttempts.current = 0;
       readSequenceRef.current += 1;
       announceRevision(response.revision);
       if (attachmentsRef.current.length === 0 && (textRef.current === originalText || textRef.current === "")) {
@@ -432,7 +509,7 @@ export function useKarenPersistedDraft(conversationId: string) {
         setSynced(false);
         setStatus(error instanceof ApiError && error.status === 409 ?
           "conflict" : "unavailable");
-        setFailureStatus(error instanceof ApiError ? error.status : null);
+        setFailureStatus(error instanceof ApiError ? error.status : error instanceof TypeError ? -1 : null);
       }
       return false;
     } finally {
@@ -631,6 +708,7 @@ export function useKarenPersistedDraft(conversationId: string) {
             if (!validDraft(response)) throw new Error("Invalid server draft receipt");
             const saved = response as DraftRecord;
             revisionRef.current = saved.revision;
+            baselineRef.current = saved;
             if ((saved.text !== "" && saved.text !== textRef.current) ||
                 (saved.attachment_references.length > 0 &&
                   !sameAttachments(saved.attachment_references, attachmentsRef.current))) {
@@ -654,7 +732,7 @@ export function useKarenPersistedDraft(conversationId: string) {
             if (activeRef.current && generationRef.current === generation &&
                 readSequenceRef.current === sequence) {
               setStatus("unavailable");
-              setFailureStatus(error instanceof ApiError ? error.status : null);
+              setFailureStatus(error instanceof ApiError ? error.status : error instanceof TypeError ? -1 : null);
               setSynced(false);
             }
           } finally {
@@ -674,10 +752,11 @@ export function useKarenPersistedDraft(conversationId: string) {
     void refresh(false);
   }, [refresh, status, setStatus]);
 
-  // Only retry temporary service outages. Never auto-resolve authorization
-  // failures or CAS conflicts, and never replace unsaved local input.
+  // Retry transient transport failures without replacing local input.
+  // Authorization failures and unresolved conflicts remain explicit.
   useEffect(() => {
-    if (status !== "unavailable" || failureStatus !== 503) return;
+    if (status !== "unavailable" || failureStatus === null ||
+        ![-1, 502, 503, 504].includes(failureStatus)) return;
     // The same unavailable state can persist after a failed retry. An interval
     // keeps recovery armed even when a retry fails or the document is hidden.
     const timer = window.setInterval(() => {
