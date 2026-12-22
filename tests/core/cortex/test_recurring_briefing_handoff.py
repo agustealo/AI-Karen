@@ -1,7 +1,9 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from ai_karen_engine.core.cortex.executive import CortexExecutionDecider
+from ai_karen_engine.core.cortex.routing_intents import resolve_capability_decision
 from ai_karen_engine.core.intelligence.contracts import IntelligenceAnalysisResult
 
 
@@ -21,7 +23,12 @@ class BriefingHandoffTests(unittest.IsolatedAsyncioTestCase):
             research_continuation_question=None,
             context=SimpleNamespace(user_id="user", tenant_id="tenant", session_id="session"),
         )
-        decision = await decider.decide(request)
+        with patch(
+            "ai_karen_engine.core.cortex.executive.resolve_capability_decision",
+            wraps=resolve_capability_decision,
+        ) as resolve:
+            decision = await decider.decide(request)
+        self.assertEqual(resolve.call_count, 1)
         self.assertEqual(decision.intent, "automation.create")
         self.assertEqual(decision.recurring_briefing.purpose, "Update about the latest news in Jamaica")
         self.assertEqual(decision.recurring_briefing.frequency, "daily")
@@ -42,6 +49,11 @@ class BriefingHandoffTests(unittest.IsolatedAsyncioTestCase):
             research_continuation_question=None,
             context=SimpleNamespace(user_id="user", tenant_id="tenant", session_id="session"),
         )
-        decision = await decider.decide(request)
+        with patch(
+            "ai_karen_engine.core.cortex.executive.resolve_capability_decision",
+            wraps=resolve_capability_decision,
+        ) as resolve:
+            decision = await decider.decide(request)
+        self.assertEqual(resolve.call_count, 1)
         self.assertEqual(decision.intent, "automation.create")
         self.assertEqual(decision.recurring_briefing.purpose, "Briefing about weather in Kingston")
