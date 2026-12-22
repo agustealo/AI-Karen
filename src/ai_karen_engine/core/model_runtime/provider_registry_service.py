@@ -1005,6 +1005,67 @@ class ProviderRegistryService:
                 self.refresh_endpoint_health_identity(provider_id)
             return configured
 
+    def sync_persisted_provider_endpoints(self) -> List[ProviderEndpoint]:
+        """Publish enabled persisted providers through the execution projection.
+
+        Provider configuration owns vendor endpoints, so startup must register
+        the same record ``get_provider_endpoint`` would compute. Registration
+        therefore no longer depends on an operator re-saving a provider or on a
+        request probing it first. The projection stays fail-closed: disabled,
+        uncredentialed or mismatched records publish nothing, and a stale
+        registration owned by provider configuration is retired.
+        """
+        try:
+            from ai_karen_engine.config.llm_provider_config import (
+                get_provider_config_manager,
+            )
+
+            manager = get_provider_config_manager()
+            # Every record is projected, not only enabled ones: a provider that
+            # was disabled since the last start must retire its registration.
+            candidates = manager.list_providers()
+        except Exception as exc:
+            logger.warning(
+                "persisted_provider_registration_unavailable",
+                extra={"error_type": type(exc).__name__},
+            )
+            return []
+
+        published: List[ProviderEndpoint] = []
+        for config_record in candidates:
+            provider_id = str(getattr(config_record, "name", "") or "")
+            if not provider_id:
+                continue
+            try:
+                endpoint = self._configured_external_endpoint(provider_id)
+            except Exception as exc:
+                logger.warning(
+                    "persisted_provider_projection_failed",
+                    extra={"provider": provider_id, "error_type": type(exc).__name__},
+                )
+                endpoint = None
+            if endpoint is None:
+                self._retire_persisted_endpoint(provider_id)
+                continue
+            self.register_provider_endpoint(endpoint)
+            published.append(endpoint)
+        return published
+
+    def _retire_persisted_endpoint(self, provider_id: str) -> None:
+        """Retire only registrations that provider configuration owned."""
+        with self._lock:
+            existing = self._provider_endpoints.get(provider_id)
+            if (
+                existing is None
+                or existing.metadata.get("configuration_owner") != "llm_provider_config"
+            ):
+                return
+            self._provider_endpoints.pop(provider_id, None)
+            self._health_registrations.pop(provider_id, None)
+            self._health_registration_destinations.pop(provider_id, None)
+            self._provider_status_cache.pop(provider_id, None)
+            self.health_monitor.invalidate_provider(provider_id)
+
     def list_provider_endpoints(self) -> List[ProviderEndpoint]:
         """List canonical endpoints with current bound-local enablement."""
         with self._lock:
