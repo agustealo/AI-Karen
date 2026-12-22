@@ -1014,13 +1014,11 @@ class DirectCapabilityExecutor:
                         "canonical_command": canonical_command,
                     }
                     proposal_digest = compute_automation_proposal_digest(proposal_fields)
-                    web_search_required = bool(
-                        re.search(
-                            r"\b(?:news|headlines|curat|current\s+events|briefing|latest)\b",
-                            purpose,
-                            re.IGNORECASE,
-                        )
+                    from ai_karen_engine.core.cortex.routing_intents import (
+                        purpose_requires_live_search,
                     )
+
+                    web_search_required = purpose_requires_live_search(purpose)
                     required_capabilities = [
                         "automation.create",
                         f"agent:{proposed_agent}",
