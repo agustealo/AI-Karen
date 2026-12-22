@@ -295,18 +295,19 @@ export function SessionProvider({
           }
 
           lastError = err;
-          const retryableRateLimit =
-            err instanceof ApiError &&
-            err.status === 429 &&
-            attempt < MAX_ATTEMPTS;
-
-          if (!retryableRateLimit) {
-            throw err;
-          }
-
-          await new Promise((resolve) =>
-            window.setTimeout(resolve, getRateLimitDelayMs(err, 1200)),
+          const retryable = attempt < MAX_ATTEMPTS && (
+            err instanceof TypeError ||
+            (err instanceof ApiError && [429, 502, 503, 504].includes(err.status))
           );
+
+          if (!retryable) throw err;
+
+          // Recover a transient bootstrap failure before asking the user to
+          // navigate away. Every attempt still performs an authorized read.
+          const delay = err instanceof ApiError && err.status === 429
+            ? getRateLimitDelayMs(err, 1200)
+            : 400 * attempt;
+          await new Promise((resolve) => window.setTimeout(resolve, delay));
         }
       }
 
