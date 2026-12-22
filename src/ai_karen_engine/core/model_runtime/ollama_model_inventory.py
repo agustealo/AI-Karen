@@ -6,6 +6,7 @@ imports that concrete adapter. API projections reuse this selection policy.
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from collections.abc import Mapping, Sequence
@@ -13,6 +14,8 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from ai_karen_engine.core.expression.contracts import ExpressionResult
+    from ai_karen_engine.core.model_runtime.provider_execution import StructuredTransportCompletion
     from ai_karen_engine.core.model_runtime.provider_endpoint import ProviderEndpoint
     from ai_karen_engine.core.model_runtime.provider_registry_service import ProviderRegistryService
 
@@ -295,6 +298,9 @@ class BoundOllamaRevisionInventory:
     # Monotonic process-local age; never persist or compare across restarts.
     observed_monotonic: float = field(default_factory=time.monotonic, repr=False)
     running_models: tuple[OllamaRunningModelObservation, ...] | None = None
+    # An observation started before dispatch but completed during it does not
+    # bracket the request. Only the registry records the read completion.
+    read_completed_monotonic: float | None = field(default=None, repr=False)
 
     def running_model_diagnostics(
         self, registry: ProviderRegistryService, *, model_id: str,
@@ -337,3 +343,116 @@ class BoundOllamaRevisionInventory:
         # clock before returning an affirmative freshness observation.
         completed = time.monotonic()
         return started <= completed and completed - max_age_seconds <= observed <= completed
+
+
+class OllamaRevisionEvidenceError(ValueError):
+    """A bounded diagnostic observation could not be corroborated."""
+
+
+@dataclass(frozen=True, slots=True)
+class OllamaRevisionCorroboration:
+    """Matching inventory observations, NOT an executed-revision attestation.
+
+    Never substitute observed_manifest_sha256 for a qualified model digest.
+    Even matching before/after/loaded reports cannot rule out a tag swap
+    between reads, or show which weights served this exact request.
+    """
+
+    provider_id: str
+    model_id: str
+    observed_manifest_sha256: str
+    executed_model_revision_proven: Literal[False] = field(default=False, init=False)
+
+
+def _require_inventory_manifest(inventory: BoundOllamaRevisionInventory, model: str) -> str:
+    matches = [row.manifest_sha256 for row in inventory.observations if row.model_id == model]
+    if len(matches) != 1 or not (
+        type(matches[0]) is str and re.fullmatch(r"[0-9a-f]{64}", matches[0])
+    ):
+        raise OllamaRevisionEvidenceError("revision_inventory_unverified")
+    return matches[0]
+
+
+def _ordered_times(*values: float | None) -> bool:
+    return all(type(value) in (int, float) and math.isfinite(value) for value in values) and all(
+        left <= right for left, right in zip(values, values[1:])
+    )
+
+
+def require_matching_installed_revision(
+    registry: ProviderRegistryService,
+    before: BoundOllamaRevisionInventory,
+    after: BoundOllamaRevisionInventory,
+    *, endpoint: ProviderEndpoint, model: str,
+) -> str:
+    """Compare authentic fresh inventory reads, not execution identity."""
+    if not (
+        type(before) is BoundOllamaRevisionInventory
+        and type(after) is BoundOllamaRevisionInventory
+        and before is not after
+        and before.fence.source == after.fence.source == "installed"
+        and before.fence.endpoint == after.fence.endpoint == endpoint
+        and before.fence.registration is after.fence.registration
+        and before.fence.wire_base_url == after.fence.wire_base_url
+        and before.fence.inventory_url == after.fence.inventory_url
+        and _ordered_times(
+            before.observed_monotonic, before.read_completed_monotonic,
+            after.observed_monotonic, after.read_completed_monotonic,
+        )
+        and registry.verifies_revision_inventory_observation(before)
+        and registry.verifies_revision_inventory_observation(after)
+    ):
+        raise OllamaRevisionEvidenceError("revision_inventory_unverified")
+    digest = _require_inventory_manifest(before, model)
+    if digest != _require_inventory_manifest(after, model):
+        raise OllamaRevisionEvidenceError("revision_inventory_unverified")
+    return digest
+
+
+def corroborate_consumed_ollama_revision(
+    registry: ProviderRegistryService,
+    before: BoundOllamaRevisionInventory,
+    after: BoundOllamaRevisionInventory,
+    running: BoundOllamaRevisionInventory,
+    *, endpoint: ProviderEndpoint, model: str,
+    completion: StructuredTransportCompletion, result: ExpressionResult,
+) -> OllamaRevisionCorroboration:
+    """Bind three real inventory reads to the original consumed wire receipt.
+
+    No transport, quota reservation, model selection, or positive qualification
+    is performed here. This is process-local, bounded diagnostic evidence.
+    """
+    from ai_karen_engine.core.model_runtime.governed_model_admission import GovernedToolModelAdmission
+    from ai_karen_engine.core.model_runtime.provider_execution import StructuredTransportCompletion
+
+    manifest = require_matching_installed_revision(
+        registry, before, after, endpoint=endpoint, model=model,
+    )
+    if not (
+        type(completion) is StructuredTransportCompletion
+        and type(completion.admission) is GovernedToolModelAdmission
+        and completion.admission.verifies_consumed_structured_completion(completion, result)
+        and completion.endpoint == endpoint
+        and completion.result.provider_id == endpoint.provider_id
+        and completion.result.model == model
+        and completion.result.finish_reason == "stop"
+        and type(running) is BoundOllamaRevisionInventory
+        and running.fence.source == "running"
+        and running.fence.endpoint == endpoint
+        and before.fence.registration is completion.wire_registration is running.fence.registration
+        and before.fence.wire_base_url == completion.wire_base_url == running.fence.wire_base_url
+        and _ordered_times(
+            before.read_completed_monotonic, completion.wire_started_monotonic,
+            completion.wire_completed_monotonic, after.observed_monotonic,
+            after.read_completed_monotonic, running.observed_monotonic,
+            running.read_completed_monotonic,
+        )
+        and registry.verifies_revision_inventory_observation(running)
+        and _require_inventory_manifest(running, model) == manifest
+        # A registration replacement or expiration during the checks must not
+        # publish an apparently corroborated diagnostic.
+        and registry.verifies_revision_inventory_observation(before)
+        and registry.verifies_revision_inventory_observation(after)
+    ):
+        raise OllamaRevisionEvidenceError("revision_inventory_unverified")
+    return OllamaRevisionCorroboration(endpoint.provider_id, model, manifest)
