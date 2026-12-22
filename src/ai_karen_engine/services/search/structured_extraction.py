@@ -38,11 +38,19 @@ class PageExtraction:
     fields: dict[str, dict[str, str]]
 
 
+class SemanticExtractionUnqualified(ValueError):
+    """Model extraction requires a separately qualified runtime admission."""
+
+
 def extraction_spec(config: Mapping[str, Any] | None) -> ExtractionSpec:
     if config is not None and not isinstance(config, Mapping):
         raise ValueError("Extraction configuration must be an object.")
     config = config or {}
     method = config.get("type") or ("schema" if config.get("schema") else "css")
+    if method in ("llm", "instruction", "semantic"):
+        raise SemanticExtractionUnqualified(
+            "Semantic extraction is unavailable until a source-bound model capability is qualified."
+        )
     raw = config.get("schema") if method == "schema" else config.get("target_selectors")
     if method == "schema" and isinstance(raw, Mapping) and "fields" in raw:
         raw = raw["fields"]

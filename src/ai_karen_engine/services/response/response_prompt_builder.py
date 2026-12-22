@@ -5,10 +5,26 @@ from typing import Any
 
 from .response_contracts import (
     CompactPremiseAssessmentInput, PremiseAssessmentInput, ResearchAssessmentInput, ResponseContract,
+    SemanticExtractionInput,
 )
 
 
 class ResponsePromptBuilder:
+    @staticmethod
+    def build_semantic_extraction_messages(
+        binding: SemanticExtractionInput, registry,
+    ) -> list[dict[str, str]]:
+        """Prepare qualification/authorized runtime inputs; no inference here."""
+        if type(binding) is not SemanticExtractionInput:
+            raise ValueError("semantic_extraction_invalid_binding")
+        binding.__post_init__()
+        prompt = registry.get_search_semantic_extraction_prompt()
+        payload = {**binding.to_payload(), "input_sha256": binding.input_sha256}
+        return [
+            {"role": "system", "content": prompt.system_instructions},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))},
+        ]
+
     @staticmethod
     def build_research_assessment_messages(
         binding: ResearchAssessmentInput,

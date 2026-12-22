@@ -1076,6 +1076,27 @@ async def test_invalid_extraction_stops_before_discovery():
     service._crawl_many.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extraction_type", ["llm", "instruction", "semantic"])
+async def test_unqualified_semantic_extraction_stops_before_acquisition(extraction_type):
+    from unittest.mock import AsyncMock
+
+    service = InternetCapabilityService()
+    service._authorize = AsyncMock()
+    service._get_relevant_urls = AsyncMock()
+    service._crawl_many = AsyncMock()
+    result = await service.execute("extract price", {
+        "mode": "structured_extract",
+        "extraction": {"type": extraction_type, "instruction": "price"},
+    })
+    assert result["status"] == "error"
+    assert result["error_code"] == "semantic_extraction_unqualified"
+    assert result["extractedData"] is None
+    service._authorize.assert_awaited_once()
+    service._get_relevant_urls.assert_not_awaited()
+    service._crawl_many.assert_not_awaited()
+
+
 def test_xpath_extraction_uses_actual_element_text_and_attribute():
     from ai_karen_engine.services.search.structured_extraction import extraction_spec, extract_page
 

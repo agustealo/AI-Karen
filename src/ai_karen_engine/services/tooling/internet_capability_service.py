@@ -38,7 +38,9 @@ from prometheus_client import Counter, Histogram
 
 from ..search.search_query_planner import SearchQueryPlanner
 from ..search.search_result_processor import SearchResultProcessor
-from ..search.structured_extraction import PageExtraction, extract_page, extraction_spec
+from ..search.structured_extraction import (
+    PageExtraction, SemanticExtractionUnqualified, extract_page, extraction_spec,
+)
 from ..search.web_search_provider_registry import WebSearchProviderRegistry
 from ..search.web_search_client import (
     WebSearchClient, normalize_search_time_range, reported_publication_date,
@@ -467,6 +469,8 @@ class InternetCapabilityService:
                     return {
                         "query": request.query, "mode": mode, "status": "error",
                         "success": False, "can_execute": False, "reason": str(exc),
+                        **({"error_code": "semantic_extraction_unqualified"}
+                           if isinstance(exc, SemanticExtractionUnqualified) else {}),
                         "sources": [], "results": [], "citations": [], "extractedData": None,
                     }
 
