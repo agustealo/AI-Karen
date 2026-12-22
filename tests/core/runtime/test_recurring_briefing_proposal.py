@@ -4,12 +4,25 @@ from uuid import uuid4
 import pytest
 
 from ai_karen_engine.auth.models import UserData
-from ai_karen_engine.core.cortex.routing_intents import resolve_capability_decision
+from ai_karen_engine.core.cortex.executive import CortexExecutionDecider
+from ai_karen_engine.core.intelligence.contracts import IntelligenceAnalysisResult
 from ai_karen_engine.core.runtime.chat_runtime_contract import (
     ChatExecutionContext,
     ChatExecutionRequest,
 )
 from ai_karen_engine.core.runtime.direct_capability_executor import DirectCapabilityExecutor
+
+
+async def _briefing_decision(request):
+    class Intelligence:
+        async def analyze(self, *args, **kwargs):
+            return IntelligenceAnalysisResult()
+
+    decider = CortexExecutionDecider(force_graph=False)
+    decider._intelligence = Intelligence()
+    decision = await decider.decide(request)
+    assert decision.recurring_briefing is not None
+    return decision
 
 
 @pytest.mark.asyncio
@@ -44,7 +57,7 @@ async def test_daily_briefing_stages_proposal_without_scheduling(monkeypatch, qu
             return True
 
     result = await DirectCapabilityExecutor().execute(
-        request=request, decision=resolve_capability_decision(query),
+        request=request, decision=await _briefing_decision(request),
         plan=SimpleNamespace(allowed_capabilities=["automation.create"]), meter=Meter(),
     )
     assert result.success
@@ -78,7 +91,7 @@ async def test_briefing_rejects_unverified_schedule_fields(monkeypatch, suffix):
             return True
 
     result = await DirectCapabilityExecutor().execute(
-        request=request, decision=resolve_capability_decision(query),
+        request=request, decision=await _briefing_decision(request),
         plan=SimpleNamespace(allowed_capabilities=["automation.create"]), meter=Meter(),
     )
     assert not result.success
