@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 MAX_EVIDENCE_SOURCES = 10
 MAX_EVIDENCE_PASSAGES = 12
+MAX_EVIDENCE_PASSAGE_CHARS = 1500
 
 
 def _url(value: object) -> str | None:
@@ -162,7 +163,7 @@ def project_search_workspace_evidence(
         if not isinstance(passage_id, str) or not passage_id or len(passage_id) > 256 or passage_id in seen_ids:
             continue
         row: dict[str, Any] = {"id": passage_id, "url": url}
-        for key, limit in (("title", 180), ("snippet", 280), ("content", 1500)):
+        for key, limit in (("title", 180), ("snippet", 280), ("content", MAX_EVIDENCE_PASSAGE_CHARS)):
             value = passage.get(key)
             if isinstance(value, str):
                 row[key] = value[:limit]
@@ -175,6 +176,8 @@ def project_search_workspace_evidence(
         seen_ids.add(passage_id)
         ranked.append(row)
         metadata = passage.get("metadata")
+        if isinstance(metadata, Mapping) and metadata.get("ranking_basis") in ("passage_lexical", "source_context"):
+            row["ranking_basis"] = metadata["ranking_basis"]
         if not isinstance(metadata, Mapping) or metadata.get("evidence_level") != "search_snippet":
             fetched_passages.append(row)
     graph = project_search_evidence_graph(source_rows, fetched_passages)

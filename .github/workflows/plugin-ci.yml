@@ -52,6 +52,7 @@ on:
       - 'tests/services/test_search_crawl_execution_contract.py'
       - 'tests/services/test_search_readable_evidence_contract.py'
       - 'tests/services/test_search_source_evidence_binding.py'
+      - 'tests/services/test_search_passage_coverage.py'
       - 'tests/services/test_search_chat_injection_contract.py'
       - 'tests/services/test_search_evidence_summary_contract.py'
       - 'tests/services/test_search_consumer_readiness_contract.py'
@@ -130,6 +131,7 @@ on:
       - 'tests/services/test_search_crawl_execution_contract.py'
       - 'tests/services/test_search_readable_evidence_contract.py'
       - 'tests/services/test_search_source_evidence_binding.py'
+      - 'tests/services/test_search_passage_coverage.py'
       - 'tests/services/test_search_chat_injection_contract.py'
       - 'tests/services/test_search_evidence_summary_contract.py'
       - 'tests/services/test_search_consumer_readiness_contract.py'
@@ -322,6 +324,7 @@ jobs:
             tests/services/test_search_crawl_execution_contract.py \
             tests/services/test_search_readable_evidence_contract.py \
             tests/services/test_search_source_evidence_binding.py \
+            tests/services/test_search_passage_coverage.py \
             tests/services/test_search_chat_injection_contract.py \
             tests/services/test_search_evidence_summary_contract.py \
             tests/services/test_search_consumer_readiness_contract.py \

@@ -91,7 +91,11 @@ class SearchSourceEvidenceBindingTests(unittest.IsolatedAsyncioTestCase):
                      "transportation and historical records alongside occasional weather notes.")
         second = page(url, "Jamaica climate measurements are tracked by Jamaica climate scientists. "
                       "Jamaica climate models use regular rainfall observations and published weather records.")
-        chunks = self.service.processor.process([first, second], "Jamaica climate")
+        # Exercise the response fence independently of upstream diversity:
+        # intentionally pass both ranked document revisions to the service.
+        chunks = self.service.processor._rank(
+            self.service.processor._chunk([first, second]), "Jamaica climate",
+        )
         self.assertEqual(len(chunks), 2)
         response = self.response([first, second], chunks=chunks)
         self.assert_binding(response)

@@ -38,7 +38,7 @@ from urllib.parse import parse_qs, unquote, urldefrag, urljoin, urlparse
 from prometheus_client import Counter, Histogram
 
 from ..search.evidence_graph_projection import (
-    MAX_EVIDENCE_PASSAGES, MAX_EVIDENCE_SOURCES, project_search_evidence_graph,
+    MAX_EVIDENCE_PASSAGE_CHARS, MAX_EVIDENCE_PASSAGES, MAX_EVIDENCE_SOURCES, project_search_evidence_graph,
 )
 from ..search.search_query_planner import SearchQueryPlanner
 from ..search.search_result_processor import SearchResultProcessor
@@ -1254,7 +1254,7 @@ class InternetCapabilityService:
         research_insight = None
         if mode == "deep_research" and status != "permission_denied":
             research_insight, research_warning = self._research_coverage(
-                expanded_queries, research_hits, sources,
+                expanded_queries, research_hits, sources, results,
             )
             if research_warning:
                 warnings = [*warnings, research_warning]
@@ -1775,12 +1775,11 @@ class InternetCapabilityService:
         sources: List[Dict[str, Any]] = []
         seen_urls = set()
 
-        # Acquisition is bounded to 25 pages; when the public fetched-source
-        # budget is smaller, reserve slots for actually ranked source URLs
-        # before filling with the remaining acquired pages.
+        # Acquisition is bounded to 25 pages. The source-first workspace shows
+        # the leading cards, so prioritize ranked document revisions even when
+        # every acquired page fits; fill remaining slots in acquisition order.
         candidates = list(crawl_results)[:25]
-        candidate_urls = [self._normalize_url(row.get("url")) for row in candidates]
-        if len(candidates) > MAX_EVIDENCE_SOURCES or len(set(candidate_urls)) != len(candidate_urls):
+        if ranked_chunks:
             priority = {}
             for chunk in ranked_chunks:
                 url = self._normalize_url(chunk.get("url"))
@@ -1875,7 +1874,7 @@ class InternetCapabilityService:
                 "url": source["url"],
                 "domain": source["domain"],
                 "snippet": self._summarize_text(content, 280),
-                "content": content[:1500],
+                "content": content[:MAX_EVIDENCE_PASSAGE_CHARS],
                 "evidence_level": level,
                 "metadata": {
                     "source_id": source["id"],
@@ -1895,6 +1894,7 @@ class InternetCapabilityService:
             if (
                 source is None or chunk.get("content_hash") != source.get("content_hash")
                 or not isinstance(content, str) or not content.strip()
+                or len(content) > MAX_EVIDENCE_PASSAGE_CHARS
             ):
                 continue
             item = row(
@@ -1904,6 +1904,8 @@ class InternetCapabilityService:
             score = chunk.get("score")
             if type(score) in (int, float) and -1e9 <= score <= 1e9 and math.isfinite(score):
                 item["score"] = score
+                if chunk.get("ranking_basis") in ("passage_lexical", "source_context"):
+                    item["metadata"]["ranking_basis"] = chunk["ranking_basis"]
             results.append(item)
 
         # A discovery title or a readable source preview is useful in the
@@ -1958,20 +1960,34 @@ class InternetCapabilityService:
     @staticmethod
     def _research_coverage(
         planned: Sequence[str], hits: Sequence[Sequence[str]], sources: Sequence[Mapping[str, Any]],
+        results: Sequence[Mapping[str, Any]] = (),
     ) -> Tuple[str, Optional[str]]:
         """Describe observed acquisition, not completeness or claim support."""
         attempted = len(hits)
         with_links = sum(bool(urls) for urls in hits)
         fetched = {str(source.get("url")) for source in sources if source.get("evidence_level") == "fetched_page"}
         with_fetched = sum(bool(fetched.intersection(urls)) for urls in hits)
+        direct = {
+            str(result.get("url")) for result in results
+            if result.get("url") in fetched
+            and result.get("evidence_level") == "fetched_page"
+            and isinstance(result.get("metadata"), Mapping)
+            and result["metadata"].get("ranking_basis") == "passage_lexical"
+            and type(result.get("score")) in (int, float)
+            and math.isfinite(result["score"]) and result["score"] > 0
+        }
+        with_direct = sum(bool(direct.intersection(urls)) for urls in hits)
         insight = (
             f"Research discovery: {attempted}/{len(planned)} planned searches attempted; "
-            f"{with_links} returned eligible links; {with_fetched} linked to at least one fetched source. "
+            f"{with_links} returned eligible links; {with_fetched} linked to at least one fetched source; "
+            f"{with_direct} linked to a selected lexical passage. "
             "Coverage does not establish complete research or verified claims."
         )
         warning = None
         if attempted < len(planned) or with_links < attempted or with_fetched < len(planned):
             warning = "Research coverage is partial; some planned angles lack fetched source evidence."
+        elif with_direct < len(planned):
+            warning = "Research coverage is partial; some planned angles lack selected lexical passages."
         return insight, warning
 
     def _build_insights(
@@ -1987,7 +2003,7 @@ class InternetCapabilityService:
         insights = [
             f"Search mode: {mode}.",
             f"Discovered {urls_found} candidate URLs and crawled {pages_crawled} pages.",
-            f"Prepared {len(results)} ranked result cards from available search evidence.",
+            f"Prepared {len(results)} result cards from available search evidence.",
         ]
 
         if sources:
