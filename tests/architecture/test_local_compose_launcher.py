@@ -42,7 +42,7 @@ def _invoke(tmp_path: Path, *, config_status: int = 0, first_run_status: int = 0
         'case " $* " in\n'
         '  *"/api/auth/first-run"*) [ "$KAREN_TEST_FIRST_RUN_EXIT" = 0 ] || exit "$KAREN_TEST_FIRST_RUN_EXIT"; printf "%s" "$KAREN_TEST_FIRST_RUN_PAYLOAD"; exit 0;;\n'
         '  *"/api/health"*) printf "%s" "$KAREN_TEST_BACKEND_PAYLOAD"; exit 0;;\n'
-        '  *"8010/"*) exit "$KAREN_TEST_WEB_EXIT";;\n'
+        '  *"8080/"*) exit "$KAREN_TEST_WEB_EXIT";;\n'
         'esac\n'
         'exit 0\n', encoding="utf-8",
     )
@@ -58,7 +58,7 @@ def _invoke(tmp_path: Path, *, config_status: int = 0, first_run_status: int = 0
         "KAREN_TEST_WEB_EXIT": str(web_status),
         "KAREN_TEST_BACKEND_PAYLOAD": JSON_BACKEND_READY,
         "KAREN_LOCAL_API_ORIGIN": "http://127.0.0.1:8000",
-        "KAREN_LOCAL_WEB_ORIGIN": "http://127.0.0.1:8010",
+        "KAREN_LOCAL_WEB_ORIGIN": "http://127.0.0.1:8080",
     }
     result = subprocess.run(
         ["bash", str(script)], cwd=tmp_path, env=env,

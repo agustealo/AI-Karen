@@ -23,7 +23,7 @@ if [[ "${RUN_STANDALONE_TASK_LOCAL:-0}" == '1' ]]; then
      ! -v KAREN_E2E_AUTH_STATE &&
      "${RUN_BROWSER:-0}" != '1' && "${RUN_CARD_STUDIO_LOCAL:-0}" != '1' &&
      "${RUN_FILE_EXPLORER_LOCAL:-0}" != '1' && "${RUN_CONTENT_INTELLIGENCE_LOCAL:-0}" != '1' &&
-     "${KAREN_BASE_URL:-}" == 'http://127.0.0.1:8010' &&
+     "${KAREN_BASE_URL:-}" == 'http://127.0.0.1:8080' &&
      "${KAREN_LOCAL_CHAT_ACCEPTANCE:-0}" == '1' &&
      "${KAREN_CHAT_BOOT_ACCEPTANCE:-0}" != '1' &&
      "${KAREN_SANITIZED_ACCOUNT:-false}" == 'true' &&
@@ -120,7 +120,7 @@ if [[ "${RUN_FILE_EXPLORER_LOCAL:-0}" == '1' || "${RUN_CONTENT_INTELLIGENCE_LOCA
   [[ "${GITHUB_ACTIONS:-false}" != 'true' && ! -v VERCEL_AUTOMATION_BYPASS_SECRET ]] || {
     echo 'Explorer requires local execution without Vercel credentials.' >&2; exit 2;
   }
-  [[ "${KAREN_BASE_URL:-}" == 'http://127.0.0.1:8010' &&
+  [[ "${KAREN_BASE_URL:-}" == 'http://127.0.0.1:8080' &&
      "${KAREN_LOCAL_CHAT_ACCEPTANCE:-0}" == '1' &&
      "${KAREN_CHAT_BOOT_ACCEPTANCE:-0}" != '1' &&
      "${KAREN_SANITIZED_ACCOUNT:-false}" == 'true' ]] || {
@@ -356,7 +356,7 @@ if [[ "${RUN_CARD_STUDIO_LOCAL:-0}" == '1' ]]; then
   [[ "${KAREN_CARD_STUDIO_LOCAL_ACCEPTANCE_REQUIRED:-false}" == 'true' ]] || { echo 'Dedicated local Card Studio guard required.' >&2; exit 2; }
   [[ "${KAREN_CARD_STUDIO_VISUAL_ACCEPTANCE:-false}" == 'true' ]] || { echo 'Card Studio visual acceptance required.' >&2; exit 2; }
   [[ "${KAREN_CARD_STUDIO_MUTATION_APPROVED:-false}" == 'true' ]] || { echo 'Disposable Card Studio mutation approval required.' >&2; exit 2; }
-  [[ "${KAREN_BASE_URL:-}" == 'http://127.0.0.1:8010' ]] || { echo 'Local Card Studio requires loopback base URL.' >&2; exit 2; }
+  [[ "${KAREN_BASE_URL:-}" == 'http://127.0.0.1:8080' ]] || { echo 'Local Card Studio requires loopback base URL.' >&2; exit 2; }
   : "${KAREN_UX_EMAIL:?Dedicated sanitized owner email required}"
   : "${KAREN_UX_PASSWORD:?Dedicated sanitized owner password required}"
   : "${KAREN_UX_ISOLATION_EMAIL:?Dedicated sanitized isolation email required}"
@@ -381,7 +381,7 @@ if [[ "${RUN_CARD_STUDIO_LOCAL:-0}" == '1' ]]; then
     KAREN_CARD_STUDIO_VISUAL_ACCEPTANCE=true \
     KAREN_CARD_STUDIO_MUTATION_APPROVED=true \
     KAREN_LOCAL_CHAT_ACCEPTANCE=1 \
-    KAREN_BASE_URL=http://127.0.0.1:8010 \
+    KAREN_BASE_URL=http://127.0.0.1:8080 \
     PLAYWRIGHT_JSON_OUTPUT_FILE="$OUT/card-studio-playwright.json" \
     npx playwright test e2e/card-studio-live-acceptance.spec.ts \
       --config=e2e/playwright.config.ts --project=chromium \

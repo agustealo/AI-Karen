@@ -53,7 +53,7 @@ def test_local_http_permission_is_not_given_to_other_consumer_suites() -> None:
         "!localMode", "releaseMode", "authState",
         'process.env.KAREN_STANDALONE_TASK_MUTATION_APPROVED !== "true"',
         'process.env.KAREN_SANITIZED_ACCOUNT !== "true"',
-        'approvedUrl !== "http://127.0.0.1:8010"',
+        'approvedUrl !== "http://127.0.0.1:8080"',
     ):
         assert required in guard
     standalone = source.split('test("KCON-490C3 local standalone task save survives reload without execution"', 1)[1].split(

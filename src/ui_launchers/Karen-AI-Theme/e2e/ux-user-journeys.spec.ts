@@ -41,7 +41,7 @@ async function captureEvidence(
           viewport: page.viewportSize(),
           timestamp: new Date().toISOString(),
           target_revision: process.env.KAREN_UX_TARGET_REVISION || null,
-          deployment: process.env.KAREN_BASE_URL || 'http://localhost:8010',
+          deployment: process.env.KAREN_BASE_URL || 'http://localhost:8080',
         },
         null,
         2,

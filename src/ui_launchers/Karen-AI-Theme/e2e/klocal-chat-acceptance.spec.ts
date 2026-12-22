@@ -4,7 +4,7 @@ const ARTIFACT_DIR = '/home/zeus/.gemini/antigravity/brain/6478df13-a684-44f2-8a
 
 test('KLOCAL-CHAT: first-send, durable reload, follow-up, and responsive screenshots', async ({ page }) => {
   test.setTimeout(180_000);
-  const baseUrl = process.env.KAREN_BASE_URL || 'http://localhost:8010';
+  const baseUrl = process.env.KAREN_BASE_URL || 'http://localhost:8080';
   const email = process.env.KAREN_UX_EMAIL || 'admin@karen.ai';
   const password = process.env.KAREN_UX_PASSWORD || '!Password123';
 

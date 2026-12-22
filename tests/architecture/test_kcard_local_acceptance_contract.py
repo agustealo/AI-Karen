@@ -36,7 +36,7 @@ def test_kcard_local_deployment_overlay_is_loopback_and_disposable():
     overlay = OVERLAY.read_text()
     deploy = DEPLOY.read_text()
     assert "127.0.0.1:${KCARD_API_PORT:-8000}:8000" in overlay
-    assert "127.0.0.1:${KCARD_WEB_PORT:-8010}:8010" in overlay
+    assert "127.0.0.1:${KCARD_WEB_PORT:-8080}:8010" in overlay
     assert 'KARI_ENABLE_CARD_STUDIO_CRUD: "true"' in overlay
     assert 'AUTH_ALLOW_DEV_LOGIN: "false"' in overlay
     assert 'KARI_AUTH_BYPASS: "false"' in overlay
@@ -76,7 +76,7 @@ def test_kcard_negative_local_provenance_cases_fail_closed():
     for raw in (
         "https://127.0.0.1:8010",
         "http://example.com:8010",
-        "http://127.0.0.1:8010/other",
+        "http://127.0.0.1:8080/other",
         "http://user@127.0.0.1:8010",
     ):
         try:
@@ -86,7 +86,7 @@ def test_kcard_negative_local_provenance_cases_fail_closed():
         else:
             raise AssertionError(f"Unsafe origin accepted: {raw}")
 
-    assert loopback_origin("http://127.0.0.1:8010") == "http://127.0.0.1:8010"
+    assert loopback_origin("http://127.0.0.1:8080") == "http://127.0.0.1:8080"
 
 
 @pytest.mark.parametrize("port", [54342, 55432])

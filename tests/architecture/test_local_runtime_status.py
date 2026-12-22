@@ -34,7 +34,7 @@ def _run(tmp_path: Path, *, first_run: str = '{"first_run_required":false}',
         ' printf "%s" "$KAREN_TEST_FIRST_RUN_JSON"; exit 0;;\n'
         ' *"/api/health"*) [ "$KAREN_TEST_BACKEND_OK" = 1 ] || exit 22;'
         ' printf "%s" "$KAREN_TEST_BACKEND_JSON"; exit 0;;\n'
-        ' *"8010/"*) [ "$KAREN_TEST_WEB_LIVE" = 1 ]; exit $?;;\n'
+        ' *"8080/"*) [ "$KAREN_TEST_WEB_LIVE" = 1 ]; exit $?;;\n'
         ' *) exit 22;;\n'
         'esac\n',
         encoding="utf-8",
