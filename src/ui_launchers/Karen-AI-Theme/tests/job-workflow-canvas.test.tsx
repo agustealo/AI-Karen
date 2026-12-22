@@ -70,7 +70,7 @@ it("configures a verified boolean branch and preserves references across reorder
   ];
   function BranchEditor() {
     const [steps, setSteps] = React.useState<WorkflowTask[]>([]);
-    return <><JobWorkflowCanvas tasks={steps} library={tasks} libraryState="ready" onChange={setSteps} onRetry={() => {}} />
+    return <><JobWorkflowCanvas tasks={steps} library={tasks} libraryState="ready" conditionsEnabled onChange={setSteps} onRetry={() => {}} />
       <output data-testid="steps">{JSON.stringify(steps)}</output></>;
   }
   render(<BranchEditor />);
@@ -92,7 +92,7 @@ it("keeps a typed step override when a run condition is added or removed", () =>
   ];
   function BranchEditor() {
     const [steps, setSteps] = React.useState<WorkflowTask[]>([]);
-    return <><JobWorkflowCanvas tasks={steps} library={tasks} libraryState="ready" onChange={setSteps} onRetry={() => {}} />
+    return <><JobWorkflowCanvas tasks={steps} library={tasks} libraryState="ready" conditionsEnabled onChange={setSteps} onRetry={() => {}} />
       <output data-testid="steps">{JSON.stringify(steps)}</output></>;
   }
   render(<BranchEditor />);
@@ -107,4 +107,20 @@ it("keeps a typed step override when a run condition is added or removed", () =>
   steps = JSON.parse(screen.getByTestId("steps").textContent || "[]");
   expect(steps[1].instructions).toBe("Keep this");
   expect(steps[1].when).toBeNull();
+});
+
+it("hides conditional editing until the runtime is qualified", () => {
+  const tasks = [
+    { id: "check", name: "Check", verificationContract: { schema: { required: ["ready"], properties: { ready: { type: "boolean" } } } } },
+    { id: "publish", name: "Publish" },
+  ];
+  function Editor() {
+    const [steps, setSteps] = React.useState<WorkflowTask[]>([]);
+    return <JobWorkflowCanvas tasks={steps} library={tasks} libraryState="ready" onChange={setSteps} onRetry={() => {}} />;
+  }
+  render(<Editor />);
+  fireEvent.click(screen.getByRole("button", { name: "Add Check" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add Publish" }));
+  expect(screen.queryByLabelText("Run condition")).toBeNull();
+  expect(screen.getByText(/until the task runtime produces verified structured output/)).toBeTruthy();
 });

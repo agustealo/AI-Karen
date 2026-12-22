@@ -33,10 +33,11 @@ type Props = {
   onRetry: () => void;
   readOnly?: boolean;
   startLabel?: string;
+  conditionsEnabled?: boolean;
 };
 
 /** The canvas represents the JobService's ordered task references only. */
-export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRetry, readOnly = false, startLabel = "Manual start" }: Props) {
+export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRetry, readOnly = false, startLabel = "Manual start", conditionsEnabled = false }: Props) {
   const [selected, setSelected] = React.useState<number | null>(null);
   const [query, setQuery] = React.useState("");
   const [zoom, setZoom] = React.useState(1);
@@ -170,7 +171,7 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
             {readOnly && active.when && <p className="break-words text-xs text-muted-foreground">
               Otherwise task: {active.else_task_id || "Unavailable"}
             </p>}
-            {!readOnly && <div className="space-y-2 rounded-lg border p-2">
+            {!readOnly && conditionsEnabled && <div className="space-y-2 rounded-lg border p-2">
               <Label htmlFor="condition-source">Run condition</Label>
               <select id="condition-source" className="w-full rounded-md border bg-background p-2 text-sm"
                 disabled={referenced(selected)} value={active.when ? String(active.when.source_step) : ""}
@@ -204,6 +205,9 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
               </>}
               <p className="text-xs text-muted-foreground">Conditions use required boolean fields from a task’s output verification schema.</p>
             </div>}
+            {!readOnly && !conditionsEnabled && <p className="text-xs text-muted-foreground">
+              Conditional steps are unavailable until the task runtime produces verified structured output.
+            </p>}
             {!readOnly && <div className="flex flex-wrap gap-1">
               <Button type="button" variant="outline" size="sm" disabled={selected === 0} onClick={() => move(-1)}><ArrowLeft className="mr-1 h-3 w-3" /> Earlier</Button>
               <Button type="button" variant="outline" size="sm" disabled={selected === tasks.length - 1} onClick={() => move(1)}>Later <ArrowRight className="ml-1 h-3 w-3" /></Button>

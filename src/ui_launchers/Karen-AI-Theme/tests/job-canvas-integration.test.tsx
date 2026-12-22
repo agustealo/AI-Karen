@@ -18,9 +18,12 @@ beforeEach(async () => {
   await import("@/lib/api");
   vi.clearAllMocks();
   api.principal = "A";
-  api.get.mockImplementation((path: string) => Promise.resolve(path === "/api/tasks/"
-    ? [{ id: "research", name: "Research" }, { id: "write", name: "Write" }]
-    : [{ id: "job1", name: "Saved job", description: "Existing", tasks: [{ task_id: "research", name: "Research" }] }]));
+  api.get.mockImplementation((path: string) => Promise.resolve(
+    path === "/api/tasks/"
+      ? [{ id: "research", name: "Research" }, { id: "write", name: "Write" }]
+      : path === "/api/automation/stats/"
+        ? { conditionContractsQualified: true }
+        : [{ id: "job1", name: "Saved job", description: "Existing", tasks: [{ task_id: "research", name: "Research" }] }]));
   api.post.mockResolvedValue({ id: "new" });
 });
 afterEach(cleanup);
@@ -49,5 +52,18 @@ describe("Jobs canvas integration", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Step 1: Research" }));
     expect((within(dialog).getByLabelText("Step instructions") as HTMLTextAreaElement).readOnly).toBe(true);
     expect(within(dialog).queryByRole("button", { name: "Remove" })).toBeNull();
+  });
+
+  it("hides conditional editing when the runtime reports no qualification", async () => {
+    api.get.mockImplementation((path: string) => Promise.resolve(
+      path === "/api/tasks/"
+        ? [{ id: "research", name: "Research" }]
+        : path === "/api/automation/stats/"
+          ? { conditionContractsQualified: false }
+          : [{ id: "job1", name: "Saved job", description: "Existing", tasks: [{ task_id: "research", name: "Research" }] }]));
+    render(<JobsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Add Research" }));
+    expect(screen.queryByLabelText("Run condition")).toBeNull();
+    expect(screen.getByText(/until the task runtime produces verified structured output/)).toBeTruthy();
   });
 });

@@ -95,7 +95,9 @@ export default function SequencesPage() {
   } | null>(null);
   const jobsRevision = React.useRef(0);
   const tasksRevision = React.useRef(0);
+  const conditionsRevision = React.useRef(0);
   const [jobsOwner, setJobsOwner] = React.useState<string | null>(null);
+  const [conditionsQualified, setConditionsQualified] = React.useState(false);
   const [formOwner, setFormOwner] = React.useState(principal);
   const creating = React.useRef(new Set<string>());
   const [creatingOwners, setCreatingOwners] = React.useState<ReadonlySet<string>>(new Set());
@@ -166,17 +168,34 @@ export default function SequencesPage() {
     }
   }, [principal]);
 
+  const fetchCapabilities = useCallback(async () => {
+    const owner = principal;
+    if (principalRef.current !== owner) return;
+    const revision = ++conditionsRevision.current;
+    if (!owner) { setConditionsQualified(false); return; }
+    try {
+      const data = await apiClient.get<{ conditionContractsQualified?: boolean }>("/api/automation/stats/");
+      if (principalRef.current !== owner || conditionsRevision.current !== revision) return;
+      setConditionsQualified(data?.conditionContractsQualified === true);
+    } catch {
+      // Fail closed: an unverifiable runtime must not expose a conditional surface.
+      if (principalRef.current !== owner || conditionsRevision.current !== revision) return;
+      setConditionsQualified(false);
+    }
+  }, [principal]);
+
   React.useEffect(() => {
     if (isAuthLoading) return;
-    void fetchJobs(); void fetchTasks();
-    return () => { jobsRevision.current += 1; tasksRevision.current += 1; };
-  }, [isAuthLoading, fetchJobs, fetchTasks]);
+    void fetchJobs(); void fetchTasks(); void fetchCapabilities();
+    return () => { jobsRevision.current += 1; tasksRevision.current += 1; conditionsRevision.current += 1; };
+  }, [isAuthLoading, fetchJobs, fetchTasks, fetchCapabilities]);
 
   React.useEffect(() => {
     setScheduleTarget(null);
     setPreviewId(null);
     setFormOwner(principal);
     setNewJobTasks([]); setJobName(""); setJobDescription("");
+    setConditionsQualified(false);
 
   }, [principal]);
 
@@ -414,7 +433,7 @@ export default function SequencesPage() {
                 <Textarea id="job-desc" rows={2} placeholder="Describe the goal of this job." value={formOwner === principal ? jobDescription : ""} onChange={e => setJobDescription(e.target.value)} />
               </div>
             </div>
-            <JobWorkflowCanvas key={principal} tasks={visibleJobTasks} library={visibleTasks}
+            <JobWorkflowCanvas key={principal} tasks={visibleJobTasks} library={visibleTasks} conditionsEnabled={conditionsQualified}
               libraryState={isTasksLoading || isAuthLoading ? "loading" : verifiedTasks ? "ready" : "unavailable"}
               onRetry={() => void fetchTasks()}
               onChange={next => { if (principalRef.current === principal && formOwner === principal && verifiedTasks) setNewJobTasks(next); }} />
