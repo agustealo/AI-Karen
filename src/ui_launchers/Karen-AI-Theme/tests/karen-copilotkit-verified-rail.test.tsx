@@ -517,6 +517,8 @@ describe("CopilotKit canonical intelligence rail", () => {
     );
     const disclosure = screen.getByTestId("karen-copilot-mobile-intelligence");
     expect(screen.getByRole("button", { name: "Hide response context" }).getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getAllByTestId("canonical-conversation-rail")).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: "Hide response context" }));
     expect(screen.getAllByTestId("canonical-conversation-rail")).toHaveLength(1);
     expect(disclosure.tagName).toBe("DETAILS");
     expect(disclosure.hasAttribute("open")).toBe(false);

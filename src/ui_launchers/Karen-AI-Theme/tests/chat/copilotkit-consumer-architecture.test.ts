@@ -56,7 +56,9 @@ describe("canonical CopilotKit chat ownership", () => {
     expect(controller).toContain("Discard local changes and reload saved draft");
     expect(controller).toContain('draftStatus === "conflict" || draftStatus === "unavailable"');
     expect(draftHook).toContain("failureStatus");
-    expect(draftHook).toContain("error instanceof ApiError ? error.status : null");
+    expect(draftHook).toContain("error instanceof ApiError ? error.status : error instanceof TypeError ? -1 : null");
+    expect(draftHook).toContain("![-1, 502, 503, 504].includes(failureStatus)");
+    expect(draftHook).toContain("reconcileDraftText(base.text, textRef.current, remote.text)");
     expect(draftHook).toContain("revisionRef.current === null");
   });
 
