@@ -147,8 +147,10 @@ class JobService:
                 "name": task.get("name"),
                 "primaryAgent": task.get("primaryAgent"),
                 "instructions": instructions,
-                "when": step.get("when"),
-                "else_task_id": step.get("else_task_id"),
+                **(
+                    {"when": step.get("when"), "else_task_id": step.get("else_task_id")}
+                    if step.get("when") is not None else {}
+                ),
                 **({"review_required": True} if str(task.get("acceptanceCriteria") or "").strip() else {}),
             })
         acceptance_error = record.get("last_error")

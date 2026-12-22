@@ -84,3 +84,27 @@ it("configures a verified boolean branch and preserves references across reorder
   fireEvent.click(screen.getByRole("button", { name: "Step 1: Check" }));
   expect((screen.getByRole("button", { name: "Remove" }) as HTMLButtonElement).disabled).toBe(true);
 });
+
+it("keeps a typed step override when a run condition is added or removed", () => {
+  const tasks = [
+    { id: "check", name: "Check", verificationContract: { schema: { required: ["ready"], properties: { ready: { type: "boolean" } } } } },
+    { id: "publish", name: "Publish" },
+  ];
+  function BranchEditor() {
+    const [steps, setSteps] = React.useState<WorkflowTask[]>([]);
+    return <><JobWorkflowCanvas tasks={steps} library={tasks} libraryState="ready" onChange={setSteps} onRetry={() => {}} />
+      <output data-testid="steps">{JSON.stringify(steps)}</output></>;
+  }
+  render(<BranchEditor />);
+  fireEvent.click(screen.getByRole("button", { name: "Add Check" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add Publish" }));
+  fireEvent.change(screen.getByLabelText("Step instructions"), { target: { value: "Keep this" } });
+  fireEvent.change(screen.getByLabelText("Run condition"), { target: { value: "0" } });
+  let steps = JSON.parse(screen.getByTestId("steps").textContent || "[]");
+  expect(steps[1].instructions).toBe("Keep this");
+  expect(steps[1].when).toEqual({ source_step: 0, field: "ready", equals: true });
+  fireEvent.change(screen.getByLabelText("Run condition"), { target: { value: "" } });
+  steps = JSON.parse(screen.getByTestId("steps").textContent || "[]");
+  expect(steps[1].instructions).toBe("Keep this");
+  expect(steps[1].when).toBeNull();
+});

@@ -100,8 +100,7 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
     setSelected(selected + 1);
   };
   const updateCondition = (when: JobCondition | null) => {
-    if (selected !== null) onChange(tasks.map((task, index) => index === selected ? { ...task, when, else_task_id: when ? task.else_task_id : null,
-        instructions: when && !task.when ? "" : task.instructions } : task));
+    if (selected !== null) onChange(tasks.map((task, index) => index === selected ? { ...task, when, else_task_id: when ? task.else_task_id : null } : task));
   };
   const connector = <span aria-hidden="true" className="flex w-8 shrink-0 items-center text-muted-foreground"><span className="h-px flex-1 bg-current" /><ArrowRight className="-ml-1 h-3 w-3" /></span>;
 
