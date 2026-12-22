@@ -20,9 +20,12 @@ from ai_karen_engine.core.runtime.chat_runtime_contract import (
     ChatExecutionContext,
     ChatExecutionRequest,
     ChatExecutionResult,
+    SearchRetrievalOptions,
 )
+from ai_karen_engine.core.cortex.routing_intents import purpose_requires_live_search
 
 TASK_EXECUTION_PROMPT_VERSION = "task-definition.v2"
+TASK_LIVE_SEARCH_PROMPT_VERSION = "task-live-search.v1"
 
 
 def _task_message(task: Mapping[str, Any]) -> str:
@@ -142,25 +145,50 @@ async def execute_task_definition(
         if context.authenticated_user is not user or context != expected:
             raise PermissionError("task_execution_context_changed")
     requested_agents = _requested_agents(task)
-    request = ChatExecutionRequest(
-        messages=[{"role": "user", "content": _task_message(task)}],
-        context=context,
-        metadata={
-            "source": "saved_task",
-            "task_definition_id": task_id,
-            "task_type": str(task.get("taskType") or "saved_task"),
-            "primary_agent": str(task.get("primaryAgent") or ""),
-            "requested_agents": requested_agents,
-            # A requested agent is advisory, never a delegation grant:
-            # RuntimePolicy only authorizes agents through verified authority,
-            # and no delegated-execution authority is qualified yet. The saved
-            # task therefore runs on the canonical single-agent graph; the
-            # declared agent stays in the prompt contract for attribution.
-            "agent_delegation": False,
-            "force_graph": bool(requested_agents),
-            "prompt_contract": TASK_EXECUTION_PROMPT_VERSION,
-        },
+    description = str(task.get("description") or "").strip()
+    instructions = str(task.get("primaryAgentInstructions") or "").strip()
+    verification_contract = task.get("verificationContract") or {}
+    # A saved live-search objective executes as the canonical public search
+    # request it is: the task objective becomes the user message and typed
+    # general-retrieval options route it to the authorized search capability.
+    # This path is used only when no creator-defined structured-output
+    # contract is attached; a contract keeps the versioned task wrapper so
+    # machine verification still has a structured payload to assess.
+    live_search = (
+        purpose_requires_live_search(f"{description} {instructions}")
+        and not verification_contract
     )
+    metadata = {
+        "source": "saved_task",
+        "task_definition_id": task_id,
+        "task_type": str(task.get("taskType") or "saved_task"),
+        "primary_agent": str(task.get("primaryAgent") or ""),
+        "requested_agents": requested_agents,
+        # A requested agent is advisory, never a delegation grant:
+        # RuntimePolicy only authorizes agents through verified authority,
+        # and no delegated-execution authority is qualified yet.
+        "agent_delegation": False,
+        "force_graph": False if live_search else bool(requested_agents),
+    }
+    if live_search:
+        objective = description or instructions or str(task.get("name") or "").strip()
+        metadata["prompt_contract"] = TASK_LIVE_SEARCH_PROMPT_VERSION
+        metadata["live_search_required"] = True
+        request = ChatExecutionRequest(
+            messages=[{"role": "user", "content": objective}],
+            context=context,
+            metadata=metadata,
+            search_retrieval_options=SearchRetrievalOptions(
+                mode="general", prefer_recent=True,
+            ),
+        )
+    else:
+        metadata["prompt_contract"] = TASK_EXECUTION_PROMPT_VERSION
+        request = ChatExecutionRequest(
+            messages=[{"role": "user", "content": _task_message(task)}],
+            context=context,
+            metadata=metadata,
+        )
     return await get_chat_runtime().execute(request)
 
 

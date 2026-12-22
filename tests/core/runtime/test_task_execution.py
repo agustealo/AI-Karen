@@ -175,3 +175,73 @@ async def test_task_adapter_preserves_admitted_context_and_rejects_scope_drift(m
         with pytest.raises(PermissionError, match="task_execution_context_changed"):
             await task_execution.execute_task_definition(task, context=invalid, **args)
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_live_search_task_executes_objective_with_typed_retrieval(monkeypatch):
+    """A briefing task runs as the public search it describes, not a model chat."""
+    captured = {}
+
+    class FakeRuntime:
+        async def execute(self, request):
+            captured["request"] = request
+            return ChatExecutionResult(
+                answer="retrieved evidence", status=ChatExecutionStatus.OK,
+                metadata=ChatRuntimeMetadata(correlation_id=request.context.correlation_id),
+            )
+
+    monkeypatch.setattr(task_execution, "get_chat_runtime", lambda: FakeRuntime())
+    user = UserData(user_id="user-a", tenant_id="tenant-a", roles=["user"])
+    task = {
+        "id": "task-news",
+        "name": "curate the latest Jamaica news",
+        "description": "curate the latest Jamaica news",
+        "primaryAgent": "default_native_agent",
+        "primaryAgentInstructions": "curate the latest Jamaica news",
+        "taskType": "curate_the_latest_jamaica_news",
+    }
+
+    await task_execution.execute_task_definition(task, user=user)
+
+    request = captured["request"]
+    assert request.messages[0]["content"] == "curate the latest Jamaica news"
+    assert request.search_retrieval_options.mode == "general"
+    assert request.search_retrieval_options.prefer_recent is True
+    assert request.metadata["prompt_contract"] == "task-live-search.v1"
+    assert request.metadata["live_search_required"] is True
+    assert request.metadata["force_graph"] is False
+    assert request.metadata["agent_delegation"] is False
+    assert request.metadata["requested_agents"] == ["default_native_agent"]
+
+
+@pytest.mark.asyncio
+async def test_live_search_task_with_verification_contract_keeps_structured_wrapper(monkeypatch):
+    captured = {}
+
+    class FakeRuntime:
+        async def execute(self, request):
+            captured["request"] = request
+            return ChatExecutionResult(
+                answer="{}", status=ChatExecutionStatus.OK,
+                metadata=ChatRuntimeMetadata(correlation_id=request.context.correlation_id),
+            )
+
+    monkeypatch.setattr(task_execution, "get_chat_runtime", lambda: FakeRuntime())
+    user = UserData(user_id="user-a", tenant_id="tenant-a", roles=["user"])
+    task = {
+        "id": "task-news-schema",
+        "name": "curate the latest Jamaica news",
+        "description": "curate the latest Jamaica news",
+        "primaryAgent": "default_native_agent",
+        "verificationContract": {
+            "version": "structured-output.v1",
+            "schema": {"type": "object", "required": ["headline"]},
+        },
+    }
+
+    await task_execution.execute_task_definition(task, user=user)
+    request = captured["request"]
+    assert request.search_retrieval_options is None
+    assert request.metadata["prompt_contract"] == "task-definition.v2"
+    assert "Execute the following saved task definition" in request.messages[0]["content"]
+    assert "structured_content" in request.messages[0]["content"]

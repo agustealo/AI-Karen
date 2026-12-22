@@ -703,6 +703,14 @@ def parse_plugin_inspection_request(query: str) -> Optional[PluginInspectionRequ
         if match is None:
             continue
         action = match.group("action").casefold()
+        if action in {
+            "enable", "disable", "activate", "deactivate",
+            "install", "uninstall", "remove", "update", "upgrade",
+        } and not re.search(r"\b(?:plugins?|integrations?)\b", raw, re.IGNORECASE):
+            # "Update about the latest news ..." is public search prose, not
+            # an explicit plugin lifecycle command. Lifecycle changes must name
+            # a plugin or integration noun explicitly.
+            return None
         target = match.group("target").strip(" .?!")
         # A bounded, explicitly named plugin is mandatory. Compound provider
         # actions are not silently reduced to catalog inspection.
@@ -1241,6 +1249,19 @@ def parse_standalone_task_proposal_request(query: Any) -> Optional[Dict[str, str
     ):
         return None
     return {"purpose": purpose, "primary_agent": fields["agent"], "acceptance_criteria": criteria}
+
+
+def purpose_requires_live_search(text: str) -> bool:
+    """Whether a task objective names public, time-sensitive information.
+
+    Owned here because it is a routing property, not an authorization grant.
+    Callers still pass typed retrieval options through the canonical runtime.
+    """
+    return bool(re.search(
+        r"\b(?:news|headlines|curat|current\s+events|briefing|latest)\b",
+        str(text or ""),
+        re.IGNORECASE,
+    ))
 
 
 def resolve_capability_decision(
