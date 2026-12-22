@@ -26,10 +26,15 @@ def test_anonymous_snippet_does_not_look_cited():
 def test_weather_without_page_link_still_reports_live_measurement():
     executor = object.__new__(DirectCapabilityExecutor)
     text = executor._render("search.weather", "weather Detroit", {
-        "results": [{"snippet": "Detroit is 61°F with light rain."}]
+        "extractedData": {
+            "city": "Detroit",
+            "temperature": "61°F",
+            "conditions": "light rain",
+        }
     })
-    assert "61°F" in text
-    assert "source URL unavailable" in text
+    assert "city: Detroit" in text
+    assert "temperature: 61°F" in text
+    assert "conditions: light rain" in text
 
 
 def test_evidence_rendering_uses_actual_line_breaks():
@@ -45,13 +50,13 @@ def test_evidence_rendering_uses_actual_line_breaks():
     assert r"\nSource:" not in text
 
 
-def test_weather_measurement_has_real_paragraph_breaks():
+def test_generic_search_excerpt_cannot_pose_as_weather_measurement():
     executor = object.__new__(DirectCapabilityExecutor)
     text = executor._render("search.weather", "Detroit weather", {
-        "results": [{"snippet": "61 F and rain"}]
+        "sources": [{"snippet": "61 F and rain", "url": "https://example.org/blog"}]
     })
-    assert "unavailable):\n\n61 F" in text
-    assert r"\n\n" not in text
+    assert text == "Live weather measurements are unavailable from the configured providers."
+    assert "61 F" not in text
 
 
 def test_news_excerpts_preserve_headline_and_provider_publication_time():

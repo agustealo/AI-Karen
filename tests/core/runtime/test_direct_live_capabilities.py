@@ -1798,7 +1798,9 @@ def test_live_search_never_accepts_evidence_free_success(payload: dict) -> None:
 def test_live_search_requires_renderable_attributed_passage() -> None:
     payload = {
         "status": "success",
-        "results": [
+        # Canonical acquisition records own response provenance; ranked result
+        # rows are derived and must not create source records on their own.
+        "sources": [
             {
                 "url": "https://example.org/verified-report",
                 "snippet": "A retrieved report with its publication source.",
@@ -1940,7 +1942,7 @@ async def test_colloquial_news_request_executes_authorized_search_without_model(
     tool_service = SimpleNamespace(
         execute_tool=AsyncMock(return_value=SimpleNamespace(
             success=True,
-            result={"status": "success", "results": [{
+            result={"status": "success", "sources": [{
                 "url": "https://example.org/news/1",
                 "title": "Detroit civic update",
                 "published_at": "2026-10-16",

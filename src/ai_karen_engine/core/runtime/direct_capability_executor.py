@@ -3606,7 +3606,9 @@ class DirectCapabilityExecutor:
                 else "Live weather measurements are unavailable from the configured providers."
             )
 
-        if intent in {"search.weather", "search.general"}:
+        if intent == "search.general":
+            # Weather is observation-only above; generic search excerpts must
+            # never be rendered as a current measurement.
             extracted = payload.get("extractedData")
             if isinstance(extracted, dict) and extracted:
                 compact = ", ".join(
@@ -3646,23 +3648,7 @@ class DirectCapabilityExecutor:
                 details.extend((excerpt, f"Source: {source_url}"))
                 passages.append("\n".join(details))
             if passages:
-                prefix = (
-                    "Live weather evidence (retrieved excerpts, not a generated forecast):"
-                    if intent == "search.weather"
-                    else "Retrieved evidence (not a synthesized answer):"
-                )
-                return prefix + "\n\n" + "\n\n".join(passages)
-
-            # Weather tool measurements can be useful even when the provider
-            # supplies no page URL; do not discard legitimate weather data.
-            if intent == "search.weather":
-                measurements = [
-                    str(item.get("snippet") or item.get("content") or "").strip()[:400]
-                    for item in results[:3]
-                    if item.get("snippet") or item.get("content")
-                ]
-                if measurements:
-                    return "Weather information returned by the live capability (source URL unavailable):\n\n" + "\n\n".join(measurements)
+                return "Retrieved evidence (not a synthesized answer):" + "\n\n" + "\n\n".join(passages)
 
             summary = str(payload.get("summary") or "").strip()
             if summary:
