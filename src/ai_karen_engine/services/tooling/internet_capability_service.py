@@ -793,9 +793,12 @@ class InternetCapabilityService:
         is_research = effective_mode == "deep_research"
         hits = research_hits if research_hits is not None else []
         preserve_for_crawl = 0
-        if is_research and execution_meter is not None:
-            # Scheduling constraint, not a new grant: keep up to two page
-            # requests available while allowing at least one discovery call.
+        if execution_meter is not None:
+            # Scheduling constraint, not a new grant: every search mode must
+            # leave page-acquisition capacity. Provider aggregation can spend
+            # one external request per failed candidate before any crawl runs;
+            # without this reservation a churning provider list consumed the
+            # whole meter and the search ended as an unavailable capability.
             remaining = max(0, execution_meter.budget.max_external_requests - execution_meter.external_requests)
             preserve_for_crawl = min(2, max_urls, max(0, remaining - 1))
 
@@ -806,13 +809,16 @@ class InternetCapabilityService:
         planned_queries = list(queries)[:query_limit]
         for index, search_query in enumerate(planned_queries):
             scheduling_constraint: Dict[str, int] = {}
-            if is_research and execution_meter is not None:
+            if execution_meter is not None:
                 remaining = execution_meter.budget.max_external_requests - execution_meter.external_requests
                 available = remaining - preserve_for_crawl
                 if execution_meter.exhausted or available <= 0:
                     break
-                # Give distinct planned angles an opportunity before one
-                # query monopolizes discovery through provider aggregation.
+                # Give distinct planned angles (and, for general search, the
+                # single discovery call) an opportunity before one query
+                # monopolizes discovery through provider aggregation. The
+                # client still enforces the preserved floor before each
+                # outbound discovery transport.
                 share = max(1, available // (len(planned_queries) - index))
                 scheduling_constraint["preserve_external_requests"] = remaining - share
             query_hits: List[str] = []

@@ -67,7 +67,10 @@ def _synthesis_inputs(*, model_text, budget=True):
     )
     request = SimpleNamespace(
         messages=[{"role": "user", "content": "Jamaica history"}],
-        context=SimpleNamespace(correlation_id="test", request_id="request"),
+        context=SimpleNamespace(
+            correlation_id="test", request_id="request",
+            user_id="user", tenant_id="tenant", session_id="session",
+        ),
         preferred_provider=None, preferred_model=None, max_tokens=None, temperature=0.2,
     )
     decision = SimpleNamespace(
@@ -76,7 +79,8 @@ def _synthesis_inputs(*, model_text, budget=True):
     )
     plan = SimpleNamespace(
         allowed_tools={"internet_search"}, allowed_plugins=set(),
-        budget=ExecutionBudget(max_duration_ms=20000),
+        policy_decision_id="policy",
+        budget=ExecutionBudget(max_duration_ms=20000, max_model_calls=2),
     )
     source, passage = _ranked_receipt("Jamaica became independent in 1962.")
     retrieved = SimpleNamespace(
@@ -109,6 +113,16 @@ async def test_fetched_source_can_generate_cited_model_answer():
     }
     gateway.generate.assert_awaited_once()
     task = gateway.generate.await_args.args[0]
+    from ai_karen_engine.core.model_runtime.governed_model_admission import (
+        GovernedToolModelAdmission,
+    )
+
+    # Grounded synthesis carries the same governed admission as chat; without
+    # it an explicitly selected provider is rejected and silently downgraded.
+    assert isinstance(task.execution_admission, GovernedToolModelAdmission)
+    assert task.execution_admission.plan is plan
+    assert task.execution_admission.meter is meter
+    assert task.execution_admission.policy_decision_id == "policy"
     assert task.timeout_ms == plan.budget.max_duration_ms == 20000
     assert task.timeout_ms != decision.time_budget_ms
     assert await task.remaining_execution_ms() == 15000.0

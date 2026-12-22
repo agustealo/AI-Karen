@@ -7023,13 +7023,33 @@ class ChatRuntime:
                 observation_config.observation_synthesis_timeout_ms)
             if observation_config is not None else plan.budget.max_duration_ms
         )
+        # Grounded synthesis is an ordinary governed model call and must carry
+        # the same RuntimePolicy/meter admission as chat generation. Without
+        # this binding an explicitly selected external provider (for example
+        # the Hermes proxy) is rejected by transport admission and silently
+        # falls back to the local default model.
+        from ai_karen_engine.core.model_runtime.governed_model_admission import (
+            GovernedToolModelAdmission,
+        )
+
+        context = request.context
+        admission = GovernedToolModelAdmission(
+            plan=plan, meter=meter, user_id=context.user_id,
+            tenant_id=context.tenant_id, session_id=context.session_id,
+            policy_decision_id=plan.policy_decision_id,
+            request_id=context.request_id or "",
+            correlation_id=context.correlation_id,
+            authenticated_context=context,
+        )
         task = ExpressionTask(
             task_id=f"grounded_search_{request.context.correlation_id}",
             kind="chat", messages=ResponsePromptBuilder().build_messages(contract),
-            response_mode="text", required_capabilities=list(decision.required_capabilities),
+            response_mode="text",
+            required_capabilities=list(decision.required_capabilities),
             forbidden_capabilities=list(decision.forbidden_capabilities),
             preferred_provider=request.preferred_provider,
             preferred_model=request.preferred_model,
+            execution_admission=admission,
             max_tokens=max_output_tokens,
             temperature=request.temperature, timeout_ms=generation_timeout_ms,
             correlation_id=request.context.correlation_id,
