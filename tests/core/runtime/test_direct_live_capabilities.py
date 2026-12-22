@@ -856,7 +856,9 @@ async def test_general_search_discovery_preserves_crawl_budget() -> None:
     )
 
     assert seen, "discovery must run within the issued meter"
-    assert seen[0].get("preserve_external_requests") == 2
+    # Preserve one external request per planned page (bounded by max_urls)
+    # while still allowing one discovery transport.
+    assert seen[0].get("preserve_external_requests") == 3
 
 
 def test_live_intent_patterns_reject_conceptual_suffixes_and_clock_complexity() -> None:

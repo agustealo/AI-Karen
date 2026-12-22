@@ -270,7 +270,7 @@
     },
     "searxng": {
       "enabled": true,
-      "priority": 95
+      "priority": 120
     },
     "brave_search": {
       "enabled": false,
