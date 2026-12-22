@@ -44,7 +44,7 @@ class MeterDouble:
 
 def request():
     return SimpleNamespace(
-        context=SimpleNamespace(user_id="owner", tenant_id="tenant-a", correlation_id="test", request_id="req-test"),
+        context=SimpleNamespace(user_id="owner", tenant_id="tenant-a", session_id="session-1", correlation_id="test", request_id="req-test"),
         messages=[{"role": "user", "content": "What does this source establish?"}],
         preferred_provider=None, preferred_model=None, temperature=0.2,
     )
@@ -146,6 +146,7 @@ async def test_scoped_evidence_is_composed_via_gateway_with_model_receipt(monkey
             return 256
 
     plan = SimpleNamespace(
+        policy_decision_id="decision-1",
         allowed_plugins=["intelligent-search"], required_capabilities=[],
         forbidden_capabilities=[], budget=ExecutionBudget(max_duration_ms=8000),
     )
@@ -201,6 +202,7 @@ async def test_validation_rejection_does_not_emit_grounded_model_receipt(monkeyp
             forbidden_capabilities=[], time_budget_ms=10000,
         ),
         SimpleNamespace(
+            policy_decision_id="decision-1",
             allowed_plugins=["intelligent-search"],
             budget=ExecutionBudget(max_duration_ms=8000),
         ),
