@@ -587,6 +587,7 @@ class CortexExecutionDecider:
             topology=topology,
             intent=analysis.get("intent", "general_assist"),
             intent_confidence=float(analysis.get("intent_confidence", 0.0)),
+            recurring_briefing=analysis.get("recurring_briefing") if analysis.get("intent") == "automation.create" else None,
             risk_level=risk_level,
             reasoning_depth=reasoning_depth,
             reasoning_modes=reasoning_modes,
@@ -770,6 +771,7 @@ class CortexExecutionDecider:
                     else confidence
                 ),
                 "direct_capability": direct_capability,
+                "recurring_briefing": capability_decision.recurring_briefing if direct_capability else None,
                 "task_complexity": getattr(analysis, "task_complexity", "simple"),
                 "topics": list(getattr(analysis, "topics", []) or []),
                 "memory_relevance": getattr(analysis, "memory_relevance", 0.0),
@@ -846,6 +848,7 @@ class CortexExecutionDecider:
                     capability_decision.confidence
                 )
                 fallback["direct_capability"] = True
+                fallback["recurring_briefing"] = capability_decision.recurring_briefing
             if self._personal_recall_query(text):
                 fallback["intent"] = "memory.recall"
                 fallback["intent_confidence"] = 0.0

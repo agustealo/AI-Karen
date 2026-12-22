@@ -8,6 +8,14 @@ from types import MappingProxyType
 from typing import Any, Dict, List, Optional
 
 
+@dataclass(frozen=True, slots=True)
+class RecurringBriefingRequest:
+    """Inert interpretation of a requested recurring deliverable."""
+
+    purpose: str
+    frequency: str = "daily"
+
+
 GENERATED_TEXT_ARTIFACT_CAPABILITY = "artifact.text.create"
 
 

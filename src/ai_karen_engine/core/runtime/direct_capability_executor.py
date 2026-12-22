@@ -20,7 +20,6 @@ from ai_karen_engine.core.cortex.routing_intents import (
     parse_plugin_inspection_request,
     parse_research_handoff_question,
     parse_standalone_task_proposal_request,
-    parse_recurring_briefing_request,
 )
 from ai_karen_engine.core.runtime.automation_receipt_contract import (
     validate_automation_proposal,
@@ -702,6 +701,7 @@ class DirectCapabilityExecutor:
         request: ChatExecutionRequest,
         plan: AuthorizedExecutionPlan,
         meter: ExecutionBudgetMeter,
+        decision: ExecutionDecision,
     ) -> DirectCapabilityResult:
         """Create an authorized daily IANA-local schedule, not a UTC-offset guess.
 
@@ -789,7 +789,7 @@ class DirectCapabilityExecutor:
         )
         is_natural_or_plural_style = False
         prefix_frequency = ""
-        briefing_request = parse_recurring_briefing_request(original)
+        briefing_request = getattr(decision, "recurring_briefing", None)
         if briefing_request is not None:
             is_natural_or_plural_style = True
             prefix_frequency = briefing_request.frequency
@@ -2536,7 +2536,7 @@ class DirectCapabilityExecutor:
             return await self._execute_timer(request, plan, meter)
 
         if decision.intent == "automation.create":
-            return await self._execute_automation_create(request, plan, meter)
+            return await self._execute_automation_create(request, plan, meter, decision)
 
         if decision.intent == "artifact.code.read":
             from ai_karen_engine.core.cortex.routing_intents import (
