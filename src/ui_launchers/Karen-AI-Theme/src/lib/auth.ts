@@ -70,7 +70,7 @@ export interface AuthResponse {
 
 class AuthService {
   private readonly SAME_ORIGIN_API_BASE_URL = '';
-  private readonly DIRECT_BROWSER_BACKEND_PORT = '8010';
+  private readonly DIRECT_BROWSER_BACKEND_PORT = '8080';
   private readonly SESSION_COOKIE_NAME = 'kari_session';
   private readonly LEGACY_ACCESS_COOKIE_NAME = 'access_token';
   private readonly LEGACY_REFRESH_COOKIE_NAME = 'refresh_token';

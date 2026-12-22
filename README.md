@@ -190,7 +190,7 @@ docker compose ps
 The default web application is available at:
 
 ```text
-http://localhost:8010
+http://localhost:8080
 ```
 
 The API is available at:
@@ -214,7 +214,7 @@ On a fresh installation, first-run should report that setup is required.
 Open:
 
 ```text
-http://localhost:8010
+http://localhost:8080
 ```
 
 and complete the first-run owner flow.
@@ -436,7 +436,7 @@ AI-Karen/
 
 | Service | Address |
 |---|---|
-| Web UI | http://localhost:8010 |
+| Web UI | http://localhost:8080 |
 | API | http://localhost:8000 |
 | OpenAPI | http://localhost:8000/docs |
 | Metrics | http://localhost:8000/metrics |
@@ -499,7 +499,7 @@ KAREN_SHOWCASE_ACCOUNT_KIND=sanitized-demo \
 KAREN_SHOWCASE_EMAIL='<sanitized-demo-email>' \
 KAREN_SHOWCASE_PASSWORD='<sanitized-demo-password>' \
 KAREN_SHOWCASE_TARGET_REVISION='<full-40-character-deployed-sha>' \
-KAREN_SHOWCASE_BASE_URL='http://localhost:8010' \
+KAREN_SHOWCASE_BASE_URL='http://localhost:8080' \
 npm run showcase:capture
 ```
 

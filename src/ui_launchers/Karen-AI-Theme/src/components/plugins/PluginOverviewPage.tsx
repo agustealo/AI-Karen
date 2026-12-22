@@ -674,10 +674,16 @@ function PluginHealthCard({
         }
       } catch (error) {
         setOperationError(getErrorMessage(error));
-        setOperationOverride({
-          uiInstallStatus: 'error',
-          backendStatusDetail: 'broken',
-        });
+        // A failed request is not evidence about the backend's execution
+        // state or the UI package. Only an explicit UI package operation may
+        // revise the installation badge; backend state stays server-derived.
+        if (
+          operation === 'install-ui' ||
+          operation === 'remove-ui' ||
+          operation === 'restore-ui'
+        ) {
+          setOperationOverride({ uiInstallStatus: 'error' });
+        }
       } finally {
         setOperationInProgress(null);
       }

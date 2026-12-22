@@ -1,6 +1,6 @@
 import { defineConfig, devices } from "@playwright/test";
 
-const baseURL = process.env.KAREN_SHOWCASE_BASE_URL || "http://localhost:8010";
+const baseURL = process.env.KAREN_SHOWCASE_BASE_URL || "http://localhost:8080";
 
 export default defineConfig({
   testDir: "./showcase",

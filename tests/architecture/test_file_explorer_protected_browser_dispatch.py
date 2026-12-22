@@ -314,7 +314,7 @@ def test_explorer_provenance_rejects_foreign_database_and_web_binding():
             "com.docker.compose.service": "web",
         }},
         "NetworkSettings": {"Ports": {
-            "8010/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8010"}],
+            "8010/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8080"}],
         }},
     }
     web_env = ["KAREN_BACKEND_URL=http://api:8000"]
@@ -381,7 +381,7 @@ def test_explorer_runner_refuses_unsafe_admission_before_any_browser_execution(t
     local = {
         **env,
         "RUN_FILE_EXPLORER_LOCAL": "1",
-        "KAREN_BASE_URL": "http://127.0.0.1:8010",
+        "KAREN_BASE_URL": "http://127.0.0.1:8080",
         "KAREN_LOCAL_CHAT_ACCEPTANCE": "1",
         "KAREN_SANITIZED_ACCOUNT": "true",
     }

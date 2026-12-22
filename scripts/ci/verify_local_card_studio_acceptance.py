@@ -30,8 +30,8 @@ def loopback_origin(raw: str) -> str:
     parsed = urlsplit(raw)
     if (parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"}
             or parsed.username or parsed.password or parsed.path not in {"", "/"}
-            or parsed.query or parsed.fragment or parsed.port not in {8010, None}):
-        raise GuardError("Card Studio local acceptance requires loopback http://127.0.0.1:8010")
+            or parsed.query or parsed.fragment or parsed.port not in {8080, None}):
+        raise GuardError("Card Studio local acceptance requires loopback http://127.0.0.1:8080")
     return parsed.scheme + "://" + parsed.netloc
 
 
@@ -287,7 +287,7 @@ def verify_explorer_runtime(
         ports = container.get("NetworkSettings", {}).get("Ports", {})
         if (
             values.get("KAREN_BACKEND_URL") != "http://api:8000"
-            or ports.get("8010/tcp") != [{"HostIp": "127.0.0.1", "HostPort": "8010"}]
+            or ports.get("8010/tcp") != [{"HostIp": "127.0.0.1", "HostPort": "8080"}]
         ):
             raise GuardError("Web ingress is not bound to the approved loopback stack")
         return
@@ -446,7 +446,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--sha", required=True)
     parser.add_argument("--project", required=True)
-    parser.add_argument("--base-url", default="http://127.0.0.1:8010")
+    parser.add_argument("--base-url", default="http://127.0.0.1:8080")
     parser.add_argument("--env-file", required=True)
     parser.add_argument("--evidence", required=True)
     mode = parser.add_mutually_exclusive_group()
@@ -476,7 +476,7 @@ def main() -> int:
 
         database = None
         if artifact_local:
-            if origin != "http://127.0.0.1:8010" or args.project != "kcard-" + args.sha[:12]:
+            if origin != "http://127.0.0.1:8080" or args.project != "kcard-" + args.sha[:12]:
                 raise GuardError("Explorer requires the dedicated exact-revision local stack")
             require_local_docker()
             database = "kcard_" + args.sha[:12]

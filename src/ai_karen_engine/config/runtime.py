@@ -153,6 +153,8 @@ class ServiceEndpoints:
     huggingface_base_url: str = "https://api-inference.huggingface.co"
     cors_origins: List[str] = field(
         default_factory=lambda: [
+            "http://localhost:8080",
+            "http://127.0.0.1:8080",
             "http://localhost:8010",
             "http://127.0.0.1:8010",
             "http://localhost:8020",

@@ -113,7 +113,7 @@ values = {
     'EXTENSION_SECRET_KEY': secret(),
     'EXTENSION_API_KEY': secret(),
     'GRAFANA_ADMIN_PASSWORD': secret(),
-    'KARI_CORS_ORIGINS': 'http://127.0.0.1:8010,http://localhost:8010',
+    'KARI_CORS_ORIGINS': 'http://127.0.0.1:8080,http://localhost:8080',
     'WEB_PUBLIC_SCHEME': 'http',
     'DATABASE_PASSWORD': password,
     'DB_PASSWORD': password,
@@ -211,7 +211,7 @@ echo 'built_sha='"$ACTUAL_SHA" >"$OUT/deployment.txt"
 "${COMPOSE[@]}" up -d redis api web
 
 python3 scripts/ci/verify_local_card_studio_acceptance.py \
-  --sha "$ACTUAL_SHA" --project "$PROJECT" --base-url "${KAREN_BASE_URL:-http://127.0.0.1:8010}" \
+  --sha "$ACTUAL_SHA" --project "$PROJECT" --base-url "${KAREN_BASE_URL:-http://127.0.0.1:8080}" \
   --env-file "$ENV_FILE" --evidence "$OUT/evidence.json"
 
 printf 'KCARD_LOCAL_DEPLOYMENT_READY\nPROJECT=%s\nSUPABASE_DATABASE=%s\nEVIDENCE=%s\n' "$PROJECT" "$DB_NAME" "$OUT/evidence.json"

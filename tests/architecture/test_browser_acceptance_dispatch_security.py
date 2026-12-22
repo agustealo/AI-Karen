@@ -229,9 +229,9 @@ def test_copilotkit_main_only_browser_dispatch_is_exact_revision_attested() -> N
     assert 'if (localSpecialistMode || generatedDocumentAcceptance || taskContinuityAcceptance || standaloneTaskAcceptance) {' in consumer_source
     assert 'process.env.KAREN_GENERATED_DOCUMENT_APPROVED !== "true"' in consumer_source
     assert 'process.env.VERCEL_AUTOMATION_BYPASS_SECRET !== undefined' in consumer_source
-    assert 'approvedUrl !== "http://127.0.0.1:8010"' in consumer_source
+    assert 'approvedUrl !== "http://127.0.0.1:8080"' in consumer_source
     assert 'const localSpecialistMode = ordinarySpecialistAcceptance && localMode && !releaseMode &&' in consumer_source
-    assert 'approvedUrl === "http://127.0.0.1:8010"' in consumer_source
+    assert 'approvedUrl === "http://127.0.0.1:8080"' in consumer_source
     assert 'expect(body).toEqual({ status: "ok", revision: expectedRevision });' in consumer_source
     assert 'target.protocol !== "https:" || target.port !== ""' in consumer_source
     assert '/^[0-9a-f]{40}$/i.test(expectedRevision)' in consumer_source
@@ -754,7 +754,7 @@ def test_ordinary_specialist_runner_rejects_unapproved_modes_before_browser(tmp_
         "KAREN_CHAT_BOOT_ACCEPTANCE": None,
         "KAREN_LOCAL_CHAT_ACCEPTANCE": "1",
         "KAREN_SANITIZED_ACCOUNT": "true",
-        "KAREN_BASE_URL": "http://127.0.0.1:8010",
+        "KAREN_BASE_URL": "http://127.0.0.1:8080",
         "KAREN_CHAT_BOOT_REVISION": revision,
     }
     for changes in (
@@ -762,8 +762,8 @@ def test_ordinary_specialist_runner_rejects_unapproved_modes_before_browser(tmp_
         {"KAREN_CHAT_BOOT_ACCEPTANCE": "1"},
         {"KAREN_SANITIZED_ACCOUNT": "false"},
         {"KAREN_BASE_URL": "https://example.invalid"},
-        {"KAREN_BASE_URL": "http://localhost:8010"},
-        {"KAREN_BASE_URL": "http://127.0.0.1:8010/path"},
+        {"KAREN_BASE_URL": "http://localhost:8080"},
+        {"KAREN_BASE_URL": "http://127.0.0.1:8080/path"},
         {"KAREN_E2E_AUTH_STATE": "/test-only.json"},
         {"KAREN_CHAT_BOOT_REVISION": "b" * 40},
         {"VERCEL_AUTOMATION_BYPASS_SECRET": ""},

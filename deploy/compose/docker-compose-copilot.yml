@@ -367,7 +367,7 @@ services:
       NEXT_PUBLIC_COPILOT_ENABLED: "true"
       NEXT_PUBLIC_COPILOT_VERSION: "1.0.0"
     ports:
-      - "8010:8010"
+      - "8080:8010"
     volumes:
       - ./ui_launchers/KAREN-Theme-LTE:/app
       - ./.env.local:/app/.env.local:ro

@@ -14,7 +14,7 @@ import { INBOX_PATH, readPage, readReceipt, type InboxEntry, type InboxFilter, t
  *
  * Required:
  *   KAREN_COMMS_VISUAL_ACCEPTANCE=true
- *   KAREN_BASE_URL=http://127.0.0.1:8010  (local) or approved HTTPS origin
+ *   KAREN_BASE_URL=http://127.0.0.1:8080  (local) or approved HTTPS origin
  *   KAREN_UX_EMAIL / KAREN_UX_PASSWORD for a sanitized test principal
  *   KAREN_LOCAL_CHAT_ACCEPTANCE=1 for local loopback credential authorization
  *
