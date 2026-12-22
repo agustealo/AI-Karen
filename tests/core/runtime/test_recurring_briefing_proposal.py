@@ -26,12 +26,15 @@ async def _briefing_decision(request):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("query", [
-    "I want a daily update about the latest news in Jamaica",
-    "I want a daily update about the latest news in Jamaica at 07:00 in UTC using agent researcher",
+@pytest.mark.parametrize("query,resolved_context,expected_zone", [
+    ("I want a daily update about the latest news in Jamaica",
+     {"timezone": "America/New_York"}, "America/New_York"),
+    ("I want a daily update about the latest news in Jamaica at 07:00 in UTC using agent researcher",
+     None, "UTC"),
 ])
-async def test_daily_briefing_stages_proposal_without_scheduling(monkeypatch, query):
-    import ai_karen_engine.core.runtime.direct_capability_executor as executor_module
+async def test_daily_briefing_stages_proposal_without_scheduling(
+    monkeypatch, query, resolved_context, expected_zone,
+):
     from ai_karen_engine.services.automation import definitions
 
     async def eligible(*args, **kwargs):
@@ -41,7 +44,6 @@ async def test_daily_briefing_stages_proposal_without_scheduling(monkeypatch, qu
         raise AssertionError("A proposal must not persist an automation")
 
     monkeypatch.setattr(DirectCapabilityExecutor, "_discover_eligible_agents", staticmethod(eligible))
-    monkeypatch.setattr(executor_module, "_propose_iana_timezone", lambda *args: "America/New_York")
     monkeypatch.setattr(definitions, "get_automation_definition_service", forbidden)
     user_id, tenant_id = str(uuid4()), str(uuid4())
     context = ChatExecutionContext(
@@ -59,12 +61,52 @@ async def test_daily_briefing_stages_proposal_without_scheduling(monkeypatch, qu
     result = await DirectCapabilityExecutor().execute(
         request=request, decision=await _briefing_decision(request),
         plan=SimpleNamespace(allowed_capabilities=["automation.create"]), meter=Meter(),
+        resolved_context=resolved_context,
     )
     assert result.success
     assert result.payload["status"] == "awaiting_confirmation"
     assert result.payload["automation_created"] is False
     assert result.payload["automation_proposal"]["objective"] == "Update about the latest news in Jamaica"
+    assert result.payload["automation_proposal"]["timezone_id"] == expected_zone
     assert result.payload["automation_proposal"]["persisted"] is False
+
+
+@pytest.mark.asyncio
+async def test_briefing_without_any_timezone_asks_instead_of_scheduling(monkeypatch):
+    """No request zone and no declared preference: ask, never schedule."""
+    from ai_karen_engine.services.automation import definitions
+
+    async def eligible(*args, **kwargs):
+        return ["researcher"]
+
+    def forbidden():
+        raise AssertionError("A proposal must not persist an automation")
+
+    monkeypatch.setattr(DirectCapabilityExecutor, "_discover_eligible_agents", staticmethod(eligible))
+    monkeypatch.setattr(definitions, "get_automation_definition_service", forbidden)
+    user_id, tenant_id = str(uuid4()), str(uuid4())
+    context = ChatExecutionContext(
+        user_id=user_id, tenant_id=tenant_id, session_id="briefing-session",
+        request_id="briefing-request", correlation_id="briefing-correlation",
+        conversation_id="briefing-conversation",
+        authenticated_user=UserData(user_id=user_id, tenant_id=tenant_id),
+    )
+    request = ChatExecutionRequest(
+        messages=[{"role": "user", "content": "I want a daily update about the latest news in Jamaica"}],
+        context=context,
+    )
+
+    class Meter:
+        async def consume_tool_call(self):
+            return True
+
+    result = await DirectCapabilityExecutor().execute(
+        request=request, decision=await _briefing_decision(request),
+        plan=SimpleNamespace(allowed_capabilities=["automation.create"]), meter=Meter(),
+    )
+    assert not result.success
+    assert result.payload.get("automation_created") is not True
+    assert "timezone" in result.text.casefold()
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("suffix", [

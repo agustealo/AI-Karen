@@ -702,6 +702,7 @@ class DirectCapabilityExecutor:
         plan: AuthorizedExecutionPlan,
         meter: ExecutionBudgetMeter,
         decision: ExecutionDecision,
+        resolved_context: Optional[Dict[str, Any]] = None,
     ) -> DirectCapabilityResult:
         """Create an authorized daily IANA-local schedule, not a UTC-offset guess.
 
@@ -958,6 +959,17 @@ class DirectCapabilityExecutor:
                 discovered_agents = eligible_agents or await self._discover_eligible_agents(limit=10)
                 proposed_agent = agent or _select_proposed_agent(purpose, discovered_agents) or ""
                 proposed_timezone = timezone_id or _propose_iana_timezone(detail, purpose, request) or ""
+                if not proposed_timezone and briefing_request is not None:
+                    # The utterance carries no zone; use only the canonical
+                    # resolution ChatRuntime already computed (request
+                    # metadata or the owner's consented profile preference).
+                    proposed_timezone = (
+                        _valid_iana_timezone(
+                            resolved_context.get("timezone")
+                            if isinstance(resolved_context, Mapping) else None
+                        )
+                        or ""
+                    )
                 if briefing_request is not None:
                     if agent and agent not in discovered_agents:
                         return unavailable(
@@ -2536,7 +2548,9 @@ class DirectCapabilityExecutor:
             return await self._execute_timer(request, plan, meter)
 
         if decision.intent == "automation.create":
-            return await self._execute_automation_create(request, plan, meter, decision)
+            return await self._execute_automation_create(
+                request, plan, meter, decision, resolved_context
+            )
 
         if decision.intent == "artifact.code.read":
             from ai_karen_engine.core.cortex.routing_intents import (

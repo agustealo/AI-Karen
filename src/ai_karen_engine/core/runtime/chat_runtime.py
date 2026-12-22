@@ -1364,7 +1364,12 @@ class ChatRuntime:
                     attribute="current_location",
                 ) if decision.intent == "search.weather" else None
                 resolved_timezone = None
-                if decision.intent in {"time.current", "planner.read"}:
+                if decision.intent in {"time.current", "planner.read", "automation.create"}:
+                    # A recurring proposal needs the same consented timezone
+                    # resolution as planner reads: explicit request metadata,
+                    # then the profile owner's declared preference. Without it
+                    # the executor cannot stage a governed proposal and would
+                    # ask the user for fields they already declared.
                     resolved_timezone = (
                         RuntimeEvidenceResolver.authorized_semantic_value(
                             decision.cognitive_context,
