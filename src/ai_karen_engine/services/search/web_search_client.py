@@ -45,6 +45,24 @@ def normalize_search_time_range(value: Optional[str]) -> Optional[str]:
     raise ValueError("Unsupported search time range; choose day, week, month or year.")
 
 
+def normalize_result_url(value: object) -> Optional[str]:
+    """Return an absolute http(s) URL or None for unusable engine links.
+
+    Search engines occasionally emit relative redirect wrappers (for example
+    Brave's ``/go/v1/<token>`` links). They are not fetchable sources, so they
+    must be rejected at the provider boundary rather than downstream.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if text.startswith("//"):
+        text = f"https:{text}"
+    parsed = urlsplit(text)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    return text
+
+
 def reported_publication_date(
     value: object, *, now: Optional[datetime] = None,
 ) -> tuple[Optional[str], Optional[datetime]]:
@@ -493,6 +511,16 @@ class WebSearchClient:
         instances = config.get("instances") or []
         last_error = "All instances failed"
 
+        # SearXNG can surface engine result links verbatim. Some engines wrap
+        # every hit in an unresolvable relative redirect (for example Brave's
+        # "/go/v1/<token>" links, which SearXNG itself does not serve). Those
+        # URLs must never reach source admission: an empty-host URL would be
+        # dropped later, silently turning a provider response into "no
+        # results" and hiding the real cause.
+        engines = config.get("engines")
+        if isinstance(engines, str):
+            engines = [part.strip() for part in engines.split(",") if part.strip()]
+
         for instance_url in instances[:4]:
             if deadline and time.monotonic() >= deadline:
                 break
@@ -506,6 +534,8 @@ class WebSearchClient:
                     return SearchResponse(query=query, results=[], provider="searxng",
                                           error="Unsupported search category.")
                 params = {"q": query, "format": "json", "safesearch": 1, "categories": category}
+                if engines:
+                    params["engines"] = ",".join(str(engine) for engine in engines)
                 if time_range:
                     time_map = {"d": "day", "w": "week", "m": "month", "y": "year"}
                     params["time_range"] = time_map[normalize_search_time_range(time_range)]
@@ -519,11 +549,16 @@ class WebSearchClient:
 
                     data = await response.json()
                     results = []
+                    rejected_urls = 0
                     for item in data.get("results", [])[:max_results]:
+                        result_url = normalize_result_url(item.get("url"))
+                        if result_url is None:
+                            rejected_urls += 1
+                            continue
                         results.append(
                             SearchResult(
                                 title=item.get("title", ""),
-                                url=item.get("url", ""),
+                                url=result_url,
                                 snippet=item.get("content") or "",
                                 content=item.get("content"),
                                 published_date=reported_publication_date(
@@ -541,7 +576,13 @@ class WebSearchClient:
                             provider="searxng",
                         )
 
-                    last_error = f"No results from {instance_url}"
+                    if rejected_urls:
+                        last_error = (
+                            f"searxng: {rejected_urls} result URL(s) from {instance_url} "
+                            "were not absolute http(s) links"
+                        )
+                    else:
+                        last_error = f"No results from {instance_url}"
             except Exception as exc:
                 last_error = f"Error from {instance_url}: {exc}"
                 logger.debug("SearxNG instance %s failed: %s", instance_url, exc)

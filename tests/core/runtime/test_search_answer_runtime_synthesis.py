@@ -51,7 +51,7 @@ def _ranked_receipt(content, *, url="https://example.org/history"):
     return source, passage
 
 
-def _synthesis_inputs(*, model_text, budget=True):
+def _synthesis_inputs(*, model_text, budget=True, retrieved_degraded=False):
     gateway = SimpleNamespace(generate=AsyncMock(return_value=SimpleNamespace(
         text=model_text, provider="local-test", model="fixture-model",
         runtime_engine="fixture-runtime", engine_id="fixture-engine",
@@ -67,7 +67,10 @@ def _synthesis_inputs(*, model_text, budget=True):
     )
     request = SimpleNamespace(
         messages=[{"role": "user", "content": "Jamaica history"}],
-        context=SimpleNamespace(correlation_id="test", request_id="request"),
+        context=SimpleNamespace(
+            correlation_id="test", request_id="request",
+            user_id="user", tenant_id="tenant", session_id="session",
+        ),
         preferred_provider=None, preferred_model=None, max_tokens=None, temperature=0.2,
     )
     decision = SimpleNamespace(
@@ -76,12 +79,13 @@ def _synthesis_inputs(*, model_text, budget=True):
     )
     plan = SimpleNamespace(
         allowed_tools={"internet_search"}, allowed_plugins=set(),
-        budget=ExecutionBudget(max_duration_ms=20000),
+        policy_decision_id="policy",
+        budget=ExecutionBudget(max_duration_ms=20000, max_model_calls=2),
     )
     source, passage = _ranked_receipt("Jamaica became independent in 1962.")
     retrieved = SimpleNamespace(
         success=True,
-        degraded=False,
+        degraded=retrieved_degraded,
         source="tool",
         source_id="internet_search",
         attempts=[{"type": "tool", "id": "internet_search", "status": "success"}],
@@ -109,10 +113,58 @@ async def test_fetched_source_can_generate_cited_model_answer():
     }
     gateway.generate.assert_awaited_once()
     task = gateway.generate.await_args.args[0]
+    from ai_karen_engine.core.model_runtime.governed_model_admission import (
+        GovernedToolModelAdmission,
+    )
+
+    # Grounded synthesis carries the same governed admission as chat; without
+    # it an explicitly selected provider is rejected and silently downgraded.
+    assert isinstance(task.execution_admission, GovernedToolModelAdmission)
+    assert task.execution_admission.plan is plan
+    assert task.execution_admission.meter is meter
+    assert task.execution_admission.policy_decision_id == "policy"
     assert task.timeout_ms == plan.budget.max_duration_ms == 20000
     assert task.timeout_ms != decision.time_budget_ms
     assert await task.remaining_execution_ms() == 15000.0
     meter.remaining_duration_ms.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_partially_degraded_general_search_still_synthesizes_bound_pages():
+    runtime, gateway, meter, request, decision, plan, retrieved = _synthesis_inputs(
+        model_text="Jamaica became independent in 1962 (https://example.org/history).",
+        retrieved_degraded=True,
+    )
+    output = await runtime._synthesize_search_evidence(request, decision, plan, meter, retrieved)
+    assert output is not None
+    answer, metadata = output
+    assert "https://example.org/history" in answer
+    assert metadata["response_source"] == "grounded_search_model"
+    gateway.generate.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_degraded_observation_is_never_synthesized():
+    runtime, gateway, meter, request, decision, plan, retrieved = _synthesis_inputs(
+        model_text="A reading (https://example.org/history).", retrieved_degraded=True,
+    )
+    decision.intent = "search.weather"
+    assert await runtime._synthesize_search_evidence(request, decision, plan, meter, retrieved) is None
+    gateway.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_degraded_general_search_without_fetched_pages_is_not_synthesized():
+    runtime, gateway, meter, request, decision, plan, retrieved = _synthesis_inputs(
+        model_text="A claim (https://example.org/history).", retrieved_degraded=True,
+    )
+    source = retrieved.sources[0]
+    passage = retrieved.payload["results"][0]
+    source["evidence_level"] = "search_snippet"
+    passage["evidence_level"] = "search_snippet"
+    passage["metadata"]["evidence_level"] = "search_snippet"
+    assert await runtime._synthesize_search_evidence(request, decision, plan, meter, retrieved) is None
+    gateway.generate.assert_not_called()
 
 
 @pytest.mark.asyncio

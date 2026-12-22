@@ -200,9 +200,29 @@ class InternetSearchRequest:
             hint for value in raw_doc_types[:5]
             if (hint := retrieval_hint(value, "Documentation")) is not None
         ))
+        search_mode = safe_payload.get("mode")
         crawl_enabled = bool(crawl_policy.get("enabled", safe_payload.get("crawl_enabled", False)))
         raw_pages = crawl_policy.get("max_pages", safe_payload.get("crawl_max_pages"))
         raw_depth = crawl_policy.get("max_depth", safe_payload.get("crawl_max_depth"))
+        # Assistant-facing general search must acquire at least a bounded slice
+        # of the discovered pages: discovery snippets alone can be shown but
+        # never synthesized or cited. Explicit crawl policy still wins.
+        if (
+            str(search_mode) == "general"
+            and not crawl_policy
+            and "crawl_enabled" not in safe_payload
+        ):
+            crawl_enabled = True
+            if raw_pages is None:
+                # One fresh page is enough to ground a chat answer and leaves
+                # the shared external-request budget headroom for discovery
+                # plus an in-page redirect chain. Additional pages remain an
+                # explicit crawl policy.
+                raw_pages = 1
+            if raw_depth is None:
+                # Fetch the discovered result pages themselves. Same-site link
+                # expansion is an explicit crawl policy, not a chat default.
+                raw_depth = 0
         # The authorized external-request budget remains the final limit.
         crawl_pages = max(1, min(int(raw_pages), 25)) if raw_pages is not None else None
         crawl_depth = max(0, min(int(raw_depth), 5)) if raw_depth is not None else (
@@ -612,7 +632,20 @@ class InternetCapabilityService:
             finally:
                 crawl_elapsed_ms = int((time.perf_counter() - crawl_started) * 1000)
 
-            await self._remaining_acquisition_timeout(acquisition_deadline, execution_meter)
+            # The deadline forbids new acquisition work; it does not invalidate
+            # pages that already completed before the deadline. Discarding a
+            # completed crawl would silently downgrade answered search to
+            # discovery snippets even though authorized page evidence exists.
+            try:
+                await self._remaining_acquisition_timeout(acquisition_deadline, execution_meter)
+            except asyncio.TimeoutError:
+                degraded = True
+                warnings.append(
+                    "Internet acquisition deadline elapsed after page collection; "
+                    "completed pages were retained."
+                )
+                if not crawl_results:
+                    raise
 
             if len(crawl_attempts) > len(crawl_results):
                 degraded = True
@@ -793,11 +826,17 @@ class InternetCapabilityService:
         is_research = effective_mode == "deep_research"
         hits = research_hits if research_hits is not None else []
         preserve_for_crawl = 0
-        if is_research and execution_meter is not None:
-            # Scheduling constraint, not a new grant: keep up to two page
-            # requests available while allowing at least one discovery call.
+        if execution_meter is not None:
+            # Scheduling constraint, not a new grant: every search mode must
+            # leave page-acquisition capacity. Provider aggregation can spend
+            # one external request per failed candidate before any crawl runs;
+            # without this reservation a churning provider list consumed the
+            # whole meter and the search ended as an unavailable capability.
             remaining = max(0, execution_meter.budget.max_external_requests - execution_meter.external_requests)
-            preserve_for_crawl = min(2, max_urls, max(0, remaining - 1))
+            preserve_for_crawl = min(
+                max_urls if not is_research else 2,
+                max(0, remaining - 1),
+            )
 
         query_limit = min(self.max_expanded_queries, request.max_subqueries or self.max_expanded_queries)
         if is_research and execution_meter is None:
@@ -806,15 +845,20 @@ class InternetCapabilityService:
         planned_queries = list(queries)[:query_limit]
         for index, search_query in enumerate(planned_queries):
             scheduling_constraint: Dict[str, int] = {}
-            if is_research and execution_meter is not None:
+            if execution_meter is not None:
                 remaining = execution_meter.budget.max_external_requests - execution_meter.external_requests
                 available = remaining - preserve_for_crawl
                 if execution_meter.exhausted or available <= 0:
                     break
-                # Give distinct planned angles an opportunity before one
-                # query monopolizes discovery through provider aggregation.
-                share = max(1, available // (len(planned_queries) - index))
-                scheduling_constraint["preserve_external_requests"] = remaining - share
+                if is_research:
+                    # Give distinct planned angles an opportunity before one
+                    # query monopolizes discovery through provider aggregation.
+                    share = max(1, available // (len(planned_queries) - index))
+                    scheduling_constraint["preserve_external_requests"] = remaining - share
+                else:
+                    # General search needs only one discovery pass; every other
+                    # external request belongs to bounded page acquisition.
+                    scheduling_constraint["preserve_external_requests"] = preserve_for_crawl
             query_hits: List[str] = []
             if is_research:
                 # Append before awaiting: a timed-out/cancelled query is

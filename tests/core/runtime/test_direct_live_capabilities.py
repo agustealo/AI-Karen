@@ -821,6 +821,46 @@ async def test_search_discovery_reports_actual_provider_provenance() -> None:
     assert service._provider_name(["wikipedia", "duckduckgo"]) == "multi_search"
 
 
+@pytest.mark.asyncio
+async def test_general_search_discovery_preserves_crawl_budget() -> None:
+    """Discovery cannot spend the whole external meter before page acquisition."""
+    seen: list[dict] = []
+
+    class FakeSearchClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return None
+
+        async def search(self, **kwargs):
+            seen.append(dict(kwargs))
+            return SimpleNamespace(
+                provider="searxng",
+                results=[SimpleNamespace(url="https://example.org/doc")],
+            )
+
+    from ai_karen_engine.core.runtime.contracts import ExecutionBudget, ExecutionBudgetMeter
+
+    budget = ExecutionBudget(
+        max_duration_ms=30_000, max_model_calls=2, max_tool_calls=4,
+        max_external_requests=5, max_output_tokens=4096,
+    )
+    meter = ExecutionBudgetMeter(budget)
+    meter.start()
+    service = InternetCapabilityService(search_client=FakeSearchClient())
+    request = InternetSearchRequest.from_payload("pgvector", {})
+
+    await service._get_relevant_urls(
+        ["pgvector"], {}, request, 3, execution_meter=meter,
+    )
+
+    assert seen, "discovery must run within the issued meter"
+    # Preserve one external request per planned page (bounded by max_urls)
+    # while still allowing one discovery transport.
+    assert seen[0].get("preserve_external_requests") == 3
+
+
 def test_live_intent_patterns_reject_conceptual_suffixes_and_clock_complexity() -> None:
     prompts = (
         "What's the time complexity of binary search?",

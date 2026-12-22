@@ -252,7 +252,6 @@ async def test_grounded_search_synthesis_receives_authorized_plan(monkeypatch):
     for invalid in (
         {"success": False},
         {"success": 1},
-        {"degraded": True},
         {"source": "manual"},
         {"source": "tool"},
         {"source_id": "not-authorized"},
@@ -268,6 +267,38 @@ async def test_grounded_search_synthesis_receives_authorized_plan(monkeypatch):
         ) is None
         gateway.generate.assert_not_awaited()
         meter.consume_model_call.assert_not_awaited()
+
+    # Partial provider degradation is not disqualifying for general search: the
+    # authorized, individually bounded retrieved sources remain executable. The
+    # relaxation is scoped, so an observation intent stays strict and a
+    # degraded acquisition with no bound evidence never reaches the model.
+    partial = {**vars(retrieved), "degraded": True}
+    gateway.generate.reset_mock()
+    meter.consume_model_call.reset_mock()
+    await runtime._synthesize_search_evidence(
+        request, decision, plan, meter, SimpleNamespace(**partial)
+    )
+    gateway.generate.assert_awaited_once()
+    meter.consume_model_call.assert_awaited_once()
+
+    decision.intent = "search.weather"
+    gateway.generate.reset_mock()
+    meter.consume_model_call.reset_mock()
+    assert await runtime._synthesize_search_evidence(
+        request, decision, plan, meter, SimpleNamespace(**partial)
+    ) is None
+    gateway.generate.assert_not_awaited()
+    meter.consume_model_call.assert_not_awaited()
+    decision.intent = "search.general"
+
+    gateway.generate.reset_mock()
+    meter.consume_model_call.reset_mock()
+    assert await runtime._synthesize_search_evidence(
+        request, decision, plan, meter,
+        SimpleNamespace(**{**partial, "sources": [], "payload": {"status": "ok", "results": []}}),
+    ) is None
+    gateway.generate.assert_not_awaited()
+    meter.consume_model_call.assert_not_awaited()
 
     # A separately admitted tool result is equally valid source evidence.
     plan.allowed_tools = ["search.tool"]

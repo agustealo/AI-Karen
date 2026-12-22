@@ -6826,7 +6826,15 @@ class ChatRuntime:
         }
         authorized_source = (
             getattr(retrieved, "success", False) is True
-            and getattr(retrieved, "degraded", True) is False
+            # A partially degraded acquisition (for example one crawl attempt
+            # among several failed) still carries valid, individually bounded
+            # fetched-page evidence. General search may synthesize over that
+            # authorized subset and disclose gaps; observations stay strict
+            # because their readings are not independently revalidated.
+            and (
+                getattr(retrieved, "degraded", True) is False
+                or decision.intent == "search.general"
+            )
             and source_kind in eligible
             and isinstance(source_id, str)
             and source_id in eligible[source_kind]
@@ -6839,6 +6847,16 @@ class ChatRuntime:
             )
         )
         if not authorized_source:
+            logger.info("search_synthesis_skipped reason=unauthorized_acquisition", extra={
+                "correlation_id": request.context.correlation_id,
+                "source_kind": str(source_kind),
+                "source_authorized": bool(
+                    isinstance(source_id, str)
+                    and source_kind in eligible
+                    and source_id in eligible.get(source_kind, set())
+                ),
+                "degraded": bool(getattr(retrieved, "degraded", True)),
+            })
             return None
         is_observation = decision.intent in {"search.weather", "time.current"}
         if decision.intent == "search.general":
@@ -6970,8 +6988,30 @@ class ChatRuntime:
                     return None
                 query = f"{query}\nResearch topic: {continuation}"
                 research_paper = True
-        if not sources or not await meter.consume_model_call():
+        if not sources:
+            _raw_sources = getattr(retrieved, "sources", None)
+            _raw_results = (getattr(retrieved, "payload", None) or {}).get("results")
+            _levels: dict[str, int] = {}
+            for _item in (_raw_sources or []):
+                _level = str((_item or {}).get("evidence_level")) if isinstance(_item, dict) else None
+                _levels[_level] = _levels.get(_level, 0) + 1
+            _first_result = (_raw_results or [{}])[0] if isinstance(_raw_results, list) and _raw_results else {}
+            _meta = _first_result.get("metadata") if isinstance(_first_result, dict) else None
+            logger.info(
+                "search_synthesis_skipped reason=no_bound_sources sources=%s results=%s levels=%s result_meta_keys=%s",
+                len(_raw_sources or []), len(_raw_results or []),
+                _levels, sorted(_meta.keys()) if isinstance(_meta, dict) else None,
+            )
             return None
+        if not await meter.consume_model_call():
+            logger.info("search_synthesis_skipped reason=model_call_budget_denied", extra={
+                "correlation_id": request.context.correlation_id,
+            })
+            return None
+        logger.info("search_synthesis_started", extra={
+            "correlation_id": request.context.correlation_id,
+            "bound_sources": len(sources),
+        })
         # Mode and documentation hints are user-selected retrieval scope,
         # not evidence. Keep the original question and authorized passages;
         # the renderer can only summarize what was actually acquired.
@@ -7023,13 +7063,33 @@ class ChatRuntime:
                 observation_config.observation_synthesis_timeout_ms)
             if observation_config is not None else plan.budget.max_duration_ms
         )
+        # Grounded synthesis is an ordinary governed model call and must carry
+        # the same RuntimePolicy/meter admission as chat generation. Without
+        # this binding an explicitly selected external provider (for example
+        # the Hermes proxy) is rejected by transport admission and silently
+        # falls back to the local default model.
+        from ai_karen_engine.core.model_runtime.governed_model_admission import (
+            GovernedToolModelAdmission,
+        )
+
+        context = request.context
+        admission = GovernedToolModelAdmission(
+            plan=plan, meter=meter, user_id=context.user_id,
+            tenant_id=context.tenant_id, session_id=context.session_id,
+            policy_decision_id=plan.policy_decision_id,
+            request_id=context.request_id or "",
+            correlation_id=context.correlation_id,
+            authenticated_context=context,
+        )
         task = ExpressionTask(
             task_id=f"grounded_search_{request.context.correlation_id}",
             kind="chat", messages=ResponsePromptBuilder().build_messages(contract),
-            response_mode="text", required_capabilities=list(decision.required_capabilities),
+            response_mode="text",
+            required_capabilities=list(decision.required_capabilities),
             forbidden_capabilities=list(decision.forbidden_capabilities),
             preferred_provider=request.preferred_provider,
             preferred_model=request.preferred_model,
+            execution_admission=admission,
             max_tokens=max_output_tokens,
             temperature=request.temperature, timeout_ms=generation_timeout_ms,
             correlation_id=request.context.correlation_id,
