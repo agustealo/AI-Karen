@@ -11,6 +11,7 @@ import logging
 import time
 from typing import Any, Dict, List, Optional
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from urllib.parse import quote_plus, urlsplit
 
 import aiohttp
@@ -22,6 +23,47 @@ from ai_karen_engine.services.search.web_search_provider_registry import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+# These are the common coarse provider windows, not exact publication-date
+# guarantees. Normalize only equivalent public inputs; never silently widen.
+_SEARCH_TIME_RANGES = {
+    "d": "d", "day": "d", "1d": "d", "24h": "d",
+    "w": "w", "week": "w", "1w": "w", "7d": "w",
+    "m": "m", "month": "m",
+    "y": "y", "year": "y", "1y": "y",
+}
+
+
+def normalize_search_time_range(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        normalized = _SEARCH_TIME_RANGES.get(value.strip().casefold())
+        if normalized is not None:
+            return normalized
+    raise ValueError("Unsupported search time range; choose day, week, month or year.")
+
+
+def reported_publication_date(
+    value: object, *, now: Optional[datetime] = None,
+) -> tuple[Optional[str], Optional[datetime]]:
+    """Accept bounded ISO dates or timezone-qualified timestamps, not guesses."""
+    if not isinstance(value, str) or not value or len(value) > 64:
+        return None, None
+    try:
+        if len(value) == 10:
+            parsed = datetime.fromisoformat(value).replace(tzinfo=timezone.utc)
+        else:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                return None, None
+            parsed = parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None, None
+    if parsed > (now if now is not None else datetime.now(timezone.utc)):
+        return None, None
+    return value, parsed
 
 
 @dataclass
@@ -44,6 +86,7 @@ class SearchResponse:
     search_time: Optional[float] = None
     provider: str = "unknown"
     error: Optional[str] = None
+    error_code: Optional[str] = None
 
 
 class WebSearchClient:
@@ -130,13 +173,32 @@ class WebSearchClient:
                 error="Empty query",
             )
 
-        selected = self.registry.select_provider(requested=provider)
-        if not selected:
+        category = kwargs.get("category", "general")
+        if category not in ("general", "news"):
+            return SearchResponse(query=query, results=[], provider="none",
+                                  error="Unsupported search category.",
+                                  error_code="search_filter_invalid")
+        try:
+            time_range = normalize_search_time_range(time_range)
+        except ValueError as exc:
+            return SearchResponse(query=query, results=[], provider="none", error=str(exc),
+                                  error_code="search_filter_invalid")
+        required_filters = []
+        if category == "news":
+            required_filters.append("categories")
+        if time_range is not None:
+            required_filters.append("time_range")
+        filter_options = {"required_filters": required_filters} if required_filters else {}
+        selected = self.registry.select_provider(requested=provider, **filter_options)
+        if not selected or (provider is not None and selected != provider):
             return SearchResponse(
                 query=query,
                 results=[],
                 provider="none",
-                error="No enabled search providers are configured.",
+                error=("No enabled and eligible provider supports the requested search filters."
+                       if required_filters else "Requested search provider is unavailable."
+                       if provider is not None else "No enabled search providers are configured."),
+                error_code=("search_provider_filter_unavailable" if required_filters else "search_provider_unavailable"),
             )
 
         deadline = time.monotonic() + timeout_sec
@@ -155,14 +217,14 @@ class WebSearchClient:
             candidates = [candidate for candidate in candidates if candidate != "wikipedia"]
             candidates.extend(
                 candidate
-                for candidate in self.registry.sorted_enabled()
+                for candidate in self.registry.sorted_enabled(**filter_options)
                 if candidate not in candidates
                 and candidate != "wikipedia"
                 and self.registry.get_descriptor(candidate) is not None
                 and self.registry.get_descriptor(candidate).health
                 not in {"unhealthy", "degraded"}
             )
-            if allow_encyclopedic:
+            if allow_encyclopedic and not required_filters:
                 wiki_desc = self.registry.get_descriptor("wikipedia")
                 if (
                     self.registry.is_enabled("wikipedia")
@@ -199,6 +261,9 @@ class WebSearchClient:
         hosts: set[str] = set()
         contributing: list[str] = []
         for candidate in candidates:
+            if not self._discovery_capacity_available(kwargs):
+                errors.append("search_discovery_capacity_reached")
+                break
             if time.monotonic() >= deadline:
                 errors.append("search_budget_exhausted")
                 break
@@ -277,10 +342,35 @@ class WebSearchClient:
         return {}
 
     @staticmethod
+    def _discovery_capacity_available(options: Dict[str, Any]) -> bool:
+        """A conservative search-stage scheduling ceiling, never a grant.
+
+        The original meter still atomically authorizes every actual transport.
+        This avoids exhausting the shared meter on intentionally deferred
+        discovery requests. Concurrent external work remains meter-governed.
+        """
+        if "preserve_external_requests" not in options:
+            return True
+        from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
+
+        preserve = options["preserve_external_requests"]
+        meter = options.get("execution_meter")
+        if (
+            not isinstance(meter, ExecutionBudgetMeter)
+            or not meter.retains_initial_budget_limits()
+            or type(preserve) is not int
+            or not 0 <= preserve <= meter.budget.max_external_requests
+        ):
+            raise PermissionError("Invalid discovery scheduling constraint.")
+        return not meter.exhausted and meter.budget.max_external_requests - meter.external_requests > preserve
+
+    @staticmethod
     async def _reserve_transport(options: Dict[str, Any]) -> None:
         """Reserve against the caller's existing meter before outbound I/O."""
         meter = options.get("execution_meter")
         if meter is None:
+            if "preserve_external_requests" in options:
+                raise PermissionError("Discovery scheduling requires an execution meter.")
             return
         from ai_karen_engine.core.runtime.contracts import ExecutionBudgetMeter
 
@@ -288,6 +378,10 @@ class WebSearchClient:
             raise PermissionError("Invalid external execution meter.")
         if not meter.retains_initial_budget_limits():
             raise PermissionError("External execution budget changed.")
+        if not WebSearchClient._discovery_capacity_available(options):
+            # Do not attempt a denied reservation that would exhaust the
+            # shared meter and prevent already-planned crawl work.
+            raise PermissionError("Discovery scheduling capacity reached.")
         if not await meter.reserve_external_request():
             raise PermissionError("External request budget exhausted.")
 
@@ -407,10 +501,14 @@ class WebSearchClient:
                 timeout_val = min(8.0, remaining)
                 timeout = aiohttp.ClientTimeout(total=timeout_val)
                 url = f"{instance_url.rstrip('/')}/search"
-                params = {"q": query, "format": "json", "safesearch": 1, "categories": "general"}
+                category = kwargs.get("category", "general")
+                if category not in ("general", "news"):
+                    return SearchResponse(query=query, results=[], provider="searxng",
+                                          error="Unsupported search category.")
+                params = {"q": query, "format": "json", "safesearch": 1, "categories": category}
                 if time_range:
                     time_map = {"d": "day", "w": "week", "m": "month", "y": "year"}
-                    params["time_range"] = time_map.get(time_range.lower(), time_range)
+                    params["time_range"] = time_map[normalize_search_time_range(time_range)]
 
                 await self._reserve_transport(kwargs)
 
@@ -428,6 +526,9 @@ class WebSearchClient:
                                 url=item.get("url", ""),
                                 snippet=item.get("content") or "",
                                 content=item.get("content"),
+                                published_date=reported_publication_date(
+                                    item.get("publishedDate") or item.get("published_date")
+                                )[0],
                                 source=f"searxng ({instance_url})",
                             )
                         )
@@ -729,7 +830,7 @@ class WebSearchClient:
             days = None
             if time_range:
                 time_map = {"d": 1, "w": 7, "m": 30, "y": 365}
-                days = time_map.get(time_range.lower())
+                days = time_map[normalize_search_time_range(time_range)]
 
             payload = {
                 "api_key": api_key,
@@ -791,7 +892,7 @@ class WebSearchClient:
         try:
             params = {"key": api_key, "cx": cx_id, "q": query, "num": max_results}
             if time_range:
-                params["dateRestrict"] = time_range
+                params["dateRestrict"] = f"{normalize_search_time_range(time_range)}1"
 
             await self._reserve_transport(kwargs)
 

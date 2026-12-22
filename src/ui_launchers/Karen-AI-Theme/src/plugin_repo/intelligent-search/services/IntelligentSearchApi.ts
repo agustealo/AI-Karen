@@ -1,4 +1,4 @@
-import { PluginExecutionEnvelope, IntelligentSearchResponse } from '../types';
+import { PluginExecutionEnvelope, IntelligentSearchResponse, SearchEvidenceGraph, SearchResultItem, SearchDiagnostics, CrawlDiagnostics } from '../types';
 import { apiClient } from '@/lib/api';
 
 function isSearchResponse(value: unknown): value is IntelligentSearchResponse {
@@ -48,15 +48,30 @@ function normalizeSearchResponse(value: unknown): IntelligentSearchResponse {
   throw new Error('Search returned an invalid response. Please check plugin runtime health and try again.');
 }
 
+type ObservedSearchMode = 'general' | 'news' | 'docs' | 'deep_research' | 'stock_market' | 'weather';
+type WorkspaceSearchMode = Exclude<ObservedSearchMode, 'stock_market' | 'weather'> | 'auto';
+const OBSERVED_MODES = new Set<string>(['general', 'news', 'docs', 'deep_research', 'stock_market', 'weather']);
+
 const RUNTIME_RETRIEVAL_KEYS = new Set([
   'allowed_domains', 'blocked_domains', 'time_range', 'prefer_recent', 'max_urls',
 ]);
 
+const MODE_RETRIEVAL_KEYS: Record<WorkspaceSearchMode, ReadonlySet<string>> = {
+  general: RUNTIME_RETRIEVAL_KEYS,
+  news: RUNTIME_RETRIEVAL_KEYS,
+  docs: new Set([...RUNTIME_RETRIEVAL_KEYS, 'product', 'version', 'target_doc_types']),
+  deep_research: new Set([...RUNTIME_RETRIEVAL_KEYS, 'max_subqueries']),
+  auto: RUNTIME_RETRIEVAL_KEYS,
+};
+
 export function canUseRuntimeSearch(payload: Record<string, unknown>): boolean {
-  if (payload.mode !== 'general' || payload.crawl !== undefined) return false;
+  if (typeof payload.mode !== 'string' ||
+      !Object.prototype.hasOwnProperty.call(MODE_RETRIEVAL_KEYS, payload.mode) ||
+      Object.keys(payload).some(key => !['mode', 'query', 'context'].includes(key))) return false;
   const context = payload.context;
+  const keys = MODE_RETRIEVAL_KEYS[payload.mode as WorkspaceSearchMode];
   return Boolean(context && typeof context === 'object' && !Array.isArray(context) &&
-    Object.keys(context).every(key => RUNTIME_RETRIEVAL_KEYS.has(key)));
+    Object.keys(context).every(key => keys.has(key)));
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -76,12 +91,115 @@ function evidenceUrl(value: unknown): string | null {
   }
 }
 
-export function normalizeRuntimeSearch(value: unknown, query: string): IntelligentSearchResponse {
+function normalizeWorkspaceDiagnostics(value: Record<string, unknown>, mode: ObservedSearchMode) {
+  const diag = asRecord(value.diagnostics);
+  const crawl = asRecord(value.crawl);
+  const count = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+  const texts = (v: unknown) => Array.isArray(v) && v.length <= 8 &&
+    v.every(item => typeof item === 'string' && item.length <= 512);
+  const capabilities = asRecord(crawl.capabilities);
+  const diagnostics = diag.mode === mode && ['ok', 'degraded'].includes(String(diag.status)) &&
+    typeof diag.strategy === 'string' && typeof diag.degraded === 'boolean' && texts(diag.warnings) &&
+    ['latencyMs', 'sourceCount', 'urlsFound', 'pagesCrawled', 'chunksProduced'].every(key => count(diag[key]))
+    ? diag as unknown as SearchDiagnostics : undefined;
+  const crawlDiagnostics = ['crawl4ai', 'unavailable'].includes(String(crawl.engine)) &&
+    ['ok', 'degraded'].includes(String(crawl.status)) && typeof crawl.enabled === 'boolean' &&
+    typeof crawl.degraded === 'boolean' &&
+    ['pages_requested', 'pages_succeeded', 'pages_failed', 'latency_ms'].every(key => count(crawl[key])) &&
+    typeof capabilities.deep_traversal === 'boolean' &&
+    (crawl.degradation_reason === undefined || typeof crawl.degradation_reason === 'string')
+    ? crawl as unknown as CrawlDiagnostics : undefined;
+  return {
+    diagnostics, crawl: crawlDiagnostics,
+    insights: texts(value.insights) ? value.insights as string[] : undefined,
+  };
+}
+
+// Accept only the runtime's live, bounded evidence projection. The browser
+// never constructs edges or promotes a discovery snippet to a fetched page.
+function normalizeWorkspaceEvidence(
+  value: unknown, sources: NonNullable<IntelligentSearchResponse['sources']>, mode: ObservedSearchMode,
+) {
+  const evidence = asRecord(value);
+  const sourceByUrl = new Map(sources.map(source => [source.url, source]));
+  const results: SearchResultItem[] = [];
+  const resultIds = new Set<string>();
+  for (const item of Array.isArray(evidence.results) ? evidence.results.slice(0, 12) : []) {
+    const row = asRecord(item);
+    const url = evidenceUrl(row.url);
+    if (!url || !sourceByUrl.has(url) || typeof row.id !== 'string' || !row.id || resultIds.has(row.id)) continue;
+    if (![row.content, row.snippet].some(text => typeof text === 'string' && text.trim())) continue;
+    resultIds.add(row.id);
+    results.push({
+      id: row.id, url, title: typeof row.title === 'string' ? row.title : url,
+      ...(typeof row.content === 'string' ? { content: row.content } : {}),
+      ...(typeof row.snippet === 'string' ? { snippet: row.snippet } : {}),
+      ...(typeof row.score === 'number' && Number.isFinite(row.score) ? { score: row.score } : {}),
+      ...(sourceByUrl.get(url)?.evidence_level === 'fetched_page' &&
+        typeof row.content === 'string' && row.content.trim().length > 0 && row.content.length <= 1500 &&
+        typeof row.score === 'number' && Number.isFinite(row.score) && row.score > 0 &&
+        (row.ranking_basis === 'passage_lexical' || row.ranking_basis === 'source_context')
+        ? { ranking_basis: row.ranking_basis } : {}),
+    });
+  }
+  const projected = { results, ...normalizeWorkspaceDiagnostics(evidence, mode) };
+  const graph = asRecord(evidence.evidenceGraph);
+  if (graph.version !== 1 || graph.kind !== 'retrieval_evidence' ||
+      !['available', 'empty'].includes(String(graph.status)) || typeof graph.truncated !== 'boolean' ||
+      !Array.isArray(graph.nodes) || graph.nodes.length > 22 ||
+      !Array.isArray(graph.edges) || graph.edges.length > 12) return projected;
+  const nodes = new Map<string, Record<string, unknown>>();
+  for (const item of graph.nodes) {
+    const node = asRecord(item);
+    const url = evidenceUrl(node.url);
+    const source = url ? sourceByUrl.get(url) : undefined;
+    if (!source || typeof node.id !== 'string' || !node.id || nodes.has(node.id) ||
+        typeof node.label !== 'string' || !['source', 'passage'].includes(String(node.kind)) ||
+        !['fetched_page', 'search_snippet'].includes(String(node.evidence_level)) ||
+        (node.evidence_level === 'fetched_page' && source.evidence_level !== 'fetched_page') ||
+        (node.kind === 'passage' && node.evidence_level !== 'fetched_page') ||
+        (node.article_id != null && node.article_id !== source.article_id)) return projected;
+    nodes.set(node.id, { ...node, url });
+  }
+  const edgeIds = new Set<string>();
+  for (const item of graph.edges) {
+    const edge = asRecord(item);
+    const from = typeof edge.from === 'string' ? nodes.get(edge.from) : undefined;
+    const to = typeof edge.to === 'string' ? nodes.get(edge.to) : undefined;
+    if (typeof edge.id !== 'string' || !edge.id || edgeIds.has(edge.id) ||
+        edge.type !== 'DERIVED_FROM' || edge.verification_state !== 'source_matched' ||
+        from?.kind !== 'passage' || to?.kind !== 'source' ||
+        to.evidence_level !== 'fetched_page' || from.url !== to.url ||
+        evidenceUrl(edge.provenance_url) !== to.url) return projected;
+    edgeIds.add(edge.id);
+  }
+  if ((graph.status === 'empty') !== (nodes.size === 0)) return projected;
+  return { ...projected, evidenceGraph: graph as unknown as SearchEvidenceGraph };
+}
+
+export function normalizeRuntimeSearch(
+  value: unknown, query: string, requestedMode: WorkspaceSearchMode = 'general',
+): IntelligentSearchResponse {
   const response = asRecord(value);
   const metadata = asRecord(response.metadata);
+  const structured = asRecord(response.structured_content);
+  const observedMode = structured.mode;
+  if (typeof observedMode !== 'string' || !OBSERVED_MODES.has(observedMode) ||
+      (requestedMode !== 'auto' && observedMode !== requestedMode)) {
+    throw new Error('Search did not return evidence for the requested mode.');
+  }
+  const resolvedMode = observedMode as ObservedSearchMode;
   const composition = metadata.answer_composition_status;
-  if (composition !== 'grounded_model' && composition !== 'retrieved_evidence') {
-    throw new Error('The runtime could not complete an authorized general search.');
+  if (resolvedMode === 'weather' && composition === 'source_observation' &&
+      metadata.response_source === 'missing_context' && metadata.capability_executor === 'weather_location' &&
+      structured.status === 'needs_input' && structured.next_action === 'ask_location' &&
+      Array.isArray(response.sources) && response.sources.length === 0) {
+    return { summary: '', query, mode: resolvedMode, status: 'needs_location', can_execute: false,
+      sources: [], results: [], citations: [], metadata };
+  }
+  if (composition !== 'grounded_model' && composition !== 'retrieved_evidence' &&
+      !(resolvedMode === 'weather' && composition === 'source_observation')) {
+    throw new Error('The runtime could not complete an authorized search.');
   }
   const sources = (Array.isArray(response.sources) ? response.sources : []).flatMap((item, index) => {
     const source = asRecord(item);
@@ -121,6 +239,22 @@ export function normalizeRuntimeSearch(value: unknown, query: string): Intellige
     citedUrls.add(url);
     return [{ url, title: source.title, sourceId: source.id }];
   });
+  if (resolvedMode === 'weather') {
+    const observation = asRecord(structured.extractedData);
+    const observationUrl = evidenceUrl(observation.source_url);
+    if (metadata.capability_executor !== 'web_search' ||
+        structured.provider !== 'open_meteo' || observation.provider !== 'open_meteo' ||
+        structured.status !== 'ok' ||
+        (composition === 'source_observation' ? metadata.response_source !== 'tool' : metadata.response_source !== 'grounded_observation_model') ||
+        !observationUrl || !sourceByUrl.has(observationUrl) ||
+        typeof observation.temperature_f !== 'number' || !Number.isFinite(observation.temperature_f) ||
+        typeof observation.location !== 'string' || !observation.location.trim() ||
+        typeof observation.observed_at !== 'string' || !observation.observed_at.trim()) {
+      throw new Error('Search returned no verified weather observation.');
+    }
+    return { summary: '', query, mode: resolvedMode, status: metadata.degraded_mode === true ? 'degraded' : 'success',
+      can_execute: true, sources, citations, results: [], extractedData: observation, provider: 'open_meteo', metadata };
+  }
   const grounded = composition === 'grounded_model' &&
     metadata.response_source === 'grounded_search_model' &&
     metadata.degraded_mode === false &&
@@ -129,9 +263,10 @@ export function normalizeRuntimeSearch(value: unknown, query: string): Intellige
     typeof response.content === 'string' && Boolean(response.content.trim()) &&
     citations.length > 0;
   return {
+    ...normalizeWorkspaceEvidence(response.search_workspace_evidence, sources, resolvedMode),
     summary: '',
     query,
-    mode: 'general',
+    mode: resolvedMode,
     status: metadata.degraded_mode === true ? 'degraded' : 'success',
     can_execute: true,
     sources,
@@ -159,11 +294,12 @@ export const IntelligentSearchApi = {
   executeSearch: async (payload: Record<string, unknown>, signal?: AbortSignal): Promise<IntelligentSearchResponse> => {
     if (canUseRuntimeSearch(payload)) {
       const query = typeof payload.query === 'string' ? payload.query : '';
+      const mode = payload.mode as WorkspaceSearchMode;
       const response = await apiClient.post<unknown>('/api/chat', {
         messages: [{ content: query, message_type: 'user' }],
-        search_retrieval_options: payload.context,
+        search_retrieval_options: { ...asRecord(payload.context), mode },
       }, { signal });
-      return normalizeRuntimeSearch(response, query);
+      return normalizeRuntimeSearch(response, query, mode);
     }
     const response = await apiClient.post<PluginExecutionEnvelope<IntelligentSearchResponse> | IntelligentSearchResponse>(
       '/api/plugins/execute',

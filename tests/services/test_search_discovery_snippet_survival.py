@@ -4,7 +4,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from ai_karen_engine.services.tooling.internet_capability_service import InternetCapabilityService
+from ai_karen_engine.services.tooling.internet_capability_service import (
+    InternetCapabilityService, InternetSearchRequest,
+)
 
 
 class Provider:
@@ -33,7 +35,7 @@ async def test_discovered_result_retains_actual_link_and_snippet():
     service.max_expanded_queries = 2
     sink = []
     urls, providers = await service._get_relevant_urls(
-        ["jamaican history"], {}, None, 5, discovery_sink=sink
+        ["jamaican history"], {}, InternetSearchRequest.from_payload("jamaican history"), 5, discovery_sink=sink
     )
     assert urls == ["https://en.wikipedia.org/wiki/History_of_Jamaica"]
     assert providers == ["wikipedia"]

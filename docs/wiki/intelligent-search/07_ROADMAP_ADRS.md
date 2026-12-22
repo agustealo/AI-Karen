@@ -115,3 +115,59 @@
 - Add an ADR for any change introducing a new backend, graph schema, persistence authority, routing owner, plugin execution boundary or external dependency.
 - Retire dead/duplicate docs only after GitHub/code references, CI scripts and release links are audited. Historical summaries can be marked archived rather than rewritten to falsely match current implementation.
 - On each major milestone, update the status table, security matrix, test commands, source diagram and consumer acceptance results.
+
+### KIS-03B — Automatic workspace routing (source candidate)
+
+Automatic now uses the same synchronous governed runtime as the supported
+explicit retrieval modes when no specialized standalone options are requested.
+CORTEX emits a decision-bound selected mode, not an authorization. The runtime
+fails closed on missing/mismatched selection, private/no-web intent, and
+incompatible observation filters. The existing weather clarification and
+structured observation are distinct from grounded web synthesis. Stock market
+mode is public market-context retrieval, not a quote/price-feed capability.
+The three shipped clients display the actual returned mode and never retry a
+denied runtime request via the plugin. Explicit extraction, crawl and
+specialized mode controls remain on the existing governed plugin route.
+
+Original dependency order: #1628 canonical mode selection was incorporated into
+#1631; #1629 supplied article authority and #1632 implemented provider filter,
+research and extraction contracts separately. The consolidated candidate below
+now carries all four slices for joint review and exact-head acceptance.
+54 focused UI contracts passed; 9 resolver/binding cases and 4 refusals passed.
+Full backend and live provider/model/browser proof are final-stage requirements,
+not implied by these source checks. Production hold remains active.
+
+
+### KIS-05A — Consolidated search sprint integration (source candidate)
+
+- Reconcile the existing #1631 head `61bf3cf0d0a8` with live main
+  `4ff8da3174ff`; preserve the independent planner routing, declared timezone
+  provenance, daily window, clarification/resume and all other main changes.
+  The four overlapping files were merged against the verified common base;
+  the ledger's concurrent append was resolved by preserving both entries.
+- Integrate #1632 at `9ef7355cb215` into the same candidate. #1628 is an ancestor of #1631. The four shared
+  search/contract files merged without textual conflicts. Final ancestry audit
+  showed #1629 was not yet included; merge its exact three-file source changes
+  (lazy scoped article service, regression tests and ownership ledger) and add
+  that PR head as a merge parent. No duplicated authority, new
+  router, provider, graph, or execution path is introduced by integration.
+- Keep predecessor PRs as review evidence until the consolidated candidate
+  is independently reviewed and passes merge-stage gates. Their prior
+  CI does not certify the combined candidate. Do not merge the same patch
+  twice or bypass the existing qualification or production-hold gates.
+- Structured extraction continues to require explicit deterministic field
+  rules. General semantic extraction, live acquisition, signed-in end-to-end
+  acceptance and model-specific capability qualification are not proven.
+
+- Focused integrated checks: 54/54 Search API and payload tests passed; 24 sprint Python files compiled, eight invalid patterns rejected and eight isolated extraction/response cases passed. The final article-wiring follow-up compiled; durable article readback and complete backend/live verification remain pending.
+
+### KIS-05E / KIS-06A — Separate provider prerequisite, advance evidence retrieval
+
+KIS-05E is blocked on immutable executed-revision evidence from a supported
+local provider; not an authorization to bypass qualification or extend the
+runtime with speculative engines. Continue independent Intelligent Search work.
+KIS-06A closes source-level URL/revision, ranked result and citation projection
+drift with a single selected-source authority, actual redirect destination,
+explicit unscored discovery previews, and retained retrieval bounds. The
+security/provenance ledger records scope, controlled proof and outstanding
+live acceptance; no release gate was waived.

@@ -244,6 +244,7 @@ class WebSearchProviderRegistry:
         *,
         policy_permitted: Optional[Sequence[str]] = None,
         capability_required: Optional[Sequence[str]] = None,
+        required_filters: Optional[Sequence[str]] = None,
         healthy_only: bool = True,
     ) -> Optional[str]:
         """
@@ -254,8 +255,9 @@ class WebSearchProviderRegistry:
         2. First configured, healthy, capable provider from policy_permitted.
         3. First configured, healthy, capable provider overall.
         """
-        permitted = set(policy_permitted or self.descriptors.keys())
+        permitted = set(self.descriptors if policy_permitted is None else policy_permitted)
         capability_required = tuple(capability_required or ())
+        required_filters = tuple(required_filters or ())
 
         candidates = []
         for provider_id in self.descriptors:
@@ -270,6 +272,8 @@ class WebSearchProviderRegistry:
             if capability_required:
                 if not all(cap in descriptor.capabilities for cap in capability_required):
                     continue
+            if not self._supports_filters(descriptor, required_filters):
+                continue
             candidates.append(provider_id)
 
         if not candidates:
@@ -282,11 +286,24 @@ class WebSearchProviderRegistry:
 
         return max(candidates, key=self._priority)
 
-    def sorted_enabled(self, policy_permitted: Optional[Sequence[str]] = None) -> List[str]:
+    @staticmethod
+    def _supports_filters(
+        descriptor: WebSearchProviderDescriptor, required_filters: Sequence[str],
+    ) -> bool:
+        return all(
+            name in descriptor.supported_filters
+            and (name != "time_range" or descriptor.supports_time_filter)
+            for name in required_filters
+        )
+
+    def sorted_enabled(
+        self, policy_permitted: Optional[Sequence[str]] = None, *,
+        required_filters: Optional[Sequence[str]] = None,
+    ) -> List[str]:
         """
-        Return enabled providers sorted by configured priority.
+        Return enabled providers sorted by configured priority and filter fit.
         """
-        permitted = set(policy_permitted or self.descriptors.keys())
+        permitted = set(self.descriptors if policy_permitted is None else policy_permitted)
 
         def sort_key(provider_id: str) -> int:
             return self._priority(provider_id)
@@ -296,6 +313,7 @@ class WebSearchProviderRegistry:
                 provider_id
                 for provider_id in self.descriptors
                 if provider_id in permitted and self.is_enabled(provider_id)
+                and self._supports_filters(self.descriptors[provider_id], required_filters or ())
             ],
             key=sort_key,
             reverse=True,

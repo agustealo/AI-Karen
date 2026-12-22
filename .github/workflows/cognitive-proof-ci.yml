@@ -22,6 +22,7 @@ on:
       - 'src/ai_karen_engine/core/runtime/reasoning_bridge.py'
       - 'tests/core/runtime/test_verification_alternative_readiness.py'
       - 'tests/core/runtime/test_verification_strategy_pair_live_proof.py'
+      - 'tests/core/model_runtime/test_ollama_revision_corroboration.py'
       - 'scripts/ci/verification_strategy_pair_live_proof.py'
       - 'scripts/ci/verification_strategy_durable_live_proof.py'
       - 'tests/core/runtime/test_selected_strategy_execution_evidence.py'
@@ -69,6 +70,7 @@ on:
       - 'src/ai_karen_engine/core/runtime/reasoning_bridge.py'
       - 'tests/core/runtime/test_verification_alternative_readiness.py'
       - 'tests/core/runtime/test_verification_strategy_pair_live_proof.py'
+      - 'tests/core/model_runtime/test_ollama_revision_corroboration.py'
       - 'scripts/ci/verification_strategy_pair_live_proof.py'
       - 'scripts/ci/verification_strategy_durable_live_proof.py'
       - 'tests/core/runtime/test_selected_strategy_execution_evidence.py'
@@ -305,6 +307,7 @@ jobs:
         run: |
           python -m py_compile scripts/ci/verification_strategy_pair_live_proof.py
           pytest tests/core/runtime/test_verification_strategy_pair_live_proof.py \
+            tests/core/model_runtime/test_ollama_revision_corroboration.py \
             tests/core/runtime/test_selected_strategy_execution_evidence.py \
             tests/core/runtime/test_reasoning_model_attribution_truth.py \
             tests/core/runtime/test_reasoning_provider_synthesis.py \

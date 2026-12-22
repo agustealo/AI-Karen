@@ -38,6 +38,7 @@ describe('Intelligent Search canonical search option payload', () => {
 
   it('preserves automatic routing and unrelated mode options', () => {
     expect(buildPayload('auto', 'weather in Detroit', { location: 'Detroit' })).toEqual({
+      mode: 'auto',
       query: 'weather in Detroit',
       context: { location: 'Detroit' },
     });
@@ -109,7 +110,9 @@ describe('Intelligent Search supported mode inputs', () => {
     });
   });
 
-  it('passes extraction JSON for the canonical runtime parser', () => {
+  it('passes extraction JSON for the canonical runtime parser without an unsupported instruction control', () => {
+    expect(MODE_CONFIG.structured_extract.visibleControls).toContain('schema');
+    expect(MODE_CONFIG.structured_extract.visibleControls).not.toContain('instruction');
     expect(buildPayload('structured_extract', 'extract price', {
       schema: '{"fields":{"price":"USD ([0-9]+)"}}',
     })).toEqual({

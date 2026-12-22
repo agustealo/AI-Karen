@@ -62,21 +62,26 @@ In-depth research for complex topics requiring multiple sources and deeper analy
 - `allow_forum_results`: false
 
 ### structured_extract
-Structured data extraction with schema-based or instruction-based extraction.
+Deterministic extraction of named fields from fetched pages. Each record identifies
+its source URL, observed values/evidence, and missing fields. Values from
+different pages are not merged. No model or instruction-only extraction runs
+in the crawler.
 
-**Default settings:**
-- `max_urls`: 5
-- `depth`: 1
-- `query_strategy`: "targeted_extract"
-- `extraction_preference`: "schema_first"
-- `allow_llm_fallback`: true
+**Default settings:** 5 URLs; depth 1; model fallback disabled.
 
-**Additional fields:**
-- `extraction.type`: "schema" | "css" | "xpath" | "instruction" | "llm"
-- `extraction.schema`: JSON schema for structured output
-- `extraction.instruction`: Natural language extraction instructions
-- `extraction.target_fields`: List of fields to extract
-- `extraction.target_selectors`: CSS/XPath selectors
+**Supported request fields:**
+- `extraction.type`: `schema`, `css`, or `xpath`.
+- `extraction.schema`: 1–12 named text patterns, for example
+  `{"fields":{"price":"USD ([0-9]+)"}}`. Supported patterns are literals,
+  character classes, an optional single capture and terminal `+`. General JSON
+  Schema, arbitrary regex operators, and instruction-only extraction are not supported.
+- `extraction.target_selectors`: named simple CSS tag/class/ID selectors or XPath
+  element paths (optional `attr` in an object with `selector`).
+
+Extraction is bounded to 64,000 text characters or a 256,000-character HTML
+document, at most 512 characters per observed value/evidence. Results explicitly
+report complete, partial, no-match or unavailable coverage for the acquired pages.
+A match establishes source attribution, not the truth of the published claim.
 
 ### weather
 Weather information queries.

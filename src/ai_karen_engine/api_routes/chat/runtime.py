@@ -49,6 +49,7 @@ from ai_karen_engine.core.runtime.chat_runtime_contract import (
     ChatExecutionContext,
     PersonalModelAdmissionDenied,
     SearchRetrievalOptions,
+    WorkspaceSearchMode,
     ChatExecutionRequest,
     ChatExecutionResult,
     ChatExecutionStatus,
@@ -100,6 +101,11 @@ class SearchRetrievalInput(BaseModel):
     time_range: Optional[StrictStr] = None
     prefer_recent: Optional[StrictBool] = None
     max_urls: Optional[StrictInt] = None
+    mode: WorkspaceSearchMode = "general"
+    product: Optional[StrictStr] = None
+    version: Optional[StrictStr] = None
+    target_doc_types: tuple[StrictStr, ...] = ()
+    max_subqueries: Optional[StrictInt] = None
 
     def to_runtime(self) -> SearchRetrievalOptions:
         return SearchRetrievalOptions(**self.model_dump())
@@ -187,6 +193,7 @@ class ChatResponse(BaseModel):
     sources: List[Dict[str, Any]] = Field(default_factory=list)
     attachments: List[Dict[str, Any]] = Field(default_factory=list)
     artifacts: List[Dict[str, Any]] = Field(default_factory=list)
+    search_workspace_evidence: Optional[Dict[str, Any]] = None
     timestamp: datetime
 
 
@@ -723,6 +730,7 @@ async def create_chat_response(
             sources=result.sources,
             attachments=result.attachments,
             artifacts=result.artifacts,
+            search_workspace_evidence=result.search_workspace_evidence,
             timestamp=datetime.now(timezone.utc),
         )
 

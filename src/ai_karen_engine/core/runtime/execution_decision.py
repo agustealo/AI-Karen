@@ -51,6 +51,8 @@ class ExecutionDecision:
 
     intent: str = "general_assist"
     intent_confidence: float = 0.0
+    # CORTEX-selected workspace strategy, not an execution grant.
+    automatic_search_mode: Optional[str] = None
     risk_level: RiskLevel = RiskLevel.LOW
 
     reasoning_depth: str = "standard"

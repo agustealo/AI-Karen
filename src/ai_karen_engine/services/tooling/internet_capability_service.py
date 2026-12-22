@@ -25,19 +25,30 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Protocol, Sequence, Tuple
 from urllib.parse import parse_qs, unquote, urldefrag, urljoin, urlparse
 
 from prometheus_client import Counter, Histogram
 
+from ..search.evidence_graph_projection import (
+    MAX_EVIDENCE_PASSAGE_CHARS, MAX_EVIDENCE_PASSAGES, MAX_EVIDENCE_SOURCES, project_search_evidence_graph,
+)
 from ..search.search_query_planner import SearchQueryPlanner
 from ..search.search_result_processor import SearchResultProcessor
+from ..search.structured_extraction import (
+    PageExtraction, SemanticExtractionUnqualified, extract_page, extraction_spec,
+)
 from ..search.web_search_provider_registry import WebSearchProviderRegistry
-from ..search.web_search_client import WebSearchClient
+from ..search.web_search_client import (
+    WebSearchClient, normalize_search_time_range, reported_publication_date,
+)
 from ...config.config_manager import get_config_value
 from ...core.runtime.contracts import ActionExecutionGate, AuthorizedExecutionPlan, ExecutionBudget, ExecutionBudgetMeter, ExecutionContext
 from ...core.runtime.policy.runtime_policy import PolicyEvaluationRequest, RuntimePolicyEnforcer
@@ -104,7 +115,11 @@ class InternetSearchRequest:
     freshness_bias: Optional[float] = None
     query_strategy: Optional[str] = None
     max_subqueries: Optional[int] = None
-    docs_query_terms: Tuple[str, ...] = ()
+    docs_product: Optional[str] = None
+    docs_version: Optional[str] = None
+    docs_target_doc_types: Tuple[str, ...] = ()
+    market_ticker: Optional[str] = None
+    market_company: Optional[str] = None
     prefer_recent: Optional[bool] = None
     prefer_official_sources: Optional[bool] = None
     allow_forum_results: Optional[bool] = None
@@ -161,6 +176,7 @@ class InternetSearchRequest:
         crawl_policy = nested_policy("crawl")
         research_plan = nested_policy("research_plan")
         docs_hints = nested_policy("docs_hints")
+        market_profile = nested_policy("market_profile")
         raw_subqueries = safe_payload.get("max_subqueries", research_plan.get("max_subqueries"))
         if raw_subqueries is not None and (
             isinstance(raw_subqueries, bool) or not isinstance(raw_subqueries, int)
@@ -168,20 +184,22 @@ class InternetSearchRequest:
         ):
             raise ValueError("max_subqueries must be an integer between 1 and 5.")
 
-        # Product/version/document types are explicit retrieval hints, not
-        # domain restrictions, identity claims, or authorization.
+        # Keep retrieval selectors distinct; a version token and a product
+        # name carry different ranking meaning. Neither is proof of authority.
+        def retrieval_hint(value: Any, kind: str) -> Optional[str]:
+            if value is None:
+                return None
+            if not isinstance(value, str) or len(value) > 160:
+                raise ValueError(f"{kind} query hints must be bounded strings.")
+            return " ".join(value.split()) or None
+
         raw_doc_types = docs_hints.get("target_doc_types") or []
         if not isinstance(raw_doc_types, (list, tuple)):
             raise ValueError("Documentation type hints must be a list.")
-        doc_terms: List[str] = []
-        for hint in (docs_hints.get("product"), docs_hints.get("version"), *raw_doc_types[:5]):
-            if hint is None:
-                continue
-            if not isinstance(hint, str) or len(hint) > 160:
-                raise ValueError("Documentation query hints must be bounded strings.")
-            normalized_hint = " ".join(hint.split())
-            if normalized_hint and normalized_hint not in doc_terms:
-                doc_terms.append(normalized_hint)
+        doc_types = tuple(dict.fromkeys(
+            hint for value in raw_doc_types[:5]
+            if (hint := retrieval_hint(value, "Documentation")) is not None
+        ))
         crawl_enabled = bool(crawl_policy.get("enabled", safe_payload.get("crawl_enabled", False)))
         raw_pages = crawl_policy.get("max_pages", safe_payload.get("crawl_max_pages"))
         raw_depth = crawl_policy.get("max_depth", safe_payload.get("crawl_max_depth"))
@@ -224,13 +242,17 @@ class InternetSearchRequest:
             freshness_bias=safe_payload.get("freshness_bias"),
             query_strategy=safe_payload.get("query_strategy"),
             max_subqueries=raw_subqueries,
-            docs_query_terms=tuple(doc_terms),
+            docs_product=retrieval_hint(docs_hints.get("product"), "Documentation"),
+            docs_version=retrieval_hint(docs_hints.get("version"), "Documentation"),
+            docs_target_doc_types=doc_types,
+            market_ticker=(retrieval_hint(market_profile.get("ticker"), "Market") or "").upper() or None,
+            market_company=retrieval_hint(market_profile.get("company_name"), "Market"),
             prefer_recent=policy_option("prefer_recent", search_profile),
             prefer_official_sources=policy_option("prefer_official_sources", search_profile),
             allow_forum_results=policy_option("allow_forum_results", search_profile),
             allowed_domains=_normalize_domain_list(policy_option("allowed_domains", domain_policy)),
             blocked_domains=_normalize_domain_list(policy_option("blocked_domains", domain_policy)),
-            time_range=policy_option("time_range", time_policy),
+            time_range=normalize_search_time_range(policy_option("time_range", time_policy)),
             published_after=policy_option("published_after", time_policy),
             published_before=policy_option("published_before", time_policy),
             bypass_cache=bypass_cache,
@@ -289,6 +311,7 @@ class AsyncSearchClient(Protocol):
         query: str,
         max_results: int,
         time_range: Optional[str] = None,
+        **kwargs: Any,
     ) -> SearchResponse:
         ...
 
@@ -321,7 +344,7 @@ class InternetCapabilityService:
         policy_enforcer: Optional[RuntimePolicyEnforcer] = None,
         action_gate: Optional[ActionExecutionGate] = None,
         default_max_urls: int = 5,
-        max_expanded_queries: int = 2,
+        max_expanded_queries: int = 5,
         article_service: Optional[Any] = None,
     ) -> None:
         self.planner = planner or SearchQueryPlanner()
@@ -407,6 +430,7 @@ class InternetCapabilityService:
         processed_chunks: List[Dict[str, Any]] = []
         search_providers: List[str] = []
         discovered_sources: List[Dict[str, Any]] = []
+        research_hits: List[List[str]] = []
         crawl_attempts: List[str] = []
         crawl_elapsed_ms = 0
         effective_timeout = request.timeout_seconds
@@ -441,6 +465,18 @@ class InternetCapabilityService:
             budget = execution_context.budget or (authorized_plan.budget if authorized_plan else None)
             if budget is not None and budget.max_external_requests <= 0:
                 raise PermissionError("External request budget exhausted.")
+
+            if mode == "structured_extract":
+                try:
+                    extraction_spec(request.extraction)
+                except ValueError as exc:
+                    return {
+                        "query": request.query, "mode": mode, "status": "error",
+                        "success": False, "can_execute": False, "reason": str(exc),
+                        **({"error_code": "semantic_extraction_unqualified"}
+                           if isinstance(exc, SemanticExtractionUnqualified) else {}),
+                        "sources": [], "results": [], "citations": [], "extractedData": None,
+                    }
 
             if mode == "weather":
                 from ..search.weather_observation_provider import fetch_weather_observation
@@ -523,6 +559,9 @@ class InternetCapabilityService:
                     effective_max_urls,
                     provider_sink=search_providers,
                     discovery_sink=discovered_sources,
+                    mode=mode,
+                    warning_sink=warnings,
+                    **({"research_hits": research_hits} if mode == "deep_research" else {}),
                     **({"execution_meter": execution_meter} if execution_meter is not None else {}),
                 ),
                 timeout=discovery_timeout,
@@ -545,10 +584,17 @@ class InternetCapabilityService:
                     execution_context=execution_context,
                     search_providers=search_providers,
                     discovered_sources=discovered_sources,
+                    research_hits=research_hits,
                     crawl_attempts=crawl_attempts,
                     crawl_elapsed_ms=crawl_elapsed_ms,
                     status="no_results",
                 )
+
+            page_budget = effective_max_urls
+            if mode == "deep_research" and execution_meter is not None:
+                page_budget = min(page_budget, max(
+                    0, execution_meter.budget.max_external_requests - execution_meter.external_requests,
+                ))
 
             crawl_timeout = await self._remaining_acquisition_timeout(
                 acquisition_deadline, execution_meter,
@@ -557,7 +603,7 @@ class InternetCapabilityService:
             try:
                 crawl_results = await asyncio.wait_for(
                     self._crawl_many(
-                        urls, request, page_budget=effective_max_urls,
+                        urls, request, page_budget=page_budget,
                         attempt_sink=crawl_attempts,
                         **({"execution_meter": execution_meter} if execution_meter is not None else {}),
                     ),
@@ -587,9 +633,6 @@ class InternetCapabilityService:
             else:
                 if mode == "structured_extract" and crawl_results:
                     crawl_results = await self._apply_extraction(crawl_results, request)
-                    if not any(page.get("extracted_content") for page in crawl_results):
-                        degraded = True
-                        warnings.append("No structured fields were extracted. Use a matching schema or selectors; model-based extraction requires a separately authorized runtime path.")
 
             processed_chunks = self.processor.process(crawl_results, request.query)
             await self._persist_article_documents(crawl_results, execution_context)
@@ -608,12 +651,16 @@ class InternetCapabilityService:
                 execution_context=execution_context,
                 search_providers=search_providers,
                 discovered_sources=discovered_sources,
+                research_hits=research_hits,
                 crawl_attempts=crawl_attempts,
                 crawl_elapsed_ms=crawl_elapsed_ms,
             )
 
         except asyncio.TimeoutError:
             degraded = True
+            if not urls and discovered_sources:
+                # Only previously selected discovery receipts survived.
+                urls = [source["url"] for source in discovered_sources]
             warnings.append(
                 "Internet acquisition stopped at its original time or execution budget limit."
             )
@@ -640,6 +687,7 @@ class InternetCapabilityService:
                 execution_context=execution_context,
                 search_providers=search_providers,
                 discovered_sources=discovered_sources,
+                research_hits=research_hits,
                 crawl_attempts=crawl_attempts,
                 crawl_elapsed_ms=crawl_elapsed_ms,
             )
@@ -670,6 +718,7 @@ class InternetCapabilityService:
                 execution_context=execution_context,
                 search_providers=search_providers,
                 discovered_sources=discovered_sources,
+                research_hits=research_hits,
                 crawl_attempts=crawl_attempts,
                 crawl_elapsed_ms=crawl_elapsed_ms,
                 status="permission_denied",
@@ -702,6 +751,7 @@ class InternetCapabilityService:
                 execution_context=execution_context,
                 search_providers=search_providers,
                 discovered_sources=discovered_sources,
+                research_hits=research_hits,
                 crawl_attempts=crawl_attempts,
                 crawl_elapsed_ms=crawl_elapsed_ms,
                 status="error",
@@ -716,69 +766,268 @@ class InternetCapabilityService:
         provider_sink: Optional[List[str]] = None,
         discovery_sink: Optional[List[Dict[str, Any]]] = None,
         execution_meter: Optional[ExecutionBudgetMeter] = None,
+        *,
+        mode: Optional[str] = None,
+        warning_sink: Optional[List[str]] = None,
+        research_hits: Optional[List[List[str]]] = None,
     ) -> Tuple[List[str], List[str]]:
-        """
-        Fetch unique URLs from the configured search provider.
+        """Discover bounded, source-diverse URLs through the configured registry.
 
-        This avoids importing plugin files directly. The caller should inject a
-        first-class search client/factory from Karen config/bootstrap.
+        The resolved CORTEX mode selects a supported provider filter, not a
+        second classifier. Keep incremental selected snippets for timeout
+        recovery; do not retain every rejected or over-limit candidate.
         """
-
         if max_urls <= 0:
             return [], []
 
+        effective_mode = mode or request.mode
+        prefer_recent = strategy.get("prefer_recent")
+        news_category = effective_mode in {"news", "stock_market"}
+        rank_recent = prefer_recent is True or (prefer_recent is None and news_category)
         client = self._resolve_search_client()
-        all_urls: List[str] = []
+        records: Dict[str, Dict[str, Any]] = {}
+        publication_times: Dict[str, datetime] = {}
         providers = provider_sink if provider_sink is not None else []
+        selected_urls: List[str] = []
+        observed_now = datetime.now(timezone.utc)
+        is_research = effective_mode == "deep_research"
+        hits = research_hits if research_hits is not None else []
+        preserve_for_crawl = 0
+        if is_research and execution_meter is not None:
+            # Scheduling constraint, not a new grant: keep up to two page
+            # requests available while allowing at least one discovery call.
+            remaining = max(0, execution_meter.budget.max_external_requests - execution_meter.external_requests)
+            preserve_for_crawl = min(2, max_urls, max(0, remaining - 1))
 
         query_limit = min(self.max_expanded_queries, request.max_subqueries or self.max_expanded_queries)
-        for search_query in list(queries)[:query_limit]:
+        if is_research and execution_meter is None:
+            # Do not widen legacy diagnostic traffic without an issued meter.
+            query_limit = min(query_limit, 2)
+        planned_queries = list(queries)[:query_limit]
+        for index, search_query in enumerate(planned_queries):
+            scheduling_constraint: Dict[str, int] = {}
+            if is_research and execution_meter is not None:
+                remaining = execution_meter.budget.max_external_requests - execution_meter.external_requests
+                available = remaining - preserve_for_crawl
+                if execution_meter.exhausted or available <= 0:
+                    break
+                # Give distinct planned angles an opportunity before one
+                # query monopolizes discovery through provider aggregation.
+                share = max(1, available // (len(planned_queries) - index))
+                scheduling_constraint["preserve_external_requests"] = remaining - share
+            query_hits: List[str] = []
+            if is_research:
+                # Append before awaiting: a timed-out/cancelled query is
+                # attempted but must not be counted as returned evidence.
+                hits.append(query_hits)
             try:
                 async with client as active_client:
                     response = await active_client.search(
                         query=search_query,
                         max_results=max_urls,
                         time_range=strategy.get("time_range"),
+                        **({"category": "news"} if news_category else {}),
+                        **scheduling_constraint,
                         **({"execution_meter": execution_meter} if execution_meter is not None else {}),
                     )
 
+                if warning_sink is not None and getattr(response, "error_code", None) == "search_provider_filter_unavailable":
+                    warning = "No eligible search provider supports the requested category or time filter."
+                    if warning not in warning_sink:
+                        warning_sink.append(warning)
                 provider = str(getattr(response, "provider", "") or "").strip()
-                if (
-                    provider
-                    and provider not in {"none", "unknown"}
-                    and provider not in providers
-                ):
-                    providers.append(provider)
-
-                for result in getattr(response, "results", []) or []:
-                    url = self._normalize_url(getattr(result, "url", None))
-                    if not url:
+                contributed = False
+                rows = getattr(response, "results", None)
+                for result in rows[:max_urls] if isinstance(rows, Sequence) else ():
+                    try:
+                        url = self._normalize_url(getattr(result, "url", None))
+                        if not url or not self._is_url_allowed(url, strategy):
+                            continue
+                    except (TypeError, ValueError):
                         continue
-
-                    if self._is_url_allowed(url, strategy):
-                        all_urls.append(url)
-                        if discovery_sink is not None and not any(item["url"] == url for item in discovery_sink):
-                            discovery_sink.append({
-                                "url": url,
-                                "title": str(getattr(result, "title", "") or urlparse(url).netloc),
-                                "snippet": str(getattr(result, "snippet", "") or ""),
-                                "publishedDate": getattr(result, "published_date", None),
-                                "evidence_level": "search_snippet",
-                                "search_provider": provider or "unknown",
-                            })
+                    contributed = True
+                    if is_research and url not in query_hits:
+                        query_hits.append(url)
+                    if url in records:
+                        continue
+                    reported, timestamp = reported_publication_date(
+                        getattr(result, "published_date", None), now=observed_now,
+                    )
+                    if timestamp is not None:
+                        publication_times[url] = timestamp
+                    title = getattr(result, "title", None)
+                    snippet = getattr(result, "snippet", None)
+                    records[url] = {
+                        "url": url,
+                        "title": title[:300] if isinstance(title, str) and title.strip() else urlparse(url).netloc,
+                        "snippet": snippet[:2000] if isinstance(snippet, str) else "",
+                        "publishedDate": reported,
+                        "evidence_level": "search_snippet",
+                        "search_provider": provider or "unknown",
+                    }
+                if contributed and provider and provider not in {"none", "unknown"} and provider not in providers:
+                    providers.append(provider)
+                ranked_urls = list(records)
+                if rank_recent:
+                    oldest = datetime.min.replace(tzinfo=timezone.utc)
+                    ranked_urls.sort(
+                        key=lambda url: (url in publication_times, publication_times.get(url, oldest)),
+                        reverse=True,
+                    )
+                if effective_mode in {"docs", "stock_market"}:
+                    selected_urls = self._select_affinity_tiers(
+                        ranked_urls, records, request, effective_mode, max_urls,
+                    )
+                elif is_research:
+                    selected_urls = self._select_research_urls(hits, ranked_urls, max_urls)
+                else:
+                    selected_urls = self._select_domain_diverse_urls(ranked_urls, max_urls)
+                if discovery_sink is not None:
+                    # Mutate the caller-owned sink only after a completed query,
+                    # so an outer acquisition timeout preserves bounded evidence.
+                    discovery_sink[:] = [records[url] for url in selected_urls]
 
             except Exception as exc:
                 logger.warning(
                     "internet_capability.search_query_failed",
-                    extra={
-                        "query": search_query,
-                        "error": str(exc),
-                    },
+                    extra={"error_type": type(exc).__name__},
                 )
 
-        unique_urls = list(dict.fromkeys(all_urls))
-        unique_providers = list(dict.fromkeys(providers))
-        return self._select_domain_diverse_urls(unique_urls, max_urls), unique_providers
+        if warning_sink is not None and selected_urls:
+            if effective_mode == "docs" and request.docs_version and not any(
+                self._hint_strength(records[url], request.docs_version, version=True)
+                for url in selected_urls
+            ):
+                warning_sink.append("Selected discovery results do not mention the requested documentation version; version unverified.")
+            if effective_mode == "stock_market" and (request.market_ticker or request.market_company) and not any(
+                self._hint_strength(records[url], request.market_ticker, ticker=True)
+                or self._hint_strength(records[url], request.market_company)
+                for url in selected_urls
+            ):
+                warning_sink.append("Selected discovery results do not mention the requested market target; relevance unverified.")
+        return selected_urls, list(dict.fromkeys(providers))
+
+    @staticmethod
+    def _select_research_urls(
+        query_hits: Sequence[Sequence[str]], ranked_urls: Sequence[str], limit: int,
+    ) -> List[str]:
+        """Round-robin query coverage, preferring different observed hosts.
+
+        A query returning a shared URL does not create a second source.
+        Provider order remains authoritative within each query bucket.
+        """
+        selected: List[str] = []
+        used: set[str] = set()
+        hosts: set[str] = set()
+
+        def add_one(candidates: Sequence[str], *, distinct_host: bool) -> bool:
+            for url in candidates:
+                host = (urlparse(url).hostname or "").lower().removeprefix("www.")
+                if url in used or not host or (distinct_host and host in hosts):
+                    continue
+                selected.append(url)
+                used.add(url)
+                hosts.add(host)
+                return True
+            return False
+
+        if limit <= 0:
+            return selected
+        # Cover each completed query with a distinct host when possible.
+        # Repeated links from different queries never multiply sources.
+        represented: set[int] = set()
+        for distinct_host in (True, False):
+            for index, candidates in enumerate(query_hits):
+                if len(selected) >= limit:
+                    return selected
+                if index not in represented and add_one(candidates, distinct_host=distinct_host):
+                    represented.add(index)
+
+        # Fill remaining slots in provider order with diversity first.
+        for distinct_host in (True, False):
+            while len(selected) < limit:
+                before = len(selected)
+                add_one(ranked_urls, distinct_host=distinct_host)
+                if len(selected) == before:
+                    break
+        return selected
+
+    @staticmethod
+    def _matches_retrieval_hint(
+        text: str, hint: Optional[str], *, version: bool = False, ticker: bool = False,
+    ) -> bool:
+        """Match a literal selector, not an arbitrary substring or regex."""
+        if not hint:
+            return False
+        if version:
+            # Match 1.2 or v1.2 without treating 1.20, 1.2.3 or 1.2-rc as 1.2.
+            numeric = re.fullmatch(r"v?(\d+(?:\.\d+)*)(.*)", hint, re.IGNORECASE)
+            if numeric:
+                literal = re.escape(numeric.group(1) + numeric.group(2))
+                return re.search(rf"(?<![\w.])v?{literal}(?![\w+-]|\.[\w])", text, re.IGNORECASE) is not None
+        if ticker:
+            # Avoid treating everyday words such as "a", "on", or "it"
+            # as an explicit ticker mention.
+            literal = re.escape(hint.removeprefix("$"))
+            return bool(literal and re.search(rf"(?<!\w)\$?{literal}(?![\w]|\.[\w])", text))
+        literal = r"[\s_/-]+".join(re.escape(part) for part in hint.split())
+        return re.search(rf"(?<!\w){literal}(?!\w)", text, re.IGNORECASE) is not None
+
+    @classmethod
+    def _hint_strength(
+        cls, record: Mapping[str, Any], hint: Optional[str], *, version: bool = False, ticker: bool = False,
+    ) -> int:
+        """Discovery affinity only: title/path beats a mention in a snippet.
+
+        Ignore arbitrary URL query strings and never certify a publisher or
+        version using unverified provider text.
+        """
+        parsed = urlparse(str(record.get("url") or ""))
+        identity = " ".join((parsed.hostname or "", unquote(parsed.path), str(record.get("title") or "")))
+        if cls._matches_retrieval_hint(identity, hint, version=version, ticker=ticker):
+            return 2
+        if cls._matches_retrieval_hint(str(record.get("snippet") or ""), hint, version=version, ticker=ticker):
+            return 1
+        return 0
+
+    @classmethod
+    def _select_affinity_tiers(
+        cls,
+        ranked_urls: Sequence[str],
+        records: Mapping[str, Mapping[str, Any]],
+        request: InternetSearchRequest,
+        mode: str,
+        limit: int,
+    ) -> List[str]:
+        """Preserve discovery/provider order within equally relevant tiers.
+
+        Domain diversity must not displace a better explicit version/product
+        match with unrelated evidence from a different host.
+        """
+        def affinity(url: str) -> Tuple[int, ...]:
+            row = records[url]
+            if mode == "docs":
+                product = cls._hint_strength(row, request.docs_product)
+                version = cls._hint_strength(row, request.docs_version, version=True)
+                doc_type = max(
+                    (cls._hint_strength(row, hint) for hint in request.docs_target_doc_types),
+                    default=0,
+                )
+                return (int(product > 0), int(version > 0), product, version, doc_type)
+            ticker = cls._hint_strength(row, request.market_ticker, ticker=True)
+            company = cls._hint_strength(row, request.market_company)
+            return (int(ticker > 0) + int(company > 0), max(ticker, company))
+
+        tiers: Dict[Tuple[int, ...], List[str]] = {}
+        for url in ranked_urls:
+            tiers.setdefault(affinity(url), []).append(url)
+
+        selected: List[str] = []
+        for key in sorted(tiers, reverse=True):
+            selected.extend(cls._select_domain_diverse_urls(tiers[key], limit - len(selected)))
+            if len(selected) >= limit:
+                break
+        return selected
 
     @staticmethod
     def _select_domain_diverse_urls(urls: Sequence[str], limit: int) -> List[str]:
@@ -855,12 +1104,9 @@ class InternetCapabilityService:
         seed_hosts = {(urlparse(url).hostname or "").lower() for url in pending}
         succeeded: List[Dict[str, Any]] = []
         attempts = 0
-        extraction_strategy = (
-            self.crawler._build_extraction_strategy(request.extraction)
-            if request.extraction and request.extraction.get("type") in {"css", "xpath"}
-            and hasattr(self.crawler, "_build_extraction_strategy")
-            else None
-        )
+        # Acquisition never executes an extraction DSL or model. The canonical
+        # deterministic extractor evaluates validated field rules on fetched pages.
+        extraction_strategy = None
 
         for depth in range(max_depth + 1):
             batch = pending[:limit - attempts]
@@ -913,6 +1159,9 @@ class InternetCapabilityService:
                 ):
                     continue
                 page["depth"] = depth
+                # All fetched evidence belongs to the admitted final destination,
+                # not merely the seed URL. Discovery retains the original link.
+                page["url"] = destination
                 successful.append(page)
             succeeded.extend(successful)
 
@@ -962,54 +1211,93 @@ class InternetCapabilityService:
         execution_context: ExecutionContext,
         search_providers: Sequence[str] = (),
         discovered_sources: Sequence[Dict[str, Any]] = (),
+        research_hits: Sequence[Sequence[str]] = (),
         status: str = "ok",
         crawl_attempts: Sequence[str] = (),
         crawl_elapsed_ms: int = 0,
     ) -> Dict[str, Any]:
         execution_time_ms = int((time.perf_counter() - start_time) * 1000)
 
-        sources = self._build_sources(crawl_results)
-        fetched_urls = {item["url"] for item in sources}
+        # The selected source records, not raw crawler output, own the public
+        # evidence boundary. A ranked passage can never create a new source.
+        sources = (
+            self._build_sources(crawl_results, ranked_chunks=processed_chunks)
+            if status != "permission_denied" else []
+        )
+        source_urls = {item["url"] for item in sources}
         if status != "permission_denied":
             for discovered in discovered_sources:
-                if discovered["url"] not in fetched_urls:
-                    snippet_text = self.processor.clean_excerpt(str(discovered.get("snippet") or ""), 1000)
-                    sources.append({
-                        "id": f"source_{len(sources)}",
-                        **discovered,
-                        "domain": urlparse(discovered["url"]).netloc,
-                        "content": snippet_text,
-                        "full_content": snippet_text,
-                        "markdown": snippet_text,
-                    })
-                    fetched_urls.add(discovered["url"])
-        results = self._build_results(processed_chunks)
-        if not results and sources:
-            # When crawl yields no chunks, preserve discovered search snippets as evidence cards
-            results = self._build_results([
-                {
-                    "chunk_id": f"chunk_snippet_{idx}",
-                    "content": s.get("snippet") or s.get("title") or "",
-                    "url": s.get("url") or "",
-                    "score": 0.5,
-                    "metadata": {
-                        "evidence_level": s.get("evidence_level", "search_snippet"),
-                        "provider": s.get("search_provider", "unknown"),
-                    },
-                }
-                for idx, s in enumerate(sources)
-                if s.get("snippet") or s.get("title")
-            ])
+                url = self._normalize_url(discovered.get("url"))
+                if not url or url in source_urls:
+                    continue
+                snippet = self.processor.clean_excerpt(discovered.get("snippet") or "", 1000)
+                title = self.processor.clean_excerpt(discovered.get("title") or "", 300)
+                sources.append({
+                    **self._source_identity(len(sources), url),
+                    "url": url,
+                    "title": title or urlparse(url).netloc,
+                    "domain": urlparse(url).netloc,
+                    "snippet": snippet,
+                    "content": snippet,
+                    "publishedDate": discovered.get("publishedDate"),
+                    "search_provider": discovered.get("search_provider") or "unknown",
+                    "evidence_level": "search_snippet",
+                })
+                source_urls.add(url)
+        results = self._build_results(processed_chunks, sources)
         if not sources and not results and status == "ok":
             status = "no_results"
         # Read-only provenance projection over this already-authorized response.
         # Never treat the resulting graph as persisted memory or inferred claims.
-        from ai_karen_engine.services.search.evidence_graph_projection import (
-            project_search_evidence_graph,
-        )
-
         evidence_graph = project_search_evidence_graph(sources, results)
-        citations = self._generate_citations(crawl_results, processed_chunks)
+        citations = self._generate_citations(sources, results)
+        research_insight = None
+        if mode == "deep_research" and status != "permission_denied":
+            research_insight, research_warning = self._research_coverage(
+                expanded_queries, research_hits, sources, results,
+            )
+            if research_warning:
+                warnings = [*warnings, research_warning]
+
+        aggregated_extracted_data = None
+        if mode == "structured_extract" and status != "permission_denied":
+            try:
+                spec = extraction_spec(request.extraction)
+            except ValueError:
+                spec = None
+            if spec is not None:
+                requested_fields = [rule.name for rule in spec.rules]
+                records = []
+                for source in sources:
+                    fields = source.get("extracted_data")
+                    if source.get("evidence_level") != "fetched_page" or fields is None:
+                        continue
+                    records.append({
+                        "source_id": source["id"], "source_url": source["url"],
+                        "fields": fields,
+                        "missing_fields": [name for name in requested_fields if name not in fields],
+                    })
+                matched = sum(bool(record["fields"]) for record in records)
+                extraction_status = (
+                    "unavailable" if not records else "no_match" if not matched else
+                    "complete" if len(records) == len(crawl_results)
+                    and len(crawl_attempts) <= len(crawl_results)
+                    and all(not record["missing_fields"] for record in records)
+                    else "partial"
+                )
+                aggregated_extracted_data = {
+                    "status": extraction_status, "method": spec.method,
+                    "requested_fields": requested_fields, "records": records,
+                    "pages_attempted": len(crawl_attempts), "pages_fetched": len(crawl_results),
+                }
+                if extraction_status != "complete":
+                    degraded = True
+                    warnings = [*warnings, (
+                        "Structured extraction is incomplete: "
+                        f"{matched} of {len(crawl_results)} fetched pages yielded attributable fields "
+                        f"({extraction_status})."
+                    )]
+
         diagnostics = self._build_diagnostics(
             mode=mode,
             strategy=strategy,
@@ -1022,33 +1310,6 @@ class InternetCapabilityService:
             warnings=list(warnings),
             status=status,
         )
-
-        # Aggregate extracted data if multiple sources have it
-        aggregated_extracted_data = {}
-        for s in (sources or []):
-            if s.get("extracted_data"):
-                # If it's a list, we append it; if it's a dict, we merge it
-                s_data = s["extracted_data"]
-                if isinstance(s_data, list):
-                    if "items" not in aggregated_extracted_data:
-                        aggregated_extracted_data["items"] = []
-                    aggregated_extracted_data["items"].extend(s_data)
-                elif isinstance(s_data, dict):
-                    aggregated_extracted_data.update(s_data)
-                else:
-                    if "raw" not in aggregated_extracted_data:
-                        aggregated_extracted_data["raw"] = []
-                    aggregated_extracted_data["raw"].append(s_data)
-
-        # Merge top-level extraction data if present (e.g. from mode-specific logic)
-        if request.extraction and "items" not in aggregated_extracted_data and not aggregated_extracted_data:
-            # Check if any crawl results had it directly
-            for r in crawl_results:
-                if r.get("extracted_content"):
-                    ec = r["extracted_content"]
-                    if isinstance(ec, dict): aggregated_extracted_data.update(ec)
-                    elif isinstance(ec, list):
-                        aggregated_extracted_data.setdefault("items", []).extend(ec)
 
         response = {
             "query": request.query,
@@ -1068,7 +1329,7 @@ class InternetCapabilityService:
             "citations": citations or [],
             "results": results or [],
             "extractedData": aggregated_extracted_data or None,
-            "insights": self._build_insights(
+            "insights": ([research_insight] if research_insight else []) + self._build_insights(
                 mode=mode,
                 sources=sources,
                 results=results,
@@ -1188,15 +1449,26 @@ class InternetCapabilityService:
         This is deterministic query planning, not a claim of model reasoning.
         """
         query = request.query
+        hints: Sequence[Tuple[Optional[str], bool, bool]] = ()
         if mode == "docs":
-            for term in request.docs_query_terms:
-                if term.casefold() not in query.casefold():
-                    query = f"{query} {term}"
+            hints = (
+                (request.docs_product, False, False),
+                (request.docs_version, True, False),
+                *((term, False, False) for term in request.docs_target_doc_types),
+            )
+        elif mode == "stock_market":
+            hints = ((request.market_ticker, False, True), (request.market_company, False, False))
+        for term, version, ticker in hints:
+            if term and not self._matches_retrieval_hint(query, term, version=version, ticker=ticker):
+                query = f"{query} {term}"
         limit = min(self.max_expanded_queries, request.max_subqueries or self.max_expanded_queries)
-        return self._generate_queries(query)[:limit]
+        return self._generate_queries(query, research=mode == "deep_research", limit=limit)[:limit]
 
-    def _generate_queries(self, query: str) -> List[str]:
-        generated = self.planner.generate_queries(query) or [query]
+    def _generate_queries(self, query: str, *, research: bool = False, limit: int = 5) -> List[str]:
+        generated = (
+            self.planner.generate_queries(query, research=True, limit=limit)
+            if research else self.planner.generate_queries(query)
+        ) or [query]
         normalized = []
         for item in generated:
             value = " ".join(str(item or "").split())
@@ -1336,179 +1608,31 @@ class InternetCapabilityService:
         crawl_results: List[Dict[str, Any]],
         request: InternetSearchRequest,
     ) -> List[Dict[str, Any]]:
-        if not request.extraction:
-            return crawl_results
-
-        extraction = dict(request.extraction or {})
-        extraction_type = extraction.get("type")
-        schema = extraction.get("schema")
-        instruction = extraction.get("instruction")
-        target_selectors = extraction.get("target_selectors") or {}
+        try:
+            spec = extraction_spec(request.extraction)
+        except ValueError:
+            spec = None
 
         extracted_results = []
-        for result in crawl_results:
-            html = result.get("html") or result.get("cleaned_html") or ""
-            markdown = result.get("markdown") or ""
-            text = result.get("text") or ""
-
-            # Crawling is data acquisition, not an inference authorization.
-            # Preserve deterministic native extraction if it actually ran.
-            extracted = result.get("extracted_content")
-            if extraction_type == "llm":
-                extracted = None
-            elif not extracted:
-                if extraction_type == "xpath":
-                    extracted = self._extract_xpath(html, target_selectors)
-                elif extraction_type == "css":
-                    extracted = self._extract_css(html, target_selectors)
-                elif schema:
-                    extracted = self._extract_schema(markdown, text, html, schema)
-                elif target_selectors:
-                    extracted = self._extract_css(html, target_selectors)
-                elif instruction:
-                    extracted = self._extract_instruction(text, instruction)
-
-            if extracted:
-                result = dict(result)
-                result["extracted_content"] = extracted
-                result["extraction_type"] = "structured"
-            elif extraction_type == "llm":
-                result = dict(result)
-                result.pop("extracted_content", None)
-
-            extracted_results.append(result)
-
-        return extracted_results
-
-    def _extract_jsonld(self, html: str) -> List[Dict[str, Any]]:
-        import re
-        import json
-
-        if not html:
-            return []
-
-        matches = re.findall(r'<script[^>]+type="application/ld\+json"[^>]*>(.*?)</script>', html, re.DOTALL | re.IGNORECASE)
-        results = []
-        for match in matches:
-            try:
-                data = json.loads(match)
-                if isinstance(data, dict):
-                    results.append(data)
-                elif isinstance(data, list):
-                    results.extend([item for item in data if isinstance(item, dict)])
-            except json.JSONDecodeError:
-                continue
-        return results
-
-    def _extract_css(self, html: str, selectors: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        from bs4 import BeautifulSoup
-
-        if not html or not selectors:
-            return None
-
-        soup = BeautifulSoup(html, "html.parser")
-        extracted: Dict[str, Any] = {}
-
-        for field, selector in selectors.items():
-            if isinstance(selector, str):
-                elements = soup.select(selector)
-                if elements:
-                    extracted[field] = elements[0].get_text(strip=True)
-            elif isinstance(selector, dict):
-                css = selector.get("css") or selector.get("selector")
-                attr = selector.get("attr")
-                if css:
-                    elements = soup.select(css)
-                    if elements:
-                        if attr:
-                            extracted[field] = elements[0].get(attr, "")
-                        else:
-                            extracted[field] = elements[0].get_text(strip=True)
-
-        return extracted or None
-
-    def _extract_xpath(self, html: str, selectors: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        try:
-            from lxml import etree
-
-            if not html or not selectors:
-                return None
-
-            tree = etree.HTML(html)
-            extracted: Dict[str, Any] = {}
-
-            for field, selector in selectors.items():
-                if isinstance(selector, str):
-                    nodes = tree.xpath(selector)
-                    if nodes:
-                        text = nodes[0].text_content() if hasattr(nodes[0], "text_content") else str(nodes[0])
-                        extracted[field] = text.strip()
-                elif isinstance(selector, dict):
-                    xpath = selector.get("xpath") or selector.get("selector")
-                    attr = selector.get("attr")
-                    if xpath:
-                        nodes = tree.xpath(xpath)
-                        if nodes:
-                            if attr:
-                                extracted[field] = nodes[0].get(attr, "")
-                            else:
-                                text = nodes[0].text_content() if hasattr(nodes[0], "text_content") else str(nodes[0])
-                                extracted[field] = text.strip()
-
-            return extracted or None
-        except ImportError:
-            logger.debug("lxml not available for XPath extraction")
-            return None
-
-    def _extract_schema(
-        self,
-        markdown: str,
-        text: str,
-        html: str,
-        schema: Any,
-    ) -> Optional[Dict[str, Any]]:
-        if not schema:
-            return None
-
-        if isinstance(schema, dict):
-            fields = schema.get("fields", schema)
-        elif isinstance(schema, list):
-            fields = {item: "" for item in schema}
-        else:
-            return None
-
-        source = markdown or text or html
-        if not source:
-            return None
-
-        extracted: Dict[str, Any] = {}
-        for field, pattern in fields.items() if isinstance(fields, dict) else []:
-            if isinstance(pattern, str):
-                import re
-                match = re.search(pattern, source, re.IGNORECASE)
-                if match:
-                    extracted[field] = match.group(1) if match.groups() else match.group(0)
-            elif callable(pattern):
+        for page in crawl_results:
+            result = dict(page)
+            # Never elevate arbitrary crawler-native output into a field receipt.
+            result.pop("extracted_content", None)
+            result.pop("_structured_extraction", None)
+            if spec is not None:
                 try:
-                    extracted[field] = pattern(source)
-                except Exception:
-                    continue
-
-        return extracted or None
-
-    def _extract_instruction(self, text: str, instruction: str) -> Optional[Dict[str, Any]]:
-        if not text or not instruction:
-            return None
-
-        instruction_lower = instruction.lower()
-        if "list" in instruction_lower or "extract all" in instruction_lower:
-            lines = [line.strip() for line in text.splitlines() if line.strip()]
-            return {"items": lines[:50], "count": len(lines[:50])}
-
-        if "summary" in instruction_lower or "summarize" in instruction_lower:
-            return {"summary": self._summarize_text(text, 500)}
-
-        return {"text": self._summarize_text(text, 1000)}
+                    record = extract_page(result, spec)
+                except ImportError:
+                    # Optional parser unavailable; do not fabricate extracted data.
+                    logger.warning("Structured extraction parser unavailable", extra={"method": spec.method})
+                else:
+                    result["_structured_extraction"] = record
+                    if record.fields:
+                        result["extracted_content"] = {
+                            name: field["value"] for name, field in record.fields.items()
+                        }
+            extracted_results.append(result)
+        return extracted_results
 
     async def _extract_llm_fallback(
         self,
@@ -1535,7 +1659,10 @@ class InternetCapabilityService:
             if isinstance(item, dict):
                 if item.get("success") is False:
                     continue
-                normalized.append(item)
+                normalized.append({
+                    key: value for key, value in item.items()
+                    if key not in {"_structured_extraction", "extracted_content"}
+                })
                 continue
 
             if getattr(item, "success", True) is False:
@@ -1562,72 +1689,51 @@ class InternetCapabilityService:
 
         return normalized
 
+    @staticmethod
+    def _source_identity(index: int, url: str) -> Dict[str, str]:
+        """One response-local identity shared by sources, passages and citations."""
+        return {
+            "id": f"source_{index}",
+            "evidence_id": f"evidence_{index}_{hashlib.md5(url.encode()).hexdigest()[:8]}",
+        }
+
     def _generate_citations(
         self,
-        crawl_results: Sequence[Dict[str, Any]],
-        processed_chunks: Sequence[Dict[str, Any]],
+        sources: Sequence[Dict[str, Any]],
+        results: Sequence[Dict[str, Any]],
     ) -> List[Dict[str, Any]]:
+        """Project retrieved references from delivered fetched evidence only.
+
+        This is not the runtime's answer-claim citation validator. Discovery
+        snippets remain source cards and cannot become fetched citations.
+        """
+        ranked_by_source: Dict[str, str] = {}
+        for result in results:
+            metadata = result.get("metadata") or {}
+            if metadata.get("evidence_level") == "fetched_page" and result.get("content"):
+                ranked_by_source.setdefault(metadata["source_id"], result["content"])
+
         citations: List[Dict[str, Any]] = []
-
-        cited_urls = set()
-        for idx, result in enumerate(list(crawl_results)[:20]):
-            url = result.get("url", "")
-            normalized_url = self._normalize_url(url)
-            if not normalized_url or normalized_url in cited_urls:
+        for source in sources:
+            if source.get("evidence_level") != "fetched_page":
                 continue
-
-            cited_urls.add(normalized_url)
-
-            metadata = result.get("metadata", {}) or {}
-            title = (
-                metadata.get("title")
-                or metadata.get("og:title")
-                or result.get("title")
-                or urlparse(normalized_url).netloc
-            )
-            preview = result.get("text") or result.get("markdown") or ""
-
-            citations.append(
-                {
-                    "id": f"citation_{len(citations)}",
-                    "evidence_id": f"evidence_{len(citations)}_{hashlib.md5(normalized_url.encode()).hexdigest()[:8]}",
-                    "url": normalized_url,
-                    "title": title,
-                    "snippet": self._summarize_text(preview, 240),
-                    "index": len(citations),
-                    "metadata": {
-                        "source": "web_search",
-                        "domain": urlparse(normalized_url).netloc,
-                    },
-                }
-            )
-
-        if citations:
-            return citations
-
-        for idx, chunk in enumerate(list(processed_chunks)[:20]):
-            url = self._normalize_url(chunk.get("url"))
-            if not url or url in cited_urls:
+            excerpt = ranked_by_source.get(source["id"]) or source.get("content") or ""
+            if not excerpt.strip():
                 continue
-
-            cited_urls.add(url)
-            content = chunk.get("content", "") or ""
-
-            citations.append(
-                {
-                    "id": f"citation_{idx}",
-                    "evidence_id": f"evidence_{idx}_{hashlib.md5(url.encode()).hexdigest()[:8]}",
-                    "url": url,
-                    "title": self._chunk_title(content, url, idx),
-                    "snippet": self._summarize_text(content, 240),
-                    "index": idx,
-                    "metadata": {
-                        "source": "processed_chunk",
-                        "domain": urlparse(url).netloc,
-                    },
-                }
-            )
-
+            citations.append({
+                "id": f"citation_{len(citations)}",
+                "sourceId": source["id"],
+                "evidence_id": source["evidence_id"],
+                "url": source["url"],
+                "title": source["title"],
+                "snippet": self._summarize_text(excerpt, 240),
+                "index": len(citations),
+                "metadata": {
+                    "source": "web_search",
+                    "domain": source["domain"],
+                    "evidence_level": "fetched_page",
+                },
+            })
         return citations
 
     async def _persist_article_documents(
@@ -1664,16 +1770,36 @@ class InternetCapabilityService:
     def _build_sources(
         self,
         crawl_results: Sequence[Dict[str, Any]],
+        *, ranked_chunks: Sequence[Dict[str, Any]] = (),
     ) -> List[Dict[str, Any]]:
         sources: List[Dict[str, Any]] = []
         seen_urls = set()
 
-        for result in list(crawl_results)[:10]:
+        # Acquisition is bounded to 25 pages. The source-first workspace shows
+        # the leading cards, so prioritize ranked document revisions even when
+        # every acquired page fits; fill remaining slots in acquisition order.
+        candidates = list(crawl_results)[:25]
+        ranked_by_revision = {}
+        if ranked_chunks:
+            priority = {}
+            for chunk in ranked_chunks:
+                url = self._normalize_url(chunk.get("url"))
+                if url:
+                    identity = (url, chunk.get("content_hash"))
+                    priority.setdefault(identity, len(priority))
+                    if isinstance(chunk.get("content"), str) and chunk["content"].strip():
+                        ranked_by_revision.setdefault(identity, chunk["content"])
+            candidates.sort(key=lambda row: priority.get((
+                self._normalize_url(row.get("url")),
+                hashlib.sha256(self.processor.document_text(row).encode()).hexdigest(),
+            ), len(priority)))
+
+        for result in candidates:
+            if len(sources) >= MAX_EVIDENCE_SOURCES:
+                break
             url = self._normalize_url(result.get("url"))
             if not url or url in seen_urls:
                 continue
-
-            seen_urls.add(url)
 
             metadata = result.get("metadata", {}) or {}
             title = (
@@ -1683,23 +1809,29 @@ class InternetCapabilityService:
                 or urlparse(url).netloc
             )
             clean_passages = self.processor._chunk([result])
-            if not clean_passages:
+            extraction = result.get("_structured_extraction")
+            extracted_fields = extraction.fields if isinstance(extraction, PageExtraction) else None
+            if not clean_passages and not extracted_fields:
                 continue
-            preview_source = clean_passages[0]["content"]
+            seen_urls.add(url)
+            preview_source = (
+                clean_passages[0]["content"] if clean_passages else
+                next(iter(extracted_fields.values()))["evidence"]
+            )
             readable_content = self.processor.readable_preview(result)
             # Keep the actual document separate from the ranked excerpt. Bounded
             # inline content is a preview, never silently described as complete.
-            document = str(result.get("markdown") or result.get("text") or "")
+            document = self.processor.document_text(result)
             max_inline_chars = 32000
-            article_complete = len(document) <= max_inline_chars
+            article_complete = bool(document) and len(document) <= max_inline_chars
             article_body = document[:max_inline_chars]
             bounded_markdown = article_body if article_complete else None
             content_hash = hashlib.sha256(document.encode()).hexdigest()
+            preview_source = ranked_by_revision.get((url, content_hash), preview_source)
 
             sources.append(
                 {
-                    "id": f"source_{len(sources)}",
-                    "evidence_id": f"evidence_{len(sources)}_{hashlib.md5(url.encode()).hexdigest()[:8]}",
+                    **self._source_identity(len(sources), url),
                     "url": url,
                     "canonical_url": url,
                     "evidence_level": "fetched_page",
@@ -1713,13 +1845,13 @@ class InternetCapabilityService:
                     "article_preview": article_body if not article_complete else None,
                     "article_complete": article_complete,
                     "article_char_count": len(document),
-                    "content_ref": f"content:{content_hash[:16]}",
+                    "content_ref": f"content:{content_hash}",
                     "article_id": result.get("article_id"),
-                    "content_hash": content_hash[:16],
-                    "extracted_data": None,  # Raw structured output is not a consumer-safe unbounded field.
-                    "publishedDate": metadata.get("published_date")
-                    or metadata.get("date")
-                    or metadata.get("article:published_time"),
+                    "content_hash": content_hash,
+                    "extracted_data": extracted_fields,  # Only bounded, locally validated field receipts.
+                    "publishedDate": reported_publication_date(
+                        metadata.get("published_date") or metadata.get("article:published_time")
+                    )[0],
                     "links": [],
                     "media": {},
                 }
@@ -1730,26 +1862,70 @@ class InternetCapabilityService:
     def _build_results(
         self,
         processed_chunks: Sequence[Dict[str, Any]],
+        sources: Sequence[Dict[str, Any]],
     ) -> List[Dict[str, Any]]:
+        """Bind every result to a delivered source; retain ranking only when observed."""
+        fetched = {
+            source["url"]: source for source in sources
+            if source.get("evidence_level") == "fetched_page"
+        }
         results: List[Dict[str, Any]] = []
 
-        for chunk in list(processed_chunks)[:12]:
-            content = chunk.get("content", "") or ""
-            url = self._normalize_url(chunk.get("url")) or ""
+        def row(source: Dict[str, Any], *, item_id: str, content: str, title: str) -> Dict[str, Any]:
+            level = source["evidence_level"]
+            return {
+                "id": item_id,
+                "title": title,
+                "url": source["url"],
+                "domain": source["domain"],
+                "snippet": self._summarize_text(content, 280),
+                "content": content[:MAX_EVIDENCE_PASSAGE_CHARS],
+                "evidence_level": level,
+                "metadata": {
+                    "source_id": source["id"],
+                    "evidence_id": source["evidence_id"],
+                    "evidence_level": level,
+                    **({"content_hash": source["content_hash"],
+                        "passage_sha256": hashlib.sha256(content[:MAX_EVIDENCE_PASSAGE_CHARS].encode()).hexdigest()}
+                       if level == "fetched_page" else {}),
+                    **({"provider": source["search_provider"]}
+                       if level == "search_snippet" else {}),
+                },
+            }
 
-            results.append(
-                {
-                    "id": chunk.get("chunk_id", f"chunk_{len(results)}"),
-                    "title": self._chunk_title(content, url, len(results)),
-                    "url": url,
-                    "domain": urlparse(url).netloc if url else "",
-                    "snippet": self._summarize_text(content, 280),
-                    "content": content[:1500],
-                    "score": float(chunk.get("score", 0.0) or 0.0),
-                    "metadata": chunk.get("metadata", {}) or {},
-                }
+        for chunk in processed_chunks:
+            if len(results) >= MAX_EVIDENCE_PASSAGES:
+                break
+            url = self._normalize_url(chunk.get("url"))
+            source = fetched.get(url)
+            content = chunk.get("content")
+            if (
+                source is None or chunk.get("content_hash") != source.get("content_hash")
+                or not isinstance(content, str) or not content.strip()
+                or len(content) > MAX_EVIDENCE_PASSAGE_CHARS
+            ):
+                continue
+            item = row(
+                source, item_id=chunk.get("chunk_id", f"chunk_{len(results)}"),
+                content=content, title=self._chunk_title(content, source["url"], len(results)),
             )
+            score = chunk.get("score")
+            if type(score) in (int, float) and -1e9 <= score <= 1e9 and math.isfinite(score):
+                item["score"] = score
+                if chunk.get("ranking_basis") in ("passage_lexical", "source_context"):
+                    item["metadata"]["ranking_basis"] = chunk["ranking_basis"]
+            results.append(item)
 
+        # A discovery title or a readable source preview is useful in the
+        # absence of ranked passages, but has no observed lexical score.
+        if not results:
+            for source in sources[:MAX_EVIDENCE_PASSAGES]:
+                content = source.get("content") or source.get("snippet") or source.get("title") or ""
+                if content.strip():
+                    results.append(row(
+                        source, item_id=f"preview_{source['id']}", content=content,
+                        title=source["title"],
+                    ))
         return results
 
     def _build_summary(
@@ -1789,6 +1965,39 @@ class InternetCapabilityService:
             "These links are not a generated or verified answer."
         )
 
+    @staticmethod
+    def _research_coverage(
+        planned: Sequence[str], hits: Sequence[Sequence[str]], sources: Sequence[Mapping[str, Any]],
+        results: Sequence[Mapping[str, Any]] = (),
+    ) -> Tuple[str, Optional[str]]:
+        """Describe observed acquisition, not completeness or claim support."""
+        attempted = len(hits)
+        with_links = sum(bool(urls) for urls in hits)
+        fetched = {str(source.get("url")) for source in sources if source.get("evidence_level") == "fetched_page"}
+        with_fetched = sum(bool(fetched.intersection(urls)) for urls in hits)
+        direct = {
+            str(result.get("url")) for result in results
+            if result.get("url") in fetched
+            and result.get("evidence_level") == "fetched_page"
+            and isinstance(result.get("metadata"), Mapping)
+            and result["metadata"].get("ranking_basis") == "passage_lexical"
+            and type(result.get("score")) in (int, float)
+            and math.isfinite(result["score"]) and result["score"] > 0
+        }
+        with_direct = sum(bool(direct.intersection(urls)) for urls in hits)
+        insight = (
+            f"Research discovery: {attempted}/{len(planned)} planned searches attempted; "
+            f"{with_links} returned eligible links; {with_fetched} linked to at least one fetched source; "
+            f"{with_direct} linked to a selected lexical passage. "
+            "Coverage does not establish complete research or verified claims."
+        )
+        warning = None
+        if attempted < len(planned) or with_links < attempted or with_fetched < len(planned):
+            warning = "Research coverage is partial; some planned angles lack fetched source evidence."
+        elif with_direct < len(planned):
+            warning = "Research coverage is partial; some planned angles lack selected lexical passages."
+        return insight, warning
+
     def _build_insights(
         self,
         *,
@@ -1800,9 +2009,9 @@ class InternetCapabilityService:
         degraded: bool,
     ) -> List[str]:
         insights = [
-            f"Mode classified as {mode}.",
+            f"Search mode: {mode}.",
             f"Discovered {urls_found} candidate URLs and crawled {pages_crawled} pages.",
-            f"Prepared {len(results)} ranked result cards from live crawl output.",
+            f"Prepared {len(results)} result cards from available search evidence.",
         ]
 
         if sources:

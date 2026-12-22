@@ -17,6 +17,7 @@ class ModelCapability(str, Enum):
     CODING = "coding"
     SEMANTIC_ASSESSMENT = "semantic_assessment"
     MEMORY_EXTRACTION = "memory_extraction"
+    SEARCH_SEMANTIC_EXTRACTION = "search_semantic_extraction"
     TOOL_SELECTION = "tool_selection"
     SUMMARIZATION = "summarization"
     MULTILINGUAL_INTERACTION = "multilingual_interaction"

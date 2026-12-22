@@ -95,7 +95,19 @@ class WebSearchTool(BaseTool):
                     type=bool,
                     description="Prefer recently published sources",
                     required=False,
-                )
+                ),
+                ToolParameter(
+                    name="docs_hints",
+                    type=dict,
+                    description="Documentation product, version and target document types",
+                    required=False,
+                ),
+                ToolParameter(
+                    name="max_subqueries",
+                    type=int,
+                    description="Bounded deep research query count",
+                    required=False,
+                ),
             ],
             return_type=dict,
             examples=[
@@ -130,6 +142,15 @@ class WebSearchTool(BaseTool):
         for key in ("time_range", "prefer_recent"):
             if key in parameters:
                 config_override[key] = parameters[key]
+        if "docs_hints" in parameters:
+            if mode != "docs" or not isinstance(parameters["docs_hints"], dict):
+                raise ValueError("Documentation hints require docs mode")
+            config_override["docs_hints"] = parameters["docs_hints"]
+        if "max_subqueries" in parameters:
+            count = parameters["max_subqueries"]
+            if mode != "deep_research" or type(count) is not int or not 1 <= count <= 5:
+                raise ValueError("Invalid deep research subquery limit")
+            config_override["max_subqueries"] = count
         if mode == "weather" and any(
             key in config_override
             for key in ("allowed_domains", "blocked_domains", "time_range", "prefer_recent")

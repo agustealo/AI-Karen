@@ -16,6 +16,7 @@ from ai_karen_engine.core.cortex.routing_intents import (
     parse_owner_generated_text_request,
     parse_research_handoff_question,
     resolve_capability_decision,
+    resolve_search_mode,
 )
 from ai_karen_engine.core.reasoning.contracts import normalize_reasoning_modes
 from ai_karen_engine.core.runtime.chat_runtime_contract import (
@@ -581,7 +582,17 @@ class CortexExecutionDecider:
             }
         )
 
+        # Bind the mode to the server-produced decision, never to request
+        # metadata. Runtime still independently admits the capability and meter.
+        retrieval = getattr(request, "search_retrieval_options", None)
+        automatic_search_mode = (
+            resolve_search_mode(routing_text, "auto")
+            if getattr(retrieval, "mode", None) == "auto"
+            and analysis.get("intent") in {"search.general", "search.weather"}
+            else None
+        )
         return ExecutionDecision(
+            automatic_search_mode=automatic_search_mode,
             execution_mode=execution_mode,
             graph_required=graph_required,
             topology=topology,

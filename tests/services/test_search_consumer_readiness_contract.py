@@ -38,4 +38,9 @@ def test_public_search_response_does_not_embed_unbounded_crawler_payloads():
     assert '"processed_chunks": list(processed_chunks)' not in source
     assert '"full_content": bounded_markdown' in source
     assert '"markdown": bounded_markdown' in source
-    assert '"content": content[:1500]' in source
+    # Inline previews are bounded named limits, never raw chunks: the source
+    # preview is summarized, ranked result passages are character-bounded, and
+    # the full document stays behind a separate bounded markdown field.
+    assert '"content": self._summarize_text(preview_source, 1000)' in source
+    assert '"content": content[:MAX_EVIDENCE_PASSAGE_CHARS]' in source
+    assert "max_inline_chars = 32000" in source
