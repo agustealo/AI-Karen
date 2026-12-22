@@ -17,6 +17,7 @@ import { useAuth } from "@/lib/useAuth";
 import { KarenCopilotChat } from "./KarenCopilotChat";
 import { KarenComposerRuntimeCatalog } from "../KarenComposerRuntimeCatalog";
 import type { ComposerModelRequest } from "../KarenComposerRuntimeCatalog";
+import { usePersistentModelRequest } from "../usePersistentModelRequest";
 
 type SearchHit = {
   conversation_id: string;
@@ -262,9 +263,15 @@ export function KarenCopilotConsumerChat({
   const { user, isAuthenticated } = useAuth();
   const modelPrincipal = isAuthenticated && user?.tenant_id && user?.user_id
     ? captureApiPrincipalScope(user.tenant_id, user.user_id) : null;
-  const modelScope = JSON.stringify([modelPrincipal?.tenant_id, modelPrincipal?.user_id, modelPrincipal?.revision, currentSession?.id]);
-  const [scopedModelRequest, setScopedModelRequest] = useState<{ scope: string; request: ComposerModelRequest } | null>(null);
-  const modelRequest = modelPrincipal && scopedModelRequest?.scope === modelScope ? scopedModelRequest.request : null;
+  const {
+    request: modelRequest,
+    preferenceError,
+    selectModelRequest,
+    invalidateModelRequest,
+  } = usePersistentModelRequest({
+    principal: modelPrincipal,
+    conversationId: currentSession?.id ?? null,
+  });
   const [runBusy, setRunBusy] = useState(false);
   const busyRef = useRef(false);
   const handleBusyChange = useCallback((busy: boolean) => {
@@ -273,9 +280,9 @@ export function KarenCopilotConsumerChat({
   }, []);
   const handleModelRequest = useCallback((request: ComposerModelRequest) => {
     if (request?.credentialId && workspaceRunId !== null) return;
-    if (!busyRef.current && modelPrincipal && isCurrentApiPrincipalScope(modelPrincipal))
-      setScopedModelRequest({ scope: modelScope, request });
-  }, [modelScope, modelPrincipal, workspaceRunId]);
+    if (busyRef.current) return;
+    selectModelRequest(request);
+  }, [selectModelRequest, workspaceRunId]);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [navigationError, setNavigationError] = useState<string | null>(null);
   const [navigationBusy, setNavigationBusy] = useState(false);
@@ -293,7 +300,6 @@ export function KarenCopilotConsumerChat({
   }, [historyOpen]);
 
   useEffect(() => {
-    setScopedModelRequest(null);
     setManageOpen(false);
     setEditingTitle(false);
     setDeleteConfirm(false);
@@ -534,10 +540,16 @@ export function KarenCopilotConsumerChat({
             <KarenComposerRuntimeCatalog
               selection={modelRequest}
               onSelectionChange={handleModelRequest}
+              onSelectionInvalidated={invalidateModelRequest}
               onOpenProviders={onOpenProviderSettings}
               disabled={runBusy}
               personalConnectionsAllowed={workspaceRunId === null}
             />
+            {preferenceError && (
+              <p role="status" aria-live="polite" className="mt-1 text-xs text-muted-foreground">
+                {preferenceError}
+              </p>
+            )}
           </section>
         }
         preferredProvider={modelRequest?.provider ?? null}
