@@ -58,6 +58,17 @@ Redis, SearXNG and Ollama providers:
 The proposal-timezone resolution reuses `_declared_timezone_preference` inside ChatRuntime;
 the executor only consumes the authorized resolved context. KCON-210 records the evidence.
 
+## Scheduled search evidence follow-up
+
+Saved tasks whose objective names public, time-sensitive information now execute
+that objective as the canonical public search request: the objective is the user
+message, typed general-retrieval options route it to the authorized search
+capability, and the requested agent stays advisory. Creator-defined structured
+contracts keep the versioned task wrapper. This replaces the prior model-only
+scheduled answer that carried no sources. Public-news detection is owned by
+`purpose_requires_live_search` in `routing_intents` and reused by the automation
+proposal.
+
 ## Limits
 
 Full pytest, real RuntimePolicy issuance, PostgreSQL scheduling and authenticated browser acceptance were not run in the cloud workspace. No Docker stack or SQLAlchemy/pytest was available. Keep local-only configuration out of commits. The PR does not solve general semantic interpretation or prove search availability across providers.
