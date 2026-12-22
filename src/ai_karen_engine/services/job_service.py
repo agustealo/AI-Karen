@@ -26,6 +26,7 @@ from ai_karen_engine.services.automation.execution import (
     AutomationTaskExecutionForbidden, owned_execution_authorizer,
     owned_execution_claim_settings, ScheduledSourceClaim, scheduled_source_authorizer,
 )
+from ai_karen_engine.services.automation.job_conditions import validate_job_condition, condition_matches
 from ai_karen_engine.services.automation.claim_lease import (
     ClaimLeaseLost, run_with_claim_heartbeat,
 )
@@ -146,6 +147,8 @@ class JobService:
                 "name": task.get("name"),
                 "primaryAgent": task.get("primaryAgent"),
                 "instructions": instructions,
+                "when": step.get("when"),
+                "else_task_id": step.get("else_task_id"),
                 **({"review_required": True} if str(task.get("acceptanceCriteria") or "").strip() else {}),
             })
         acceptance_error = record.get("last_error")
@@ -243,6 +246,7 @@ class JobService:
 
         normalized_tasks: List[Dict[str, Any]] = []
         raw_tasks = list(job_data.get("tasks") or [])
+        contracts: List[Dict[str, Any]] = []
         if not raw_tasks:
             raise ValueError("Job must contain at least one saved task step")
         for index, raw_step in enumerate(raw_tasks):
@@ -260,7 +264,18 @@ class JobService:
                 raise ValueError(
                     f"Job step {index + 1} task is not found or unavailable"
                 )
-            self._validate_unattended_step(task, index)
+            contracts.append(self._validate_unattended_step(task, index))
+            condition = validate_job_condition(raw_step.get("when"), index, raw_tasks, contracts)
+            alternate = str(raw_step.get("else_task_id") or "").strip()
+            if condition is not None:
+                alternate_task = await self._repository.get_task(
+                    alternate, str(user.tenant_id), created_by=str(user.user_id),
+                ) if alternate else None
+                if alternate_task is None:
+                    raise ValueError(f"Job step {index + 1} requires an owned alternate task")
+                self._validate_unattended_step(alternate_task, index)
+            elif alternate:
+                raise ValueError(f"Job step {index + 1} has an alternate without a condition")
             instructions = str(raw_step.get("instructions") or "").strip()
             if len(instructions) > 4000:
                 raise ValueError(
@@ -269,6 +284,7 @@ class JobService:
             normalized_tasks.append({
                 "task_id": task_id,
                 "instructions": instructions,
+                **({"when": condition, "else_task_id": alternate} if condition is not None else {}),
             })
 
         record = {
@@ -377,14 +393,33 @@ class JobService:
 
             # Check every step before any AI-bearing dispatch. Then re-resolve
             # at each step because saved definitions can change during the job.
+            contracts = []
             for index, step in enumerate(steps):
-                await resolve_step(index, step)
+                _, _, contract = await resolve_step(index, step)
+                contracts.append(contract)
+                condition = validate_job_condition(step.get("when"), index, steps, contracts)
+                alternate = str(step.get("else_task_id") or "").strip()
+                if condition is not None:
+                    await resolve_step(index, {"task_id": alternate})
+                elif alternate:
+                    raise JobExecutionError("Alternate task requires a condition")
+            observed_outputs: Dict[int, Dict[str, Any]] = {}
             for index, step in enumerate(steps):
                 # Check authority again before each AI-bearing step. This is
                 # not a grant of tool permissions or a new session witness.
                 if not await renew():
                     raise JobClaimLost("Job execution lost its durable ownership")
-                task_id, saved_task, contract = await resolve_step(index, step)
+                condition = validate_job_condition(step.get("when"), index, steps, contracts)
+                chosen = step
+                if condition is not None:
+                    try:
+                        matches = condition_matches(condition, observed_outputs)
+                    except ValueError as exc:
+                        raise JobExecutionError(str(exc)) from exc
+                    if not matches:
+                        chosen = {**step, "task_id": step["else_task_id"]}
+                task_id, saved_task, contract = await resolve_step(index, chosen)
+                contracts[index] = contract
                 step_name = str(saved_task.get("name") or f"Step {index + 1}")
                 # Preserve the saved Task Definition as the source of truth while
                 # giving this job step a distinct runtime identity.
@@ -461,6 +496,8 @@ class JobService:
                 })
                 if not success:
                     raise JobExecutionError(f"Job step {index + 1} did not complete")
+                if accepted and verification["status"] == "passed" and isinstance(runtime_result.structured_content, dict):
+                    observed_outputs[index] = copy.deepcopy(runtime_result.structured_content)
                 if not accepted:
                     raise JobVerificationFailed(f"Job step {index + 1} failed its required machine verification.")
 

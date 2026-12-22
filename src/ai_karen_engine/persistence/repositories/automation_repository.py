@@ -1685,7 +1685,11 @@ class SqlAutomationRepository:
             task_definition_id = metadata.get("task_definition_id")
             if task_definition_id is not None and (
                 not isinstance(task_definition_id, str) or not task_definition_id.strip()
-                or task_definition_id != first["job_tasks"][index].get("task_id")
+                or task_definition_id not in (
+                    first["job_tasks"][index].get("task_id"),
+                    first["job_tasks"][index].get("else_task_id")
+                    if first["job_tasks"][index].get("when") is not None else None,
+                )
             ):
                 raise ValueError("Invalid persisted job task definition identity")
             if suffix == "observed":
@@ -1815,7 +1819,11 @@ class SqlAutomationRepository:
             if authorize_start is not None:
                 await authorize_start(session)
             locked = (await session.execute(text("""
-                SELECT tasks->CAST(:step_index AS integer)->>'task_id' AS task_definition_id
+                SELECT tasks->CAST(:step_index AS integer)->>'task_id' AS task_definition_id,
+                       CASE WHEN tasks->CAST(:step_index AS integer)->'when' IS NOT NULL
+                            AND tasks->CAST(:step_index AS integer)->'when' != 'null'::jsonb
+                            THEN tasks->CAST(:step_index AS integer)->>'else_task_id'
+                            ELSE NULL END AS alternate_task_id
                 FROM public.automation_jobs
                 WHERE job_id = :job_id
                   AND tenant_id = CAST(:tenant_id AS uuid)
@@ -1831,7 +1839,7 @@ class SqlAutomationRepository:
             })).mappings().one_or_none()
             if locked is None:
                 return False
-            if locked["task_definition_id"] != task_definition_id:
+            if task_definition_id not in (locked["task_definition_id"], locked["alternate_task_id"]):
                 raise ValueError("Job step task definition reference changed or is missing")
 
             async def step_evidence(outcome_id: str, required_phase: str, *, completed: bool = False) -> Any:

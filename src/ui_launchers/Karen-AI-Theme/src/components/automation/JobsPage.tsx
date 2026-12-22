@@ -11,8 +11,9 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { Workflow, PlusCircle, Trash2, Info, Play, Bot, Network } from "lucide-react";
-import { JobWorkflowCanvas, type WorkflowTask } from "@/components/automation/JobWorkflowCanvas";
+import { Workflow, PlusCircle, Trash2, Info, Play, Bot, Network, CalendarClock } from "lucide-react";
+import { JobScheduleDialog } from "@/components/automation/JobScheduleDialog";
+import { JobWorkflowCanvas, type WorkflowTask, type JobCondition, type LibraryTask } from "@/components/automation/JobWorkflowCanvas";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -66,16 +67,11 @@ interface JobTask {
   primaryAgent?: string | null;
   instructions?: string | null;
   review_required?: boolean | null;
+  when?: JobCondition | null;
+  else_task_id?: string | null;
 }
 
-interface Task {
-  id: string;
-  name: string;
-  description?: string;
-  instructions?: string;
-  primaryAgent?: string;
-  acceptanceCriteria?: string;
-}
+type Task = LibraryTask;
 /**
  * @file SequencesPage.tsx
  * @description Page for creating and managing multi-step Jobs (formerly Sequences) via /api/automation/jobs.
@@ -105,6 +101,7 @@ export default function SequencesPage() {
   const [creatingOwners, setCreatingOwners] = React.useState<ReadonlySet<string>>(new Set());
   const [tasksOwner, setTasksOwner] = React.useState<string | null>(null);
   const [jobs, setJobs] = React.useState<Job[]>([]);
+  const [scheduleTarget, setScheduleTarget] = React.useState<{ job: Job; scope: ApiPrincipalScope } | null>(null);
   const [previewId, setPreviewId] = React.useState<string | null>(null);
   const [availableTasks, setAvailableTasks] = React.useState<Task[]>([]);
   const [isLoading, setIsLoading] = React.useState(true);
@@ -176,6 +173,7 @@ export default function SequencesPage() {
   }, [isAuthLoading, fetchJobs, fetchTasks]);
 
   React.useEffect(() => {
+    setScheduleTarget(null);
     setPreviewId(null);
     setFormOwner(principal);
     setNewJobTasks([]); setJobName(""); setJobDescription("");
@@ -350,6 +348,7 @@ export default function SequencesPage() {
         tasks: visibleJobTasks.map(t => ({
           task_id: t.id,
           instructions: t.instructions,
+          ...(t.when ? { when: t.when, else_task_id: t.else_task_id } : {}),
         })),
         trigger: "Manual Run"
       });
@@ -421,7 +420,7 @@ export default function SequencesPage() {
               onChange={next => { if (principalRef.current === principal && formOwner === principal && verifiedTasks) setNewJobTasks(next); }} />
           </CardContent>
           <CardFooter>
-            <Button onClick={() => void handleCreateJob()} disabled={!principal || !verifiedTasks || formOwner !== principal || !visibleJobTasks.length || !jobName.trim() || !jobDescription.trim() || creatingOwners.has(principal)}>
+            <Button onClick={() => void handleCreateJob()} disabled={!principal || !verifiedTasks || formOwner !== principal || !visibleJobTasks.length || !jobName.trim() || !jobDescription.trim() || visibleJobTasks.some(task => task.when && !task.else_task_id) || creatingOwners.has(principal)}>
               <PlusCircle className="mr-2 h-4 w-4" /> {creatingOwners.has(principal) ? "Saving…" : "Save job definition"}
             </Button>
           </CardFooter>
@@ -458,6 +457,13 @@ export default function SequencesPage() {
                       <CardDescription className="text-xs">{job.description}</CardDescription>
                     </div>
                     <div className="flex flex-wrap items-center gap-1">
+                        <Button variant="ghost" size="icon" aria-label={`Schedule job ${job.name}`}
+                          disabled={job.tasks?.some(task => task.review_required || !task.task_id) || !user?.tenant_id || !user.user_id}
+                          onClick={() => {
+                            if (!verifiedJobs || !user?.tenant_id || !user.user_id) return;
+                            const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
+                            if (scope && isCurrentApiPrincipalScope(scope)) setScheduleTarget({ job, scope });
+                          }}><CalendarClock className="h-4 w-4" /></Button>
                         <Button variant="ghost" size="icon" aria-label={`View workflow ${job.name}`}
                           onClick={() => setPreviewId(job.id)}><Network className="h-4 w-4" /></Button>
                         <Button variant="ghost" size="icon" aria-label={`Run job ${job.name}`}
@@ -580,6 +586,8 @@ export default function SequencesPage() {
         </Alert>
       </div>
 
+      {scheduleTarget && verifiedJobs && isCurrentApiPrincipalScope(scheduleTarget.scope) &&
+        <JobScheduleDialog job={scheduleTarget.job} scope={scheduleTarget.scope} onClose={() => setScheduleTarget(null)} />}
       <Dialog open={verifiedJobs && !!previewId} onOpenChange={open => !open && setPreviewId(null)}>
         <DialogContent className="max-h-[90vh] w-[95vw] max-w-[95vw] overflow-y-auto">
           <DialogHeader>
@@ -592,7 +600,7 @@ export default function SequencesPage() {
             return <JobWorkflowCanvas key={job.id} readOnly startLabel={job.trigger || "Start"}
               tasks={(job.tasks || []).map((task, index) => ({
                 id: task.task_id || `unavailable-${index}`, name: task.name || "Unavailable task",
-                instructions: task.instructions || "", primaryAgent: task.primaryAgent || undefined,
+                instructions: task.instructions || "", primaryAgent: task.primaryAgent || undefined, when: task.when, else_task_id: task.else_task_id,
               }))}
               library={[]} libraryState="ready" onChange={() => {}} onRetry={() => {}} />;
           })()}

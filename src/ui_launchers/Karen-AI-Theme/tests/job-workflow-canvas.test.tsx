@@ -62,3 +62,25 @@ describe("Job workflow canvas", () => {
     expect(retry).toHaveBeenCalledOnce();
   });
 });
+
+it("configures a verified boolean branch and preserves references across reordering", () => {
+  const tasks = [
+    { id: "check", name: "Check", verificationContract: { schema: { required: ["ready"], properties: { ready: { type: "boolean" } } } } },
+    { id: "publish", name: "Publish" },
+  ];
+  function BranchEditor() {
+    const [steps, setSteps] = React.useState<WorkflowTask[]>([]);
+    return <><JobWorkflowCanvas tasks={steps} library={tasks} libraryState="ready" onChange={setSteps} onRetry={() => {}} />
+      <output data-testid="steps">{JSON.stringify(steps)}</output></>;
+  }
+  render(<BranchEditor />);
+  fireEvent.click(screen.getByRole("button", { name: "Add Check" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add Publish" }));
+  fireEvent.change(screen.getByLabelText("Run condition"), { target: { value: "0" } });
+  expect(JSON.parse(screen.getByTestId("steps").textContent || "[]")[1].when).toEqual({ source_step: 0, field: "ready", equals: true });
+  fireEvent.change(screen.getByLabelText("Equals"), { target: { value: "false" } });
+  fireEvent.click(screen.getByRole("button", { name: "Earlier" }));
+  expect(JSON.parse(screen.getByTestId("steps").textContent || "[]")[1].when.equals).toBe(false);
+  fireEvent.click(screen.getByRole("button", { name: "Step 1: Check" }));
+  expect((screen.getByRole("button", { name: "Remove" }) as HTMLButtonElement).disabled).toBe(true);
+});

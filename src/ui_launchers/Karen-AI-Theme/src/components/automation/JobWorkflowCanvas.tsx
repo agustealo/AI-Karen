@@ -7,16 +7,22 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 
+export type JobCondition = { source_step: number; field: string; equals: boolean };
+
 export type WorkflowTask = {
   id: string;
   name: string;
   instructions?: string;
   primaryAgent?: string;
+  when?: JobCondition | null;
+  else_task_id?: string | null;
 };
 
 export type LibraryTask = WorkflowTask & {
   description?: string;
   acceptanceCriteria?: string;
+  primaryAgentInstructions?: string;
+  verificationContract?: { schema?: { required?: string[]; properties?: Record<string, { type?: string }> } };
 };
 
 type Props = {
@@ -41,24 +47,38 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
     [task.name, task.description, task.primaryAgent].some(value =>
       value?.toLowerCase().includes(query.trim().toLowerCase())));
 
+  const booleanFields = (task: WorkflowTask) => {
+    const schema = library.find(item => item.id === task.id)?.verificationContract?.schema;
+    return (schema?.required || []).filter(field => schema?.properties?.[field]?.type === "boolean");
+  };
+  const sources = selected === null ? [] : tasks.flatMap((task, index) =>
+    index < selected && !task.when && booleanFields(task).length ? [{ task, index, fields: booleanFields(task) }] : []);
+  const referenced = (index: number) => tasks.some(task => task.when?.source_step === index);
+  const reorder = (order: number[]) => {
+    const next = order.map(oldIndex => {
+      const task = tasks[oldIndex];
+      return task.when ? { ...task, when: { ...task.when, source_step: order.indexOf(task.when.source_step) } } : task;
+    });
+    if (next.some((task, index) => task.when && (task.when.source_step < 0 || task.when.source_step >= index))) return false;
+    onChange(next);
+    return true;
+  };
   const add = (task: LibraryTask) => {
     if (task.acceptanceCriteria?.trim()) return;
-    onChange([...tasks, { id: task.id, name: task.name, instructions: task.instructions, primaryAgent: task.primaryAgent }]);
+    onChange([...tasks, { id: task.id, name: task.name, instructions: task.primaryAgentInstructions || task.instructions, primaryAgent: task.primaryAgent }]);
     setSelected(tasks.length);
     requestAnimationFrame(() => viewport.current?.scrollTo?.({ left: viewport.current.scrollWidth, behavior: "smooth" }));
   };
   const move = (offset: number) => {
     if (selected === null || selected + offset < 0 || selected + offset >= tasks.length) return;
-    const next = [...tasks];
-    [next[selected], next[selected + offset]] = [next[selected + offset], next[selected]];
-    onChange(next);
-    setSelected(selected + offset);
+    const order = tasks.map((_, index) => index);
+    [order[selected], order[selected + offset]] = [order[selected + offset], order[selected]];
+    if (reorder(order)) setSelected(selected + offset);
   };
   const remove = () => {
-    if (selected === null) return;
-    const next = tasks.filter((_, index) => index !== selected);
-    onChange(next);
-    setSelected(next.length ? Math.min(selected, next.length - 1) : null);
+    if (selected === null || referenced(selected)) return;
+    const order = tasks.map((_, index) => index).filter(index => index !== selected);
+    if (reorder(order)) setSelected(order.length ? Math.min(selected, order.length - 1) : null);
   };
   const fit = () => {
     if (!viewport.current || !stage.current) return;
@@ -70,8 +90,18 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
     if (selected === null || !tasks[selected]) return;
     const next = [...tasks];
     next.splice(selected + 1, 0, { ...tasks[selected] });
+    for (let index = selected + 2; index < next.length; index++) {
+      const condition = next[index].when;
+      if (condition && condition.source_step > selected) {
+        next[index] = { ...next[index], when: { ...condition, source_step: condition.source_step + 1 } };
+      }
+    }
     onChange(next);
     setSelected(selected + 1);
+  };
+  const updateCondition = (when: JobCondition | null) => {
+    if (selected !== null) onChange(tasks.map((task, index) => index === selected ? { ...task, when, else_task_id: when ? task.else_task_id : null,
+        instructions: when && !task.when ? "" : task.instructions } : task));
   };
   const connector = <span aria-hidden="true" className="flex w-8 shrink-0 items-center text-muted-foreground"><span className="h-px flex-1 bg-current" /><ArrowRight className="-ml-1 h-3 w-3" /></span>;
 
@@ -118,6 +148,7 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
                 className={`w-44 shrink-0 rounded-xl border bg-background p-3 text-left shadow-sm transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary ${selected === index ? "border-primary ring-2 ring-primary/30" : "hover:border-primary/60"}`}>
                 <span className="mb-2 flex items-center gap-2 text-xs font-medium text-muted-foreground"><Layers className="h-4 w-4 text-primary" /> Step {index + 1}</span>
                 <span className="block break-words text-sm font-semibold">{task.name}</span>
+                {task.when && <span className="mt-1 block text-xs text-muted-foreground">If step {task.when.source_step + 1} · {task.when.field} = {String(task.when.equals)}{task.else_task_id ? " · alternate configured" : " · choose alternate"}</span>}
                 <span className="mt-2 flex items-center gap-1 break-words text-xs text-muted-foreground"><Bot className="h-3 w-3 shrink-0" /> {task.primaryAgent || "Task default agent"}</span>
               </button>
             </React.Fragment>)}
@@ -137,11 +168,48 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
                 onChange(tasks.map((task, index) => index === selected ? { ...task, instructions: e.target.value } : task))} />
               <p className="text-xs text-muted-foreground">Overrides the task instructions for this step when provided.</p>
             </div>
+            {readOnly && active.when && <p className="break-words text-xs text-muted-foreground">
+              Otherwise task: {active.else_task_id || "Unavailable"}
+            </p>}
+            {!readOnly && <div className="space-y-2 rounded-lg border p-2">
+              <Label htmlFor="condition-source">Run condition</Label>
+              <select id="condition-source" className="w-full rounded-md border bg-background p-2 text-sm"
+                disabled={referenced(selected)} value={active.when ? String(active.when.source_step) : ""}
+                onChange={e => {
+                  const source = sources.find(item => item.index === Number(e.target.value));
+                  updateCondition(e.target.value && source ? { source_step: source.index, field: source.fields[0], equals: true } : null);
+                }}>
+                <option value="">Always run</option>
+                {sources.map(source => <option key={source.index} value={source.index}>Step {source.index + 1}: {source.task.name}</option>)}
+              </select>
+              {active.when && <>
+                <Label htmlFor="condition-field">Boolean output</Label>
+                <select id="condition-field" className="w-full rounded-md border bg-background p-2 text-sm" value={active.when.field}
+                  onChange={e => updateCondition({ ...active.when!, field: e.target.value })}>
+                  {(sources.find(source => source.index === active.when?.source_step)?.fields || []).map(field =>
+                    <option key={field} value={field}>{field}</option>)}
+                </select>
+                <Label htmlFor="condition-value">Equals</Label>
+                <select id="condition-value" className="w-full rounded-md border bg-background p-2 text-sm" value={String(active.when.equals)}
+                  onChange={e => updateCondition({ ...active.when!, equals: e.target.value === "true" })}>
+                  <option value="true">True</option><option value="false">False</option>
+                </select>
+                <p className="text-xs text-muted-foreground">The step instructions apply to either selected task. Leave blank to use each task’s defaults.</p>
+                <Label htmlFor="condition-alternate">Otherwise run</Label>
+                <select id="condition-alternate" className="w-full rounded-md border bg-background p-2 text-sm" value={active.else_task_id || ""}
+                  onChange={e => onChange(tasks.map((task, index) => index === selected ? { ...task, else_task_id: e.target.value } : task))}>
+                  <option value="">Choose a saved task</option>
+                  {library.filter(task => !task.acceptanceCriteria?.trim()).map(task =>
+                    <option key={task.id} value={task.id}>{task.name}</option>)}
+                </select>
+              </>}
+              <p className="text-xs text-muted-foreground">Conditions use required boolean fields from a task’s output verification schema.</p>
+            </div>}
             {!readOnly && <div className="flex flex-wrap gap-1">
               <Button type="button" variant="outline" size="sm" disabled={selected === 0} onClick={() => move(-1)}><ArrowLeft className="mr-1 h-3 w-3" /> Earlier</Button>
               <Button type="button" variant="outline" size="sm" disabled={selected === tasks.length - 1} onClick={() => move(1)}>Later <ArrowRight className="ml-1 h-3 w-3" /></Button>
               <Button type="button" variant="outline" size="sm" onClick={duplicate}><CopyPlus className="mr-1 h-3 w-3" /> Duplicate</Button>
-              <Button type="button" variant="ghost" size="sm" onClick={remove}><Trash2 className="mr-1 h-3 w-3" /> Remove</Button>
+              <Button type="button" variant="ghost" size="sm" disabled={referenced(selected)} onClick={remove}><Trash2 className="mr-1 h-3 w-3" /> Remove</Button>
             </div>}
           </> : <p className="text-sm text-muted-foreground">Select a step to inspect its instructions and position.</p>}
         </aside>

@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field, UUID4
+from pydantic import BaseModel, Field, UUID4, StrictBool, StrictInt
 
 from ai_karen_engine.auth.models import UserData
 from ai_karen_engine.auth.session import get_current_user, get_current_user_with_session_witness
@@ -37,6 +37,12 @@ class JobExecutionRequest(BaseModel):
     idempotency_key: UUID4
 
 
+class JobCondition(BaseModel):
+    source_step: StrictInt = Field(..., ge=0, description="Zero-based unconditional source step")
+    field: str = Field(..., min_length=1, max_length=128, description="Required boolean output property")
+    equals: StrictBool
+
+
 class JobTask(BaseModel):
     # The browser selects an existing owner-scoped Task Definition. The server
     # resolves its name and registered primary agent; clients cannot choose an
@@ -56,6 +62,8 @@ class JobTask(BaseModel):
         None, description="Server-populated registered primary agent",
     )
     review_required: Optional[bool] = Field(None, description="Server-populated human review requirement")
+    else_task_id: Optional[str] = Field(None, min_length=1, max_length=128, description="Alternate saved task when the condition is false")
+    when: Optional[JobCondition] = Field(None, description="Run only when a verified earlier boolean matches")
 
 
 class JobDefinitionRequest(BaseModel):
