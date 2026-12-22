@@ -192,8 +192,29 @@ async def execute_task_definition(
     return await get_chat_runtime().execute(request)
 
 
+# The canonical structured transport exists (execute_structured_provider_endpoint),
+# but the saved-task runtime neither requests the creator's schema from the
+# provider nor publishes the parsed object as structured_content yet: a task
+# message only asks for it. Until that path is completed and demonstrated with
+# a real run, a conditional job step can only fail its verification, so the
+# conditional surface stays out of the release (AGENTS: unsupported features
+# stay out of the release surface until qualified). Qualifying means: the
+# saved-task graph requests the creator schema through the canonical structured
+# transport, ChatRuntime surfaces the validated object as structured_content,
+# and the live acceptance in docs/handoff/JOB_CANVAS_FIRST_PASS.md case 5
+# passes.
+TASK_STRUCTURED_OUTPUT_QUALIFIED = False
+
+
+def task_structured_output_qualified() -> bool:
+    """True only when verified structured task output is demonstrably produced."""
+    return TASK_STRUCTURED_OUTPUT_QUALIFIED
+
+
 __all__ = [
     "TASK_EXECUTION_PROMPT_VERSION",
+    "TASK_STRUCTURED_OUTPUT_QUALIFIED",
     "build_task_execution_context",
     "execute_task_definition",
+    "task_structured_output_qualified",
 ]

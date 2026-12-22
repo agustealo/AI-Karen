@@ -18,6 +18,7 @@ from ai_karen_engine.auth.models import UserData
 from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionStatus
 from ai_karen_engine.core.runtime.task_execution import (
     build_task_execution_context, execute_task_definition,
+    task_structured_output_qualified,
 )
 from ai_karen_engine.core.runtime.task_output_verification import (
     assess_structured_output, validate_contract, OutputVerificationContractError,
@@ -64,6 +65,10 @@ class JobVerificationFailed(JobExecutionError):
 
 class JobVerificationContractInvalid(JobExecutionError):
     """A stored task verification contract cannot be safely evaluated."""
+
+
+class JobConditionsNotQualified(JobExecutionError):
+    """Conditional steps require a task runtime that produces verified structured output."""
 
 
 class JobClaimLost(ClaimLeaseLost, JobExecutionError):
@@ -268,6 +273,10 @@ class JobService:
                 )
             contracts.append(self._validate_unattended_step(task, index))
             condition = validate_job_condition(raw_step.get("when"), index, raw_tasks, contracts)
+            if condition is not None and not task_structured_output_qualified():
+                raise JobConditionsNotQualified(
+                    f"Job step {index + 1} requires a structured-output capable task runtime."
+                )
             alternate = str(raw_step.get("else_task_id") or "").strip()
             if condition is not None:
                 alternate_task = await self._repository.get_task(

@@ -18,6 +18,7 @@ from ai_karen_engine.services.job_service import (
     JobExecutionError,
     JobBusyError,
     JobClaimLost,
+    JobConditionsNotQualified,
     JobNotFoundError,
     JobReviewRequired,
     JobReferenceRecoveryRequired,
@@ -121,6 +122,7 @@ def _migration_required(exc: LegacyAutomationMigrationRequired) -> HTTPException
 def _acceptance_error(exc: JobExecutionError) -> HTTPException:
     code = {
         JobReviewRequired: "job_review_required",
+        JobConditionsNotQualified: "job_conditions_not_qualified",
         JobVerificationFailed: "job_verification_failed",
         JobVerificationContractInvalid: "job_verification_contract_invalid",
     }[type(exc)]
@@ -138,7 +140,7 @@ async def create_job(
         return JobDefinitionResponse(**record)
     except LegacyAutomationMigrationRequired as exc:
         raise _migration_required(exc) from exc
-    except (JobReviewRequired, JobVerificationContractInvalid) as exc:
+    except (JobReviewRequired, JobConditionsNotQualified, JobVerificationContractInvalid) as exc:
         raise _acceptance_error(exc) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail="Job creation not authorized") from exc

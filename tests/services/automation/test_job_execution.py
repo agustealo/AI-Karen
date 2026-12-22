@@ -281,6 +281,29 @@ def _install_conditional_tasks(repo):
 
 
 @pytest.mark.asyncio
+async def test_conditional_creation_requires_a_qualified_task_runtime(job, monkeypatch):
+    """The conditional surface stays gated until verified structured output is demonstrated."""
+    service, repo, user = job
+    _install_conditional_tasks(repo)
+    with pytest.raises(job_service.JobConditionsNotQualified):
+        await service.create_job(
+            {"name": "Cond", "description": "Cond", "tasks": repo.steps},
+            user_context=user,
+        )
+    assert repo.created_job is None
+
+    monkeypatch.setattr(job_service, "task_structured_output_qualified", lambda: True)
+    record = await service.create_job(
+        {"name": "Cond", "description": "Cond", "tasks": repo.steps},
+        user_context=user,
+    )
+    assert record is not None
+    persisted = repo.created_job["tasks"]
+    assert persisted[1]["when"] == {"source_step": 0, "field": "ready", "equals": True}
+    assert persisted[1]["else_task_id"] == "task-alt"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("ready,chosen", [(True, "task-primary"), (False, "task-alt")])
 async def test_conditional_step_dispatches_only_the_selected_branch(job, monkeypatch, ready, chosen):
     """True selects the primary task, false selects the declared alternate, and never both."""
