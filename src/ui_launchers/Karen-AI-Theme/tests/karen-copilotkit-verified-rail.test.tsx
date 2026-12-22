@@ -33,9 +33,11 @@ import {
 import { KarenCopilotVerifiedRail } from "@/components/chat/copilotkit/KarenCopilotVerifiedRail";
 
 function openDesktopContext() {
-  const button = screen.getByRole("button", { name: "Show response context" });
-  expect(button.getAttribute("aria-expanded")).toBe("false");
-  fireEvent.click(button);
+  const closed = screen.queryByRole("button", { name: "Show response context" });
+  if (closed) {
+    expect(closed.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(closed);
+  }
   expect(screen.getByRole("button", { name: "Hide response context" }).getAttribute("aria-expanded")).toBe("true");
 }
 
@@ -514,7 +516,9 @@ describe("CopilotKit canonical intelligence rail", () => {
       </KarenVerifiedHistoryProvider>,
     );
     const disclosure = screen.getByTestId("karen-copilot-mobile-intelligence");
-    expect(screen.getByRole("button", { name: "Show response context" }).getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByRole("button", { name: "Hide response context" }).getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getAllByTestId("canonical-conversation-rail")).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: "Hide response context" }));
     expect(screen.getAllByTestId("canonical-conversation-rail")).toHaveLength(1);
     expect(disclosure.tagName).toBe("DETAILS");
     expect(disclosure.hasAttribute("open")).toBe(false);

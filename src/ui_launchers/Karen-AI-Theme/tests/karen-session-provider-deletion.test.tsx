@@ -405,3 +405,18 @@ describe("canonical SessionProvider deletion outcomes", () => {
     expect(provider?.sessions.some(session => session.id === FIRST)).toBe(true);
   });
 });
+
+it("restores the owned conversation after a transient login bootstrap failure", async () => {
+  window.localStorage.setItem(scopedKey(TEST_PRINCIPAL), FIRST);
+  backend.get.mockImplementation(async (path: string) => {
+    if (path === "/api/conversations/" + FIRST) return firstConversation;
+    if (path === "/api/conversations") return staleList;
+    throw new Error("Unexpected GET " + path);
+  });
+  backend.get.mockRejectedValueOnce(new ApiError(503, "Temporarily unavailable"));
+  render(<SessionProvider storagePrincipal={TEST_PRINCIPAL}><Probe /></SessionProvider>);
+  await waitFor(() => expect(provider?.currentSession?.id).toBe(FIRST), { timeout: 4000 });
+  expect(backend.get.mock.calls.filter(([path]) => path === "/api/conversations/" + FIRST))
+    .toHaveLength(2);
+  expect(backend.post).not.toHaveBeenCalled();
+});

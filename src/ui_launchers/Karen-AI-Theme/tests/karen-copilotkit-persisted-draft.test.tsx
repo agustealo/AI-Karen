@@ -15,7 +15,7 @@ vi.mock("@/lib/api", () => ({
 }));
 
 import { ApiError } from "@/lib/api";
-import { useKarenPersistedDraft } from "@/components/chat/copilotkit/useKarenPersistedDraft";
+import { reconcileDraftText, useKarenPersistedDraft } from "@/components/chat/copilotkit/useKarenPersistedDraft";
 
 const CONV = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const TARGET = "/api/conversations/" + CONV + "/draft";
@@ -744,4 +744,39 @@ it("D6: drains trailing newline echo during Enter flush without rejecting the su
 
   await waitFor(() => expect(screen.getByTestId("submission-id").textContent).toBe("draft-v1-6"));
   expect(backend.put).toHaveBeenCalledTimes(2);
+});
+
+describe("Automatic draft reconciliation", () => {
+  it("merges independent edits and refuses overlapping changes", () => {
+    expect(reconcileDraftText("hello world", "Hello world", "hello world!")).toBe("Hello world!");
+    expect(reconcileDraftText("hello", "hello!", "hello?")).toBeNull();
+    expect(reconcileDraftText("hello", "hello!", "hello!")).toBe("hello!");
+  });
+
+  it("retains conflicting edits for explicit recovery", async () => {
+    render(<Surface />);
+    await waitFor(() => expect(screen.getByTestId("draft-status").textContent).toBe("ready"));
+    backend.get.mockResolvedValueOnce({ text: "Persisted earlier!", revision: 5, attachment_references: [] });
+    backend.put.mockRejectedValueOnce(new ApiError(409, "changed elsewhere"));
+    const input = screen.getByRole("textbox", { name: "Saved draft" }) as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "Persisted earlier?" } });
+    // Both edits insert at the same boundary and must remain a conflict.
+    await waitFor(() => expect(screen.getByTestId("draft-status").textContent).toBe("conflict"), { timeout: 4000 });
+    expect(input.value).toBe("Persisted earlier?");
+  });
+
+  it("saves non-overlapping peer and local changes against the new revision", async () => {
+    render(<Surface />);
+    await waitFor(() => expect(screen.getByTestId("draft-status").textContent).toBe("ready"));
+    backend.get.mockResolvedValueOnce({ text: "Persisted earlier!", revision: 5, attachment_references: [] });
+    backend.put.mockRejectedValueOnce(new ApiError(409, "changed elsewhere"));
+    const input = screen.getByRole("textbox", { name: "Saved draft" }) as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "Saved earlier" } });
+    await waitFor(() => expect(backend.put).toHaveBeenCalledWith(
+      TARGET, { text: "Saved earlier!", expected_revision: 5, attachment_references: [] },
+      expect.objectContaining({ signal: expect.any(Object) }),
+    ), { timeout: 5000 });
+    await waitFor(() => expect(screen.getByTestId("draft-synced").textContent).toBe("true"));
+    expect(input.value).toBe("Saved earlier!");
+  });
 });

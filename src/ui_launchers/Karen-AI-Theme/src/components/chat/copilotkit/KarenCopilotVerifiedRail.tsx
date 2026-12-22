@@ -39,7 +39,7 @@ export function KarenCopilotVerifiedRail() {
   const responses = useKarenVerifiedResponseContext();
   const latestId = responses.at(-1)?.messageId ?? null;
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [desktopOpen, setDesktopOpen] = useState(false);
+  const [desktopOpen, setDesktopOpen] = useState(true);
 
   // Reject stale selected IDs after canonical history refresh or account switch.
   // A null selection means always follow the most recent assistant response.
