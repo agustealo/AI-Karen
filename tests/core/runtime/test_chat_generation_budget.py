@@ -209,18 +209,32 @@ async def test_grounded_search_synthesis_receives_authorized_plan(monkeypatch):
         check_duration=AsyncMock(return_value=True),
         remaining_duration_ms=AsyncMock(return_value=321.0),
     )
+    import hashlib
+
+    content = "Grounded source evidence"
+    digest = hashlib.sha256((content + " full document").encode()).hexdigest()
+    source = {
+        "id": "source_0", "evidence_id": "evidence_0",
+        "url": "https://example.org/detroit", "evidence_level": "fetched_page",
+        "content": content, "content_hash": digest, "article_complete": False,
+    }
+    passage = {
+        "id": "chunk_0", "url": source["url"], "evidence_level": "fetched_page",
+        "content": content, "score": 1.0, "metadata": {
+            "source_id": source["id"], "evidence_id": source["evidence_id"],
+            "content_hash": digest, "evidence_level": "fetched_page",
+            "ranking_basis": "passage_lexical",
+            "passage_sha256": hashlib.sha256(content.encode()).hexdigest(),
+        },
+    }
     retrieved = SimpleNamespace(
         success=True,
         degraded=False,
         source="plugin",
         source_id="search.plugin",
         attempts=[{"id": "search.plugin", "type": "plugin", "status": "success"}],
-        payload={},
-        sources=[{
-        "url": "https://example.org/detroit",
-        "evidence_level": "fetched_page",
-        "content": "Grounded source evidence",
-    }],
+        payload={"status": "ok", "results": [passage]},
+        sources=[source],
     )
 
     await runtime._synthesize_search_evidence(

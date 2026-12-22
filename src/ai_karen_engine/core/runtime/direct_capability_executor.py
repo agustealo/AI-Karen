@@ -3291,28 +3291,11 @@ class DirectCapabilityExecutor:
         attempts: List[Dict[str, Any]],
     ) -> DirectCapabilityResult:
         text = self._render(intent, query, payload)
-        # Search adapters may return article records under "results" rather
-        # than "sources". Preserve source provenance for response/UI consumers
-        # without inventing URLs, timestamps, or synthetic citations.
+        # The canonical acquisition source records own response provenance.
+        # Ranked passages and discovery previews cannot create source records.
         sources = [
             item for item in list(payload.get("sources") or []) if isinstance(item, dict)
         ]
-        if intent == "search.general":
-            seen_urls = {
-                str(item.get("url") or "").strip()
-                for item in sources
-                if str(item.get("url") or "").strip()
-            }
-            for item in payload.get("results") or []:
-                if not isinstance(item, dict):
-                    continue
-                url = str(item.get("url") or "").strip()
-                if not url.startswith(("http://", "https://")) or url in seen_urls:
-                    continue
-                if not str(item.get("snippet") or item.get("content") or "").strip():
-                    continue
-                sources.append(dict(item))
-                seen_urls.add(url)
         citations = [
             item
             for item in list(payload.get("citations") or [])
@@ -3635,10 +3618,7 @@ class DirectCapabilityExecutor:
                     return compact
 
             results = [
-                item
-                for item in list(
-                    payload.get("results") or payload.get("sources") or []
-                )
+                item for item in list(payload.get("sources") or [])
                 if isinstance(item, dict)
             ]
             passages = []
@@ -3655,6 +3635,7 @@ class DirectCapabilityExecutor:
                     or item.get("published")
                     or item.get("publication_date")
                     or item.get("publishedAt")
+                    or item.get("publishedDate")
                     or ""
                 ).strip()[:80]
                 details = []

@@ -252,8 +252,8 @@ describe('Live runtime search evidence projection', () => {
     sources: [source],
     search_workspace_evidence: {
       results: [
-        { id: 'first', url, content: 'Rank one', score: 0.9 },
-        { id: 'second', url, content: 'Rank two', score: 0.8 },
+        { id: 'first', url, content: 'Rank one', score: 0.9, ranking_basis: 'passage_lexical' },
+        { id: 'second', url, content: 'Rank two', score: 0.8, ranking_basis: 'source_context' },
         { id: 'unbound', url: 'https://unrelated.example/article', content: 'Unbound' },
       ],
       evidenceGraph: graph,
@@ -265,6 +265,7 @@ describe('Live runtime search evidence projection', () => {
     post.mockResolvedValue(response);
     const result = await IntelligentSearchApi.executeSearch({ mode: 'general', query: 'topic', context: {} });
     expect(result.results?.map(row => row.id)).toEqual(['first', 'second']);
+    expect(result.results?.map(row => row.ranking_basis)).toEqual(['passage_lexical', 'source_context']);
     expect(result.evidenceGraph).toEqual(graph);
     expect(result.runtimeAnswer).toBeUndefined();
   });

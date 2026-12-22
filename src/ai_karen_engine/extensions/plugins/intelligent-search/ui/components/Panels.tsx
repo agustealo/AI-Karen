@@ -83,6 +83,11 @@ export function ResultsPanel({ response }: PanelProps) {
     });
   }, [sources]);
   const selectedSource = distinctSources.find((source) => source.url === expandedUrl);
+  const selectedPassages = selectedSource?.evidence_level === 'fetched_page'
+    ? (response.results || []).filter(passage => passage.url === selectedSource.url &&
+      (passage.ranking_basis === 'passage_lexical' || passage.ranking_basis === 'source_context') &&
+      Boolean(passage.content?.trim()))
+    : [];
   const visibleSources = showAll ? distinctSources : distinctSources.slice(0, 4);
   const fetched = distinctSources.filter((source) => source.evidence_level === 'fetched_page').length;
 
@@ -179,6 +184,19 @@ export function ResultsPanel({ response }: PanelProps) {
               </div>
               {selectedSource?.url === source.url && (
                 <div className="mt-4 border-t border-border/60 pt-5">
+                  {selectedPassages.length > 0 && (
+                    <section aria-label="Selected search passages" className="mb-6 space-y-3">
+                      <h4 className="text-sm font-semibold">Selected search passages</h4>
+                      {selectedPassages.map(passage => (
+                        <div key={passage.id} className="rounded-lg border border-border/60 p-3">
+                          <p className="text-xs text-muted-foreground">
+                            {passage.ranking_basis === 'passage_lexical' ? 'Query-term match' : 'Source-topic context'}
+                          </p>
+                          <p className="mt-1 whitespace-pre-wrap break-words text-sm leading-6">{passage.content}</p>
+                        </div>
+                      ))}
+                    </section>
+                  )}
                   <ArticleReader source={selectedSource} />
                 </div>
               )}

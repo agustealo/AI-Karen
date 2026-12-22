@@ -59,6 +59,14 @@ class SearchPassageCoverageTests(unittest.TestCase):
                 projected = project_search_workspace_evidence(response["sources"], response["results"])
                 self.assertEqual(projected["results"][0]["content"], first["content"])
                 self.assertEqual(projected["results"][0]["ranking_basis"], "passage_lexical")
+                # The source preview must now derive from the same selected
+                # passage rather than its unrelated article prefix.
+                self.assertTrue(first["content"].startswith(response["sources"][0]["snippet"].rstrip("…")))
+                self.assertEqual(first["metadata"]["content_hash"], response["sources"][0]["content_hash"])
+                self.assertEqual(first["metadata"]["passage_sha256"],
+                                 hashlib.sha256(first["content"].encode()).hexdigest())
+                forged = {**first, "metadata": {**first["metadata"], "content_hash": "0" * 64}}
+                self.assertEqual(project_search_workspace_evidence(response["sources"], [forged])["results"], [])
 
     def test_direct_coverage_precedes_stuffing_and_title_only_context(self):
         pages = [

@@ -1779,12 +1779,16 @@ class InternetCapabilityService:
         # the leading cards, so prioritize ranked document revisions even when
         # every acquired page fits; fill remaining slots in acquisition order.
         candidates = list(crawl_results)[:25]
+        ranked_by_revision = {}
         if ranked_chunks:
             priority = {}
             for chunk in ranked_chunks:
                 url = self._normalize_url(chunk.get("url"))
                 if url:
-                    priority.setdefault((url, chunk.get("content_hash")), len(priority))
+                    identity = (url, chunk.get("content_hash"))
+                    priority.setdefault(identity, len(priority))
+                    if isinstance(chunk.get("content"), str) and chunk["content"].strip():
+                        ranked_by_revision.setdefault(identity, chunk["content"])
             candidates.sort(key=lambda row: priority.get((
                 self._normalize_url(row.get("url")),
                 hashlib.sha256(self.processor.document_text(row).encode()).hexdigest(),
@@ -1823,6 +1827,7 @@ class InternetCapabilityService:
             article_body = document[:max_inline_chars]
             bounded_markdown = article_body if article_complete else None
             content_hash = hashlib.sha256(document.encode()).hexdigest()
+            preview_source = ranked_by_revision.get((url, content_hash), preview_source)
 
             sources.append(
                 {
@@ -1880,6 +1885,9 @@ class InternetCapabilityService:
                     "source_id": source["id"],
                     "evidence_id": source["evidence_id"],
                     "evidence_level": level,
+                    **({"content_hash": source["content_hash"],
+                        "passage_sha256": hashlib.sha256(content[:MAX_EVIDENCE_PASSAGE_CHARS].encode()).hexdigest()}
+                       if level == "fetched_page" else {}),
                     **({"provider": source["search_provider"]}
                        if level == "search_snippet" else {}),
                 },

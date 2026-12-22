@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -37,6 +37,66 @@ def _url(value: object) -> str | None:
 
 def _id(kind: str, key: str) -> str:
     return f"{kind}_{hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]}"
+
+
+def bound_ranked_search_passages(
+    sources: object, passages: object,
+) -> Iterator[tuple[Mapping[str, Any], Mapping[str, Any]]]:
+    """Join the canonical producer's ranked rows to exact selected revisions.
+
+    This is a receipt consistency check, not acquisition or claim verification.
+    The caller must already own an authorized successful retrieval.
+    """
+    if not isinstance(sources, list) or not isinstance(passages, list):
+        return
+    by_url: dict[str, Mapping[str, Any]] = {}
+    ambiguous: set[str] = set()
+    for source in sources[:MAX_EVIDENCE_SOURCES]:
+        if not isinstance(source, Mapping):
+            continue
+        url = _url(source.get("url"))
+        if url is None or url != source.get("url"):
+            continue
+        if url in by_url:
+            ambiguous.add(url)
+        by_url[url] = source
+    seen_ids: set[str] = set()
+    for passage in passages[:MAX_EVIDENCE_PASSAGES]:
+        if not isinstance(passage, Mapping):
+            continue
+        url = _url(passage.get("url"))
+        source = by_url.get(url) if url is not None else None
+        metadata = passage.get("metadata")
+        if source is None or url in ambiguous or url != passage.get("url") or not isinstance(metadata, Mapping):
+            continue
+        digest = source.get("content_hash")
+        passage_id = passage.get("id")
+        content = passage.get("content")
+        score = passage.get("score")
+        if (
+            source.get("evidence_level") != "fetched_page"
+            or passage.get("evidence_level") != "fetched_page"
+            or metadata.get("evidence_level") != "fetched_page"
+            or metadata.get("ranking_basis") not in ("passage_lexical", "source_context")
+            or not isinstance(digest, str) or len(digest) != 64
+            or any(char not in "0123456789abcdef" for char in digest)
+            or metadata.get("content_hash") != digest
+            or any(
+                not isinstance(source.get(key), str) or not source[key]
+                or metadata.get(other) != source[key]
+                for key, other in (("id", "source_id"), ("evidence_id", "evidence_id"))
+            )
+            or not isinstance(passage_id, str) or not 0 < len(passage_id) <= 256
+            or passage_id in seen_ids
+            or not isinstance(content, str) or not content.strip()
+            or len(content) > MAX_EVIDENCE_PASSAGE_CHARS
+            or metadata.get("passage_sha256") != hashlib.sha256(content.encode("utf-8")).hexdigest()
+            or type(score) not in (int, float) or not 0 < score <= 1e9
+            or not math.isfinite(score)
+        ):
+            continue
+        seen_ids.add(passage_id)
+        yield source, passage
 
 
 def project_search_evidence_graph(
@@ -153,8 +213,12 @@ def project_search_workspace_evidence(
     fetched_passages: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     rows = passages if isinstance(passages, list) else []
+    bound_rows = {id(passage) for _, passage in bound_ranked_search_passages(source_rows, rows)}
     for passage in rows[:MAX_EVIDENCE_PASSAGES]:
         if not isinstance(passage, Mapping):
+            continue
+        metadata = passage.get("metadata")
+        if isinstance(metadata, Mapping) and metadata.get("ranking_basis") is not None and id(passage) not in bound_rows:
             continue
         url = _url(passage.get("url"))
         if url is None or url not in source_urls:
@@ -175,8 +239,7 @@ def project_search_workspace_evidence(
             row["score"] = score
         seen_ids.add(passage_id)
         ranked.append(row)
-        metadata = passage.get("metadata")
-        if isinstance(metadata, Mapping) and metadata.get("ranking_basis") in ("passage_lexical", "source_context"):
+        if id(passage) in bound_rows:
             row["ranking_basis"] = metadata["ranking_basis"]
         if not isinstance(metadata, Mapping) or metadata.get("evidence_level") != "search_snippet":
             fetched_passages.append(row)

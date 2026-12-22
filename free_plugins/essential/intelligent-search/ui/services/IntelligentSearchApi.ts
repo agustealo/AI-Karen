@@ -135,6 +135,11 @@ function normalizeWorkspaceEvidence(
       ...(typeof row.content === 'string' ? { content: row.content } : {}),
       ...(typeof row.snippet === 'string' ? { snippet: row.snippet } : {}),
       ...(typeof row.score === 'number' && Number.isFinite(row.score) ? { score: row.score } : {}),
+      ...(sourceByUrl.get(url)?.evidence_level === 'fetched_page' &&
+        typeof row.content === 'string' && row.content.trim().length > 0 && row.content.length <= 1500 &&
+        typeof row.score === 'number' && Number.isFinite(row.score) && row.score > 0 &&
+        (row.ranking_basis === 'passage_lexical' || row.ranking_basis === 'source_context')
+        ? { ranking_basis: row.ranking_basis } : {}),
     });
   }
   const projected = { results, ...normalizeWorkspaceDiagnostics(evidence, mode) };

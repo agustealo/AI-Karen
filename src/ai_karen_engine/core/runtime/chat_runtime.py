@@ -6669,6 +6669,23 @@ class ChatRuntime:
                 answer, attribution = synthesized
                 accepted.update(attribution)
                 accepted["answer_composition_status"] = "grounded_model"
+                if decision.intent == "search.general":
+                    from ai_karen_engine.services.response.response_validator import citation_url_identity
+
+                    # Retrieval references are not answer citations. Only the
+                    # validator's exact cited identities may populate the
+                    # answer citation list; all acquired sources remain visible.
+                    receipt = attribution.get("verified_citation_receipt_v1") or {}
+                    cited = set(receipt.get("urls") or ())
+                    by_url = {}
+                    for citation in accepted.get("citations") or ():
+                        if isinstance(citation, dict):
+                            identity = citation_url_identity(citation.get("url"))
+                            if identity in cited:
+                                by_url.setdefault(identity, citation)
+                    accepted["citations"] = [
+                        by_url[url] for url in receipt.get("urls") or () if url in by_url
+                    ]
             else:
                 # The original capability result remains readable evidence,
                 # never a model answer. Preserve the original provider receipt.
@@ -6818,62 +6835,80 @@ class ChatRuntime:
         )
         if not authorized_source:
             return None
-        article_service = None
-        for item in retrieved.sources:
-            if not isinstance(item, dict) or item.get("evidence_level") != "fetched_page":
-                continue
-            url = item.get("url")
-            # Apply the same exact fetched-URL admission before any scoped read,
-            # prompt construction or model budget use. Keep the original URL
-            # for article lookup rather than rewriting its stored identity.
-            if not isinstance(url, str) or citation_url_identity(url) is None:
-                continue
-            article_id = item.get("article_id")
-            if article_id is not None:
-                # Stored references must never fall through to caller-supplied
-                # inline text when the principal, plan, or artifact lookup fails.
-                if not (
-                    authorized_source
-                    and isinstance(article_id, str)
-                    and 0 < len(article_id) <= 128
+        is_observation = decision.intent in {"search.weather", "time.current"}
+        if decision.intent == "search.general":
+            from ai_karen_engine.services.search.evidence_graph_projection import bound_ranked_search_passages
+            from ai_karen_engine.services.search.search_result_processor import SearchResultProcessor
+
+            payload = getattr(retrieved, "payload", None)
+            if not isinstance(payload, dict) or payload.get("status") != "ok":
+                return None
+            article_service = None
+            processor = SearchResultProcessor()
+            # Resolve each selected document at most once, using the existing
+            # scoped article authority. A failed revision cannot fall back to
+            # the untrusted inline preview. A fresh incomplete inline record
+            # is evidence from the admitted retrieval, not a durable read.
+            checked_documents = {}
+            for item, passage in bound_ranked_search_passages(
+                getattr(retrieved, "sources", None), payload.get("results"),
+            ):
+                url = item["url"]
+                if citation_url_identity(url) is None:
+                    continue
+                if url not in checked_documents:
+                    checked_documents[url] = None
+                    article_id = item.get("article_id")
+                    document = None
+                    if article_id is not None:
+                        if not isinstance(article_id, str) or not 0 < len(article_id) <= 128:
+                            continue
+                        try:
+                            if article_service is None:
+                                from ai_karen_engine.services.database.repositories.repository_factory import (
+                                    get_runtime_search_article_service,
+                                )
+                                article_service = get_runtime_search_article_service()
+                            if article_service is None:
+                                continue
+                            document = await article_service.read_for_chat(
+                                execution_context=request.context, article_id=article_id,
+                                source_url=url,
+                            )
+                        except (PermissionError, ValueError):
+                            continue
+                        except Exception as exc:
+                            logger.warning("search_article_reference_unavailable", extra={
+                                "correlation_id": request.context.correlation_id,
+                                "error_type": type(exc).__name__,
+                            })
+                            continue
+                    elif item.get("article_complete") is True:
+                        document = item.get("full_content")
+                    elif item.get("article_complete") is False:
+                        # The exact ranked receipt came from this admitted live
+                        # acquisition. The full body was not delivered inline.
+                        checked_documents[url] = True
+                    if isinstance(document, str):
+                        if hashlib.sha256(document.encode("utf-8")).hexdigest() != item["content_hash"]:
+                            continue
+                        checked_documents[url] = {
+                            chunk["chunk_id"]: chunk["content"]
+                            for chunk in processor._chunk([{"url": url, "markdown": document}])
+                        }
+                verified = checked_documents[url]
+                if verified is not True and (
+                    not isinstance(verified, dict) or verified.get(passage["id"]) != passage["content"]
                 ):
                     continue
-                try:
-                    if article_service is None:
-                        from ai_karen_engine.services.database.repositories.repository_factory import (
-                            get_runtime_search_article_service,
-                        )
-                        article_service = get_runtime_search_article_service()
-                    if article_service is None:
-                        continue
-                    scoped_text = await article_service.read_for_chat(
-                        execution_context=request.context, article_id=article_id,
-                        source_url=url,
-                    )
-                    if not isinstance(scoped_text, str):
-                        continue
-                    passage = scoped_text[:1000]
-                except (PermissionError, ValueError):
-                    continue
-                except Exception as exc:
-                    logger.warning("search_article_reference_unavailable", extra={
-                        "correlation_id": request.context.correlation_id,
-                        "error_type": type(exc).__name__,
-                    })
-                    continue
-            else:
-                # Only actual text can represent a fetched excerpt. Never
-                # stringify structured provider metadata into model evidence.
-                passage = next(
-                    (value[:1000] for key in ("content", "markdown")
-                     if isinstance((value := item.get(key)), str) and value[:1000].strip()),
-                    "",
-                )
-            if passage.strip():
-                sources.append({"url": url, "content": passage, "evidence_level": "fetched_page"})
-            if len(sources) >= 4:
-                break
-        is_observation = decision.intent in {"search.weather", "time.current"}
+                sources.append({
+                    "url": url, "content": passage["content"], "evidence_level": "fetched_page",
+                    "ranking_basis": passage["metadata"]["ranking_basis"],
+                })
+                if len(sources) >= 4:
+                    break
+        elif not is_observation:
+            return None
         if is_observation:
             # The same plan-eligible success receipt was verified above for
             # both search and observations. Only a structured observation can
