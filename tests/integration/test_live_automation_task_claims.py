@@ -2303,3 +2303,103 @@ async def test_live_postgres_legacy_job_reference_recovery():
         for table in reversed(created):
             await connection.execute(f"DROP TABLE public.{table}")
         await connection.close()
+
+
+async def test_job_step_journal_admits_only_the_declared_conditional_branch():
+    """The dispatch fence must accept the saved alternate and reject every other reference."""
+    import asyncpg
+
+    connection = await asyncpg.connect(os.environ["DATABASE_URL"])
+    repo = SqlAutomationRepository()
+    tenant, owner = uuid.uuid4(), uuid.uuid4()
+    claim, second_claim = str(uuid.uuid4()), str(uuid.uuid4())
+    conditional_job = f"job-cond-{uuid.uuid4().hex}"
+    null_condition_job = f"job-null-{uuid.uuid4().hex}"
+    created = False
+    try:
+        if await connection.fetchval("""
+            SELECT to_regclass('public.automation_jobs') IS NOT NULL
+                OR to_regclass('public.outcome_records') IS NOT NULL
+        """):
+            pytest.skip("Refusing destructive DDL on existing job schema")
+        await connection.execute("""
+            CREATE TABLE public.automation_jobs (
+                job_id text PRIMARY KEY,
+                tenant_id uuid NOT NULL,
+                created_by uuid NOT NULL,
+                tasks jsonb NOT NULL,
+                status varchar(32) NOT NULL,
+                claim_token uuid,
+                claim_expires_at timestamptz
+            )
+        """)
+        await connection.execute("""
+            CREATE TABLE public.outcome_records (
+                outcome_id text PRIMARY KEY, trajectory_id text,
+                decision_observation_id text, request_id text, correlation_id text,
+                message_id text, conversation_id text, session_id text,
+                tenant_id uuid NOT NULL, user_id uuid, source text NOT NULL,
+                recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(), payload jsonb NOT NULL
+            )
+        """)
+        created = True
+
+        async def add_job(job_id, token, tasks):
+            await connection.execute("""
+                INSERT INTO public.automation_jobs
+                (job_id, tenant_id, created_by, tasks, status, claim_token, claim_expires_at)
+                VALUES ($1, $2, $3, $4::jsonb, 'Running', $5::uuid,
+                        clock_timestamp() + interval '60 seconds')
+            """, job_id, tenant, owner, json.dumps(tasks), token)
+
+        no_verification = {"status": "not_configured", "independently_verified": False}
+
+        async def step(job_id, token, index, phase, task_id):
+            evidence = (
+                {"authorize_start": _fixture_authorize_claim}
+                if phase == "dispatch" else {
+                    "runtime_status": "ok", "runtime_completed": True,
+                    "machine_verification": no_verification,
+                }
+            )
+            return await repo.record_job_step(
+                job_id, str(tenant), created_by=str(owner), claim_token=token,
+                step_index=index, phase=phase, task_definition_id=task_id, **evidence,
+            )
+
+        await add_job(conditional_job, claim, [
+            {"task_id": "task-source"},
+            {
+                "task_id": "task-primary",
+                "when": {"source_step": 0, "field": "ready", "equals": True},
+                "else_task_id": "task-alt",
+            },
+        ])
+        assert await step(conditional_job, claim, 0, "dispatch", "task-source")
+        assert await step(conditional_job, claim, 0, "observed", "task-source")
+        # The alternate declared on the conditional step is a journaled identity.
+        assert await step(conditional_job, claim, 1, "dispatch", "task-alt")
+        assert await step(conditional_job, claim, 1, "observed", "task-alt")
+        with pytest.raises(ValueError, match="reference changed"):
+            await step(conditional_job, claim, 1, "dispatch", "task-unlisted")
+        # An unconditional step has no alternate identity, even for the same job.
+        with pytest.raises(ValueError, match="reference changed"):
+            await step(conditional_job, claim, 0, "dispatch", "task-alt")
+
+        # A null "when" is not a conditional step; its stale alternate must not match.
+        await add_job(null_condition_job, second_claim, [
+            {"task_id": "task-source"},
+            {"task_id": "task-primary", "when": None, "else_task_id": "task-alt"},
+        ])
+        assert await step(null_condition_job, second_claim, 0, "dispatch", "task-source")
+        assert await step(null_condition_job, second_claim, 0, "observed", "task-source")
+        with pytest.raises(ValueError, match="reference changed"):
+            await step(null_condition_job, second_claim, 1, "dispatch", "task-alt")
+    finally:
+        if created:
+            from ai_karen_engine.persistence.postgres import get_postgres_engine
+            await get_postgres_engine().async_engine.dispose()
+            await connection.execute(
+                "DROP TABLE IF EXISTS public.outcome_records, public.automation_jobs"
+            )
+        await connection.close()

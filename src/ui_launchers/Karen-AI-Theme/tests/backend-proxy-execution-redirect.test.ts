@@ -100,6 +100,63 @@ describe("Canonical backend proxy execution redirects", () => {
     expect(result.headers.get("location")).toBeNull();
   });
 
+  it("follows a same-origin method-preserving 307 for a collection POST", async () => {
+    const fetchSpy = vi.fn()
+      .mockResolvedValueOnce(new Response(null, {
+        status: 307,
+        headers: { location: "/api/automation/jobs/" },
+      }))
+      .mockResolvedValueOnce(new Response('{"id":"job_1"}', {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }));
+    globalThis.fetch = fetchSpy as typeof fetch;
+
+    const request = new NextRequest("http://localhost:3000/api/automation/jobs", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "x" }),
+    });
+    const result = await proxyToBackend(request, "/api/automation/jobs", {
+      retryAttempts: 1,
+      retryOnStatusCodes: [],
+    });
+
+    expect(result.status).toBe(200);
+    expect(await result.json()).toEqual({ id: "job_1" });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    const [firstUrl] = fetchSpy.mock.calls[0];
+    const [secondUrl, secondInit] = fetchSpy.mock.calls[1];
+    expect(String(firstUrl)).toContain("/api/automation/jobs");
+    expect(String(secondUrl)).toContain("/api/automation/jobs/");
+    expect(secondInit?.method).toBe("POST");
+    expect(secondInit?.redirect).toBe("manual");
+    const forwarded = secondInit?.body as ArrayBuffer;
+    expect(new TextDecoder().decode(new Uint8Array(forwarded))).toBe(JSON.stringify({ name: "x" }));
+  });
+
+  it("still rejects a method-rewriting non-GET redirect", async () => {
+    const fetchSpy = vi.fn().mockResolvedValue(new Response(null, {
+      status: 302,
+      headers: { location: "/api/automation/jobs/" },
+    }));
+    globalThis.fetch = fetchSpy as typeof fetch;
+
+    const request = new NextRequest("http://localhost:3000/api/automation/jobs", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "x" }),
+    });
+    const result = await proxyToBackend(request, "/api/automation/jobs", {
+      retryAttempts: 1,
+      retryOnStatusCodes: [],
+    });
+
+    expect(result.status).toBe(502);
+    expect(await result.json()).toMatchObject({ error_code: "BACKEND_REDIRECT_REJECTED" });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
   it("preserves existing redirect behavior for ordinary non-execution requests", async () => {
     const fetchSpy = vi.fn()
       .mockResolvedValueOnce(new Response("", {

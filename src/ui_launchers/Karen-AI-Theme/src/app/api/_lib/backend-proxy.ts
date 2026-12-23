@@ -342,7 +342,12 @@ export async function proxyToBackend(
   const retryAttempts = safeRead ? Math.max(1, options?.retryAttempts ?? 2) : 1;
   const retryDelayMs = Math.max(0, options?.retryDelayMs ?? 250);
   const retryOnStatusCodes = new Set(options?.retryOnStatusCodes ?? [502]);
-  const followRedirects = safeRead && (options?.followRedirects ?? true);
+  // Method-preserving redirects (307/308) are safe to follow for any method:
+  // the backend canonicalizes collection paths that Next delivers without a
+  // trailing slash. Method-rewriting redirects (301/302/303 on non-GET)
+  // remain rejected, the bounded inbox wait never follows, and a caller can
+  // still opt out entirely with followRedirects: false.
+  const followRedirects = !boundedWait && (options?.followRedirects ?? true);
   const upstreamUrl = `${backendBaseUrl}${upstreamPath}${request.nextUrl.search}`;
 
   // Read the body once as raw bytes to preserve binary payloads (e.g. audio/wav
@@ -415,7 +420,8 @@ export async function proxyToBackend(
       upstream.status >= 300 &&
       upstream.status < 400 &&
       upstream.headers.has('location') &&
-      redirectCount < MAX_REDIRECTS
+      redirectCount < MAX_REDIRECTS &&
+      (safeRead || upstream.status === 307 || upstream.status === 308)
     ) {
       redirectCount += 1;
       const locationHeader = upstream.headers.get('location')!;

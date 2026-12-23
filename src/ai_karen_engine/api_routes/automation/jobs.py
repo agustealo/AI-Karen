@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field, UUID4
+from pydantic import BaseModel, Field, UUID4, StrictBool, StrictInt
 
 from ai_karen_engine.auth.models import UserData
 from ai_karen_engine.auth.session import get_current_user, get_current_user_with_session_witness
@@ -18,6 +18,7 @@ from ai_karen_engine.services.job_service import (
     JobExecutionError,
     JobBusyError,
     JobClaimLost,
+    JobConditionsNotQualified,
     JobNotFoundError,
     JobReviewRequired,
     JobReferenceRecoveryRequired,
@@ -35,6 +36,12 @@ router = APIRouter(prefix="/automation/jobs", tags=["automation-jobs"])
 
 class JobExecutionRequest(BaseModel):
     idempotency_key: UUID4
+
+
+class JobCondition(BaseModel):
+    source_step: StrictInt = Field(..., ge=0, description="Zero-based unconditional source step")
+    field: str = Field(..., min_length=1, max_length=128, description="Required boolean output property")
+    equals: StrictBool
 
 
 class JobTask(BaseModel):
@@ -56,6 +63,8 @@ class JobTask(BaseModel):
         None, description="Server-populated registered primary agent",
     )
     review_required: Optional[bool] = Field(None, description="Server-populated human review requirement")
+    else_task_id: Optional[str] = Field(None, min_length=1, max_length=128, description="Alternate saved task when the condition is false")
+    when: Optional[JobCondition] = Field(None, description="Run only when a verified earlier boolean matches")
 
 
 class JobDefinitionRequest(BaseModel):
@@ -113,6 +122,7 @@ def _migration_required(exc: LegacyAutomationMigrationRequired) -> HTTPException
 def _acceptance_error(exc: JobExecutionError) -> HTTPException:
     code = {
         JobReviewRequired: "job_review_required",
+        JobConditionsNotQualified: "job_conditions_not_qualified",
         JobVerificationFailed: "job_verification_failed",
         JobVerificationContractInvalid: "job_verification_contract_invalid",
     }[type(exc)]
@@ -130,7 +140,7 @@ async def create_job(
         return JobDefinitionResponse(**record)
     except LegacyAutomationMigrationRequired as exc:
         raise _migration_required(exc) from exc
-    except (JobReviewRequired, JobVerificationContractInvalid) as exc:
+    except (JobReviewRequired, JobConditionsNotQualified, JobVerificationContractInvalid) as exc:
         raise _acceptance_error(exc) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail="Job creation not authorized") from exc

@@ -95,7 +95,10 @@ class Repository:
             await authorize_start(self)
         if self.claim != claim_token or self.lose:
             return False
-        assert task_definition_id == self.steps[step_index]["task_id"]
+        allowed = {self.steps[step_index]["task_id"]}
+        if self.steps[step_index].get("when") is not None:
+            allowed.add(self.steps[step_index].get("else_task_id"))
+        assert task_definition_id in allowed
         if phase == "observed" and self.fail_observation:
             raise RuntimeError("journal unavailable")
         if phase == "dispatch":
@@ -252,6 +255,107 @@ async def test_machine_verification_gates_sequence_and_preserves_runtime_truth(j
     assert results[0]["machine_verification"]["status"] == ("passed" if accepted else "failed")
     assert repo.events[1] == (0, "observed", True)
     assert failure == (None if accepted else "JobVerificationFailed")
+
+
+_CONDITION_CONTRACT = {
+    "version": "structured-output.v1",
+    "schema": {"type": "object", "properties": {"ready": {"type": "boolean"}}, "required": ["ready"], "additionalProperties": False},
+}
+
+
+def _install_conditional_tasks(repo):
+    for task_id, name in (("task-source", "Source"), ("task-primary", "Primary"), ("task-alt", "Alternate")):
+        repo.task_definitions[task_id] = {
+            "id": task_id, "name": name, "description": name, "primaryAgent": "assistant",
+            "primaryAgentInstructions": "", "taskType": "saved_task", "subAgents": [],
+        }
+    repo.task_definitions["task-source"]["verificationContract"] = _CONDITION_CONTRACT
+    repo.steps = [
+        {"task_id": "task-source"},
+        {
+            "task_id": "task-primary",
+            "when": {"source_step": 0, "field": "ready", "equals": True},
+            "else_task_id": "task-alt",
+        },
+    ]
+
+
+@pytest.mark.asyncio
+async def test_conditional_creation_requires_a_qualified_task_runtime(job, monkeypatch):
+    """The conditional surface stays gated until verified structured output is demonstrated."""
+    service, repo, user = job
+    _install_conditional_tasks(repo)
+    with pytest.raises(job_service.JobConditionsNotQualified):
+        await service.create_job(
+            {"name": "Cond", "description": "Cond", "tasks": repo.steps},
+            user_context=user,
+        )
+    assert repo.created_job is None
+
+    monkeypatch.setattr(job_service, "task_structured_output_qualified", lambda: True)
+    record = await service.create_job(
+        {"name": "Cond", "description": "Cond", "tasks": repo.steps},
+        user_context=user,
+    )
+    assert record is not None
+    persisted = repo.created_job["tasks"]
+    assert persisted[1]["when"] == {"source_step": 0, "field": "ready", "equals": True}
+    assert persisted[1]["else_task_id"] == "task-alt"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ready,chosen", [(True, "task-primary"), (False, "task-alt")])
+async def test_conditional_step_dispatches_only_the_selected_branch(job, monkeypatch, ready, chosen):
+    """True selects the primary task, false selects the declared alternate, and never both."""
+    service, repo, user = job
+    _install_conditional_tasks(repo)
+    dispatched = []
+
+    async def authorize(context, *, db_session):
+        assert db_session is repo
+
+    async def runtime(task, *, user, request_id, correlation_id):
+        name = task.get("name")
+        dispatched.append(name)
+        content = {"ready": ready} if name == "Source" else {}
+        return ChatExecutionResult(answer="done", status=ChatExecutionStatus.OK,
+            structured_content=content, metadata=ChatRuntimeMetadata(correlation_id=correlation_id))
+
+    monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_task_execution_session", authorize)
+    monkeypatch.setattr(job_service, "execute_task_definition", runtime)
+    result = await service.execute_job("job-cond", user, idempotency_key=uuid.uuid4())
+    assert result["status"] == "Success"
+    expected_branch = "Primary" if ready else "Alternate"
+    assert dispatched == ["Source", expected_branch]
+    assert ("Alternate" if ready else "Primary") not in dispatched
+    status, results, failure = repo.finished[0]
+    assert status == "Success" and failure is None
+    assert [row["task_definition_id"] for row in results] == ["task-source", chosen]
+
+
+@pytest.mark.asyncio
+async def test_unverified_condition_source_stops_before_the_branch(job, monkeypatch):
+    """A missing structured output is an error: neither branch may dispatch."""
+    service, repo, user = job
+    _install_conditional_tasks(repo)
+    dispatched = []
+
+    async def authorize(context, *, db_session):
+        assert db_session is repo
+
+    async def runtime(task, *, user, request_id, correlation_id):
+        dispatched.append(task.get("name"))
+        return ChatExecutionResult(answer="done", status=ChatExecutionStatus.OK,
+            structured_content={}, metadata=ChatRuntimeMetadata(correlation_id=correlation_id))
+
+    monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_task_execution_session", authorize)
+    monkeypatch.setattr(job_service, "execute_task_definition", runtime)
+    with pytest.raises(job_service.JobVerificationFailed):
+        await service.execute_job("job-cond", user, idempotency_key=uuid.uuid4())
+    assert dispatched == ["Source"]
+    status, results, failure = repo.finished[0]
+    assert status == "Failed" and failure == "JobVerificationFailed"
+    assert len(results) == 1 and results[0]["task_definition_id"] == "task-source"
 
 
 @pytest.mark.asyncio

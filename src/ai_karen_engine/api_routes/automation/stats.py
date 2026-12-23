@@ -11,6 +11,7 @@ from ai_karen_engine.auth.models import UserData
 from ai_karen_engine.auth.session import get_current_user
 from ai_karen_engine.api_routes.automation.cron import get_cron_summary
 from ai_karen_engine.api_routes.automation.tasks import get_tasks_summary
+from ai_karen_engine.core.runtime.task_execution import task_structured_output_qualified
 from ai_karen_engine.services.job_service import JobService, get_job_service
 
 logger = logging.getLogger(__name__)
@@ -43,6 +44,7 @@ async def get_automation_stats(
             "tasksTodaySource": tasks_summary["activity_metric"],
             "tasksTodayCoverage": tasks_summary["history_coverage"],
             "definedSequences": str(len(jobs)),
+            "conditionContractsQualified": task_structured_output_qualified(),
             "nextJob": cron_summary["next_job"] or "None Scheduled",
             "nextJobTime": cron_summary["next_job_time"] or "N/A",
             "details": {
