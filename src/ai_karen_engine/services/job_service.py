@@ -620,11 +620,26 @@ class JobService:
                 )
                 if runtime_result.metadata.correlation_id != correlation_id:
                     raise JobClaimLost("Job step runtime identity could not be established")
+                answer_present = bool(
+                    runtime_result.answer and runtime_result.answer.strip()
+                )
+                # A qualified fallback engine may complete a step when it
+                # returns usable output and the runtime reports the fallback
+                # provenance. A bare degraded status without that provenance
+                # still fails closed, and every accepted fallback is recorded
+                # as degraded evidence, never as a normal completion.
+                eligible_fallback = (
+                    runtime_result.status == ChatExecutionStatus.DEGRADED
+                    and bool(runtime_result.metadata.degraded_mode)
+                    and str(runtime_result.metadata.degradation_reason or "")
+                    in {"model_engine_fallback", "provider_fallback"}
+                    and answer_present
+                )
                 success = (
                     runtime_result.status == ChatExecutionStatus.OK
                     and not runtime_result.metadata.degraded_mode
-                    and bool(runtime_result.answer and runtime_result.answer.strip())
-                )
+                    and answer_present
+                ) or eligible_fallback
                 verification = job_machine_verification_receipt(assess_structured_output(
                     contract, runtime_result.structured_content,
                     runtime_status=runtime_result.status.value,
@@ -653,6 +668,8 @@ class JobService:
                     "runtime_task_id": runtime_result.metadata.correlation_id,
                     "status": runtime_result.status.value,
                     "response": runtime_result.answer if success else None,
+                    "degraded": bool(runtime_result.metadata.degraded_mode),
+                    "degradation_reason": runtime_result.metadata.degradation_reason,
                     "input_bindings": binding_receipts,
                 })
                 if not success:
