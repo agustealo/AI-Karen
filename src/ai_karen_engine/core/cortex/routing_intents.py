@@ -295,6 +295,61 @@ CAPABILITY_ROUTES: Dict[str, Dict[str, Any]] = {
         "requires_live_data": True,
         "allow_llm_only": False,
     },
+    "calendar.read": {
+        # The native calendar is a governed read: no model-only agenda.
+        "triggers": ["what am i doing today", "what's on my calendar", "show my agenda"],
+        "patterns": [
+            r"^what\s+am\s+i\s+doing\s+(?:today|tomorrow|this\s+week|on\s+.+)[?!.]*$",
+            r"^what(?:'s|\s+is)?\s+(?:on|in)\s+my\s+calendar(?:\s+(?:today|tomorrow|this\s+week|on\s+.+))?[?!.]*$",
+            r"^(?:please\s+)?(?:show|list|display)\s+(?:me\s+)?(?:my\s+)?(?:calendar|agenda|schedule)(?:\s+(?:for\s+)?(?:today|tomorrow|this\s+week|on\s+.+|monday|tuesday|wednesday|thursday|friday|saturday|sunday))?[?!.]*$",
+        ],
+        "required_capability": "calendar.read",
+        "requires_live_data": True,
+        "allow_llm_only": False,
+    },
+    "calendar.create": {
+        # Scheduling creates durable state; require an explicit calendar object
+        # (meeting/event/appointment) and let the parser fail closed on time.
+        "triggers": ["schedule a meeting", "create an event", "add an appointment"],
+        "patterns": [
+            r"^(?:please\s+|(?:can|could|would)\s+you\s+(?:please\s+)?)?(?:schedule|create|add|set\s+up)\s+(?:me\s+)?(?:a|an|the)?\s*(?:meeting|event|appointment)\b.+$",
+        ],
+        "required_capability": "calendar.create",
+        "requires_live_data": True,
+        "allow_llm_only": False,
+    },
+    "calendar.update": {
+        # Rescheduling is a scoped mutation against the fetched revision.
+        "triggers": ["move my meeting", "reschedule my event", "move my appointment"],
+        "patterns": [
+            r"^(?:please\s+)?(?:move|reschedule)\s+(?:my\s+)?(?:meeting|event|appointment|[a-z0-9' -]{1,40})\s+(?:to|from)\s+.+[?!.]*$",
+        ],
+        "required_capability": "calendar.update",
+        "requires_live_data": True,
+        "allow_llm_only": False,
+    },
+    "calendar.cancel": {
+        # Destructive calendar change: the parser issues a signed confirmation
+        # first; only a matching confirm token performs the cancellation.
+        "triggers": ["cancel my meeting", "cancel my appointment", "confirm "],
+        "patterns": [
+            r"^(?:please\s+)?cancel\s+(?:only\s+)?(?:this\s+)?(?:occurrence\s+)?(?:of\s+)?(?:my\s+)?(?:meeting|event|appointment|[a-z0-9' -]{1,60})(?:\s+(?:on|for)\s+.+)?[?!.]*$",
+            r"^confirm\s+[A-Za-z0-9_.-]{16,}$",
+        ],
+        "required_capability": "calendar.cancel",
+        "requires_live_data": True,
+        "allow_llm_only": False,
+    },
+    "calendar.availability": {
+        # Free-slot search reads the same projection and never writes.
+        "triggers": ["find a free hour", "find a free slot", "when am i free"],
+        "patterns": [
+            r"^(?:please\s+)?(?:find|show|when\s+am\s+i)\s+(?:me\s+)?(?:a\s+)?free\s+(?:hour|slot|time)(?:\s+.+)?[?!.]*$",
+        ],
+        "required_capability": "calendar.availability",
+        "requires_live_data": True,
+        "allow_llm_only": False,
+    },
     "system.resources": {
         "triggers": ["ram left", "memory left", "free memory", "available ram", "vram left", "disk space"],
         "patterns": [

@@ -43,7 +43,7 @@ execution authority. CAL-05 therefore extends `CAPABILITY_ROUTES` and
 | D3 | Flags | Reuse `enable_personal_calendar_read_api` / `enable_personal_calendar_write_api`; no separate chat flags, so chat cannot expose more than the API. Capability availability also requires the RBAC grant via the service. |
 | D4 | Identity | `request.context.require_authenticated_user()` only. Never derive tenant/owner from text. |
 | D5 | Parsing | Bounded, reviewable regular grammar in `routing_intents.py` (same pattern as planner); unresolved arguments return explicit `missing_fields`, never a guessed mutation. |
-| D6 | Cancellation | Two-step: a pending action record bound to principal, event, revision and action; the second utterance must reference the returned token. No unconfirmed destructive call. |
+| D6 | Cancellation | Two-step: a signed, principal-bound, five-minute confirmation token; the second utterance must present the token. No unconfirmed destructive call and no new persistence table. |
 | D7 | Timezone | Resolve the viewer zone from request context (`resolve_location(kind="time")`); missing/invalid zone asks a question and performs no read or write. All-day events remain civil dates in that zone. |
 | D8 | Occurrence operations | Use the CAL-04 occurrence keys; "only this occurrence" maps to `cancel_occurrence`/`override_occurrence`, never a series rule edit. |
 | D9 | Results | `DirectCapabilityResult` with `source_id`, receipt payload and truthful failure codes; failures are `capability_unavailable`/`degraded`, never model-invented success. |
@@ -72,15 +72,12 @@ semantics. Relative words without a zone fail closed.
 
 ## Persistence
 
-Additive migration `20261225010000_94_calendar_chat_confirmations.sql`:
-
-- `personal_calendar_chat_pending_actions`: id, tenant/owner, token (uuid,
-  unique per principal), capability, target_event_id, occurrence_key, payload
-  jsonb, expected_revision, created_at, expires_at, consumed_at; tenant RLS
-  enabled + forced; cascade with tenant/user; TTL enforced in the query, not
-  only in code.
-- No new event storage. No text is persisted; payload contains only validated
-  fields after parsing.
+No migration and no new table. The cancellation confirmation is an HMAC-SHA256
+token over principal, tenant, event id, revision, optional occurrence key,
+action and expiry, signed with the server secret. It is stateless, expires in
+five minutes, is rejected for any other principal, and a replay after a
+successful cancellation fails the revision check because the event or
+occurrence revision advanced. No user text is persisted.
 
 ## Runtime wiring
 
@@ -103,9 +100,9 @@ Additive migration `20261225010000_94_calendar_chat_confirmations.sql`:
 | Routing | each capability's positive/negative patterns; prose mentioning calendar is not a mutation |
 | Parsers | today/tomorrow/weekday/time, DST dates, missing timezone, ambiguity, invalid durations |
 | Executor | flag off, plan not authorized, no user, timezone missing, service conflict, service not found, budget exhaustion, successful read/create/update/availability with receipts |
-| Confirmation | pending action expiry, token mismatch, revision changed between steps, replay of consumed token |
-| Isolation | owner A cannot confirm owner B's token; tenant scope from principal only |
-| Live | pending-action TTL/RLS on PostgreSQL; end-to-end create→cancel through executor with real service |
+| Confirmation | signed token round-trip, tampering, expiry, wrong principal, replay rejection by revision |
+| Isolation | principal from request context only; owner A cannot confirm owner B's token |
+| Live | no new live database surface; CAL-02/04 live suites cover the service |
 
 No live model call is required to prove capability routing; CAL-07 owns
 signed-in browser acceptance.
