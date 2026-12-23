@@ -99,6 +99,40 @@ larger local model), give the synthesis task a machine-checkable deliverable
 contract, and rerun create → save → execute → inspect with citation
 preservation. Fixture and binding tests must not be promoted to this result.
 
+## Attempt 3 — Hermes restored, live workflow PASS (API level)
+
+Hermes restoration: the provider was present but disabled after API recreation.
+Enabled through the canonical admin route
+(`PATCH /api/settings/model/providers/hermes_proxy/chat-access`,
+`provider_enabled=true, chat_enabled=true`) with an ephemeral local
+super-admin; live inventory discovered through the bridge. Direct probe:
+`actual_provider=hermes_proxy`, `actual_model=deepseek/deepseek-v4.1-flash`,
+`fallback_level=0`, `degraded=false`.
+
+Authenticated job run (super-admin principal, Tasks/Jobs APIs):
+
+| Acceptance case | Result |
+|---|---|
+| Task creation (`researcher`) | PASS (two tasks, 200) |
+| Job creation with typed bindings | PASS (200) |
+| Manual execution | PASS (200, `status=Success`, ~16 s) |
+| Research step | PASS — real retrieved evidence, 3 source URLs, `ok`/`accepted` |
+| Evidence transfer | PASS — synthesis used the bound evidence; receipts `research` 1045 B / `citations` 513 B with SHA-256 |
+| Citation preservation | PASS — both steps retain the source URLs |
+| Synthesis | PASS — grounded briefing; honestly flags the NewsData landing page as vendor copy, reports the BOJ inflation figures, discloses that only snippets were bound |
+| Provider provenance | PASS — both steps `preferred=hermes_proxy`, `engine=cloud`, `fallback_level=0`; no degraded fallback |
+| Persisted records | PASS — `automation_jobs.last_results` holds both steps |
+| Failure handling | PASS (prior slices) — bare degraded fails closed; only fallback-provenance degraded results are accepted as degraded evidence |
+| Tenant isolation | PASS — a different authenticated user gets `404 Job not found` |
+| Export/import of a bound job | NOT_RUN — template v1 intentionally refuses bound steps; unbound import is covered by KAS-02 tests |
+| Signed-in browser consumer journey | NOT_RUN (CAL-07 scope) |
+
+KAS-02C live integration is therefore **PASS at the authenticated API level**;
+consumer-interface acceptance remains CAL-07. Evidence quality was snippet-level
+(search returned one vendor landing page plus BOJ and a government Facebook
+post); the synthesis disclosed that instead of inventing headlines. No fixture
+run was used for this result.
+
 ## Repository evidence
 
 - Branches: `feat/job-fallback-acceptance-kas02c` (this slice); `fix/provider-fallback-budget` (#1654, merged `47c524048`); `feat/workflow-data-binding-kas02` (#1653, merged `15e02b5fc`).
