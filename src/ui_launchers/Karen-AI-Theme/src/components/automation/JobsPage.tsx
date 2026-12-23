@@ -13,7 +13,7 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Workflow, PlusCircle, Trash2, Info, Play, Bot, Network, CalendarClock } from "lucide-react";
 import { JobScheduleDialog } from "@/components/automation/JobScheduleDialog";
-import { JobWorkflowCanvas, type WorkflowTask, type JobCondition, type LibraryTask } from "@/components/automation/JobWorkflowCanvas";
+import { JobWorkflowCanvas, workflowIssues, type WorkflowTask, type JobCondition, type LibraryTask } from "@/components/automation/JobWorkflowCanvas";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -206,6 +206,7 @@ export default function SequencesPage() {
   // State for the task list
   const [newJobTasks, setNewJobTasks] = React.useState<WorkflowTask[]>([]);
   const visibleJobTasks = formOwner === principal ? newJobTasks : [];
+  const invalidSteps = workflowIssues(visibleJobTasks, visibleTasks, conditionsQualified).some(Boolean);
 
   const inspectExecution = async (id: string) => {
     if (!verifiedJobs || !user?.tenant_id || !user.user_id) return;
@@ -348,6 +349,10 @@ export default function SequencesPage() {
       setErrorMsg("A job name and description are required.");
       return;
     }
+    if (invalidSteps) {
+      setErrorMsg("Resolve the highlighted steps before saving.");
+      return;
+    }
     if (visibleJobTasks.length === 0) {
       setErrorMsg("Add at least one saved task to the job.");
       return;
@@ -439,7 +444,7 @@ export default function SequencesPage() {
               onChange={next => { if (principalRef.current === principal && formOwner === principal && verifiedTasks) setNewJobTasks(next); }} />
           </CardContent>
           <CardFooter>
-            <Button onClick={() => void handleCreateJob()} disabled={!principal || !verifiedTasks || formOwner !== principal || !visibleJobTasks.length || !jobName.trim() || !jobDescription.trim() || visibleJobTasks.some(task => task.when && !task.else_task_id) || creatingOwners.has(principal)}>
+            <Button onClick={() => void handleCreateJob()} disabled={!principal || !verifiedTasks || formOwner !== principal || !visibleJobTasks.length || !jobName.trim() || !jobDescription.trim() || invalidSteps || creatingOwners.has(principal)}>
               <PlusCircle className="mr-2 h-4 w-4" /> {creatingOwners.has(principal) ? "Saving…" : "Save job definition"}
             </Button>
           </CardFooter>
@@ -621,7 +626,7 @@ export default function SequencesPage() {
                 id: task.task_id || `unavailable-${index}`, name: task.name || "Unavailable task",
                 instructions: task.instructions || "", primaryAgent: task.primaryAgent || undefined, when: task.when, else_task_id: task.else_task_id,
               }))}
-              library={[]} libraryState="ready" onChange={() => {}} onRetry={() => {}} />;
+              library={visibleTasks} libraryState={verifiedTasks ? "ready" : "unavailable"} onChange={() => {}} onRetry={() => {}} />;
           })()}
         </DialogContent>
       </Dialog>
