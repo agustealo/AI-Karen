@@ -134,6 +134,29 @@ describe("calendar event editor", () => {
     expect(calendarApi.create.mock.calls[2][1]).not.toBe(firstKey);
   });
 
+  it("preserves unchanged instants when only metadata changes", async () => {
+    const dstEvent: CalendarEvent = {
+      ...created,
+      starts_at: "2026-11-01T06:30:00Z",
+      ends_at: "2026-11-01T07:30:00Z",
+    };
+    calendarApi.update.mockResolvedValue({ event: dstEvent, receipt });
+    render(
+      <CalendarEventEditor
+        open mode="edit" timezone="UTC" writable event={dstEvent}
+        onClose={vi.fn()} onCommitted={vi.fn()} onConflict={vi.fn()}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Renamed only" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(calendarApi.update).toHaveBeenCalled());
+    expect(calendarApi.update.mock.calls[0][2]).toMatchObject({
+      title: "Renamed only",
+      starts_at: "2026-11-01T06:30:00Z",
+      ends_at: "2026-11-01T07:30:00Z",
+    });
+  });
+
   it("is read-only when writes are disabled", () => {
     render(
       <CalendarEventEditor

@@ -34,11 +34,13 @@ export default function CalendarWorkspace() {
   const [events, setEvents] = React.useState<CalendarEvent[]>([]);
   const [range, setRange] = React.useState<{ start: string; end: string } | null>(null);
   const [notice, setNotice] = React.useState<Notice>("");
+  const [mutationNotice, setMutationNotice] = React.useState<Notice>("");
   const [editorOpen, setEditorOpen] = React.useState(false);
   const [mode, setMode] = React.useState<"create" | "edit">("create");
   const [selected, setSelected] = React.useState<CalendarEvent | null>(null);
   const [defaults, setDefaults] = React.useState<CalendarEditorDefaults>({ allDay: false });
   const requestGeneration = React.useRef(0);
+  const rangeRef = React.useRef<{ start: string; end: string } | null>(null);
 
   React.useEffect(() => {
     let active = true;
@@ -49,6 +51,7 @@ export default function CalendarWorkspace() {
   }, []);
 
   const loadRange = React.useCallback(async (start: string, end: string) => {
+    rangeRef.current = { start, end };
     setRange({ start, end });
     if (!capabilities?.read) return;
     const generation = requestGeneration.current + 1;
@@ -76,8 +79,11 @@ export default function CalendarWorkspace() {
   }, [capabilities?.read]);
 
   const refresh = React.useCallback(() => {
-    if (range) void loadRange(range.start, range.end);
-  }, [loadRange, range]);
+    // Resolve the active window at call time; a mutation may finish after the
+    // user has navigated to another month or view.
+    const active = rangeRef.current;
+    if (active) void loadRange(active.start, active.end);
+  }, [loadRange]);
 
   const findEvent = (id: string) => events.find((item) => item.id === id) ?? null;
 
@@ -118,10 +124,11 @@ export default function CalendarWorkspace() {
         start_date: allDay ? startDate : null,
         end_date: allDay ? endDate : null,
       });
+      setMutationNotice("");
       refresh();
     } catch (failure) {
-      if (failure instanceof ApiError && failure.status === 409) setNotice("conflict");
-      else setNotice("error");
+      if (failure instanceof ApiError && failure.status === 409) setMutationNotice("conflict");
+      else setMutationNotice("error");
       refresh();
     }
   };
@@ -193,9 +200,14 @@ export default function CalendarWorkspace() {
   return (
     <div className="space-y-3">
       {header}
-      {notice === "conflict" && (
+      {mutationNotice === "conflict" && (
         <p role="alert" className="rounded-lg border border-amber-500/40 p-2 text-sm">
           Another change updated this event first. Authoritative state was refreshed; retry your change.
+        </p>
+      )}
+      {mutationNotice === "error" && (
+        <p role="alert" className="rounded-lg border border-destructive/40 p-2 text-sm">
+          Calendar change failed. Authoritative state was refreshed.
         </p>
       )}
       {notice === "error" && (

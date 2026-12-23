@@ -32,7 +32,7 @@ image.
 
 Frontend (Vitest, jsdom):
 `tests/calendar-api.test.ts`, `tests/calendar-event-editor.test.tsx`,
-`tests/calendar-workspace.test.tsx` — 16 passed; the updated
+`tests/calendar-workspace.test.tsx` — 19 passed; the updated
 `tests/navigation/workspace-navigation.test.tsx` passes with the new
 `calendar` destination.
 `tsc --noEmit` and ESLint on the changed files — clean.

@@ -77,6 +77,16 @@ export function CalendarEventEditor({
   const [receipt, setReceipt] = React.useState<CalendarReceipt | null>(null);
   const [idempotencyKey, setIdempotencyKey] = React.useState(() => newIdempotencyKey());
   const lastAttempt = React.useRef<{ payload: string; key: string } | null>(null);
+  // Minute-precision local inputs must not reschedule unchanged instants
+  // (repeated DST hours, stored seconds); compare against the initial draft.
+  const initialTimed = React.useRef({
+    startsAt: toLocalInput(event?.starts_at ?? defaults?.startsAt),
+    endsAt: toLocalInput(event?.ends_at ?? defaults?.endsAt),
+  });
+  const initialDates = React.useRef({
+    startDate: event?.start_date ?? defaults?.startDate ?? "",
+    endDate: event?.end_date ?? defaults?.endDate ?? "",
+  });
 
   React.useEffect(() => {
     if (!open) return;
@@ -101,16 +111,20 @@ export function CalendarEventEditor({
     if (allDay) {
       return {
         ...base,
-        start_date: startDate,
-        end_date: endDate,
+        start_date: startDate === initialDates.current.startDate && event?.start_date
+          ? event.start_date : startDate,
+        end_date: endDate === initialDates.current.endDate && event?.end_date
+          ? event.end_date : endDate,
         starts_at: null,
         ends_at: null,
       };
     }
     return {
       ...base,
-      starts_at: startsAt ? fromLocalInput(startsAt) : null,
-      ends_at: endsAt ? fromLocalInput(endsAt) : null,
+      starts_at: startsAt === initialTimed.current.startsAt && event?.starts_at
+        ? event.starts_at : (startsAt ? fromLocalInput(startsAt) : null),
+      ends_at: endsAt === initialTimed.current.endsAt && event?.ends_at
+        ? event.ends_at : (endsAt ? fromLocalInput(endsAt) : null),
       start_date: null,
       end_date: null,
     };
