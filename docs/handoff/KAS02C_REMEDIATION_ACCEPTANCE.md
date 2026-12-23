@@ -27,25 +27,28 @@ Two defects were found and corrected:
 
 1. CORTEX's `_apply_direct_capability_route` marked a live read as direct but
    left `workflow_required` from an ML topology hint in place, so execution
-   routed to the graph/model instead of the direct capability executor. A single
-   authorized read (`search.general`, `search.weather`, `time.current`,
-   `time.stopwatch`, `planner.read`) now clears that hint. The first attempt to
+   routed to the graph/model instead of the direct capability executor. The
+   direct-read override now applies to saved-task live search (the task runtime
+   sets `saved_task_live_search`) and to clock observations, so an explicit
+   user multi-step workflow contract still routes to the graph; a single chat
+   live read that is not multi-step already routes direct. The first attempt to
    implement this treated `IntelligenceAnalysisResult` as a dict and caused
-   `CORTEX analysis failed, using safe defaults`; that was fixed before the
-   receipt below.
+   `CORTEX analysis failed, using safe defaults`; that was fixed, and the
+   explicit multi-step guard test is retained.
 2. Search acquisition itself is independent of model tool-calling on the direct
-   path: `web_search` is dispatched by the authorized direct capability executor.
+   path: `web_search` is dispatched by the authorized direct capability executor
+   for saved task live search.
 
 Live result after the fix:
 
 | Check | Observed |
 |---|---|
-| `POST /api/chat` research objective | 200; intent routed to direct search |
-| Search execution | 6 sources, 1 citation, `answer_composition_status=retrieved_evidence` |
+| `POST /api/chat` latest-news question | 200; direct search, not graph |
+| Search execution | 5 sources, 1 citation, `answer_composition_status=retrieved_evidence` |
 | Response text | `Retrieved evidence (not a synthesized answer):` with headlines/snippets/URLs |
 | Model synthesis | `search_answer_synthesis_failed`; no generic refusal returned |
-| Job step 1 | accepted with real retrieved evidence |
-| Job step 2 | binding receipts persisted (`research` 1157 bytes, `citations` 545 bytes, SHA-256), then `degraded`/failed |
+| Job step 1 (saved task live search) | `status=ok`, accepted, real retrieved evidence |
+| Job step 2 | binding receipts persisted (`research` 1050 bytes, `citations` 513 bytes, SHA-256), then `degraded`/failed |
 
 Step 2 provider trace: requested `hermes_proxy` / `deepseek-v4.1-flash`; the
 expression gateway selected `local` (`fallback_level=1`); the provider JSON
