@@ -891,12 +891,8 @@ async def test_chat_schedule_rolls_back_task_when_cron_insert_fails(monkeypatch)
 async def test_chat_task_definition_reuses_agent_validation_and_stable_identity(monkeypatch):
     from ai_karen_engine.services.automation import definitions
 
-    class AgentCatalog:
-        async def initialize(self):
-            pass
-
-        async def get_agent_info(self, agent_id):
-            return {"id": agent_id} if agent_id == "research" else None
+    async def resolve_canonical_agent(agent_id):
+        return {"agent_id": agent_id, "authority": "agent_medusa"} if agent_id == "research" else None
 
     class ReceiptRepo:
         def __init__(self):
@@ -906,9 +902,7 @@ async def test_chat_task_definition_reuses_agent_validation_and_stable_identity(
             self.calls.append(kwargs)
             return {"task": kwargs["task_record"], "cron": kwargs["cron_record"], "replayed": False}
 
-    monkeypatch.setattr(
-        definitions, "get_agent_integration_service", lambda: AgentCatalog(),
-    )
+    monkeypatch.setattr(definitions, "resolve_agent", resolve_canonical_agent)
     repo = ReceiptRepo()
     service = AutomationDefinitionService(repository=repo)
     kwargs = dict(

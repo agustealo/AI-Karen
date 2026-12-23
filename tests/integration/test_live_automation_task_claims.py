@@ -1143,18 +1143,12 @@ async def test_live_postgres_chat_daily_commit_replay_ownership_and_rollback(mon
     receipt_role_created = False
     receipt_role = f"karen_ci_task_receipt_{uuid.uuid4().hex}"
 
-    class RegisteredAgentMetadata:
-        """Isolate registry discovery; no model or task execution is simulated."""
+    async def resolve_canonical_agent(agent_id):
+        """Isolate canonical discovery; no model or task execution is simulated."""
 
-        async def initialize(self):
-            return None
+        return {"agent_id": agent_id, "authority": "agent_medusa"} if agent_id == "research" else None
 
-        async def get_agent_info(self, agent_id):
-            return {"id": "research"} if agent_id == "research" else None
-
-    monkeypatch.setattr(
-        definitions, "get_agent_integration_service", RegisteredAgentMetadata,
-    )
+    monkeypatch.setattr(definitions, "resolve_agent", resolve_canonical_agent)
 
     try:
         existing = await connection.fetch(

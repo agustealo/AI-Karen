@@ -189,6 +189,7 @@ async def execute_task_definition(
         objective = description or instructions or str(task.get("name") or "").strip()
         metadata["prompt_contract"] = TASK_LIVE_SEARCH_PROMPT_VERSION
         metadata["live_search_required"] = True
+        metadata["saved_task_live_search"] = True
         request = ChatExecutionRequest(
             messages=[{"role": "user", "content": objective}],
             context=context,

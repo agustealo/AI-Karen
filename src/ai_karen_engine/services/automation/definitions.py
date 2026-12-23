@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional, Awaitable, Callable
 
 from croniter import croniter
 
-from ai_karen_engine.agents import get_agent_integration_service
+from ai_karen_engine.agents.authority import resolve_agent
 from ai_karen_engine.core.runtime.task_output_verification import validate_contract
 from ai_karen_engine.auth.models import UserData
 from ai_karen_engine.core.runtime.automation_receipt_contract import StandaloneTaskSaveResult
@@ -157,15 +157,15 @@ class AutomationDefinitionService:
             if health.get("healthy") is not True or health.get("lifecycle_state") != "active":
                 raise AutomationNotFoundError(f"Primary agent {primary_agent} not found or unavailable")
         else:
-            # Existing UI and recurring definitions still accept compatibility
-            # metadata. This is not execution permission; migration is separate.
-            integration = get_agent_integration_service()
-            await integration.initialize()
-            if not await integration.get_agent_info(primary_agent):
+            # Canonical authority is Agent Medusa. The legacy integration
+            # service is consulted only as a compatibility fallback for saved
+            # agent ids that do not exist in Medusa; it is not a second
+            # registry and cannot override a Medusa agent.
+            if await resolve_agent(primary_agent) is None:
                 raise AutomationNotFoundError(f"Primary agent {primary_agent} not found")
             for sub_agent in sub_agents:
                 agent_id = str(sub_agent.get("agentId") or "").strip()
-                if agent_id and not await integration.get_agent_info(agent_id):
+                if agent_id and await resolve_agent(agent_id) is None:
                     raise AutomationNotFoundError(f"Sub-agent {agent_id} not found")
 
         record = {

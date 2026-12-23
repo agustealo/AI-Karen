@@ -176,7 +176,7 @@ class CortexExecutionDecider:
         analysis = await self._analyze_request(
             routing_text, ctx, has_search_options=has_search_options,
             **({"research_continuation": True} if research_continuation is not None else {}),
-            messages=list(request.messages or []),
+            messages=list(request.messages or []), metadata=meta,
         )
         if research_continuation is not None:
             reason_codes.append(
@@ -643,6 +643,7 @@ class CortexExecutionDecider:
         self, text: str, ctx: ChatExecutionContext, has_search_options: bool = False,
         research_continuation: bool = False,
         messages: List[Dict[str, Any]] | None = None,
+        metadata: Dict[str, Any] | None = None,
     ) -> Dict[str, Any]:
         if not text or not text.strip():
             return self._default_analysis()
@@ -697,6 +698,18 @@ class CortexExecutionDecider:
                 topology=topology,
                 capabilities=capabilities,
             )
+            if direct_capability and (
+                bool((metadata or {}).get("saved_task_live_search"))
+                or capability_decision.intent in {"time.current", "time.stopwatch"}
+            ):
+                # A single authorized live-read capability is direct. An
+                # uncalibrated workflow/agent hint must not turn it into a
+                # graph request that bypasses the capability executor.
+                topology["workflow_required"] = False
+                topology["agent_delegation"] = False
+                topology["requires_parallel_execution"] = False
+                topology["requires_resumability"] = False
+                workflow = {"required": False, "workflow_id": None}
             raw_modes = getattr(analysis, "reasoning_modes", []) or []
             if isinstance(raw_modes, str):
                 raw_modes = [raw_modes]
