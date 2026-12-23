@@ -11,6 +11,39 @@ Full handoff state: `docs/handoff/CHATGPT_AGENT_HANDOFF.md`. Read it first.
 - Any PR touching `components/chat/copilotkit/`, `chat_runtime.py` or `core/runtime/prompt/` must add a `KCON-NNN` entry to `docs/capabilities/copilotkit-execution-plan.md` (CI ledger guard).
 - Do not duplicate PR #1549's fix to `useKarenPersistedDraft.ts` in other PRs.
 
+## Slice-scoped verification and merge directive (owner approved 2026-12-23)
+
+Verification time and CI cost must match the changed slice. Green CI is not
+consumer readiness, and rerunning unrelated suites does not make a slice safer.
+Companion: `docs/handoff/LOCAL_ENGINEERING_DIRECTIVE.md`.
+
+- Every PR names its slice and lists the exact relevant checks in its body. Run
+  only those during iteration: touched backend modules and their direct contract
+  tests; touched Vitest files plus `tsc --noEmit` when TypeScript changed; live
+  PostgreSQL proof only when persistence, migrations, RLS or storage changed.
+- Do not run the full backend or frontend suite per iteration. One broader run
+  before merge is allowed only when shared runtime/contracts changed or the
+  blast radius is genuinely unclear.
+- Do not run Ollama model qualification, model live E2E, provider live tests,
+  Vercel/preview waits or external review services unless the slice touches
+  model/provider/runtime semantics or deployment. For local slices the owner's
+  review is the independent review; record that substitution in the PR.
+- A named systemic red may be excluded only with evidence it reproduces on the
+  base SHA.
+- Merge requirements stay: exact-head green on relevant and required checks,
+  `ci:merge-gate` present at the triggering event, independent review on the
+  exact head, squash merge, no force push, `PRODUCTION_HOLD` unchanged.
+- Local development uses the local stack only; never `docker compose down -v`;
+  never commit local overrides or secrets. Backend-only changes restart the API
+  container; full rebuild only for dependency or image changes.
+- PR bodies include slice/scope, files, exact test commands and PASS/FAIL,
+  excluded checks with reasons, acceptance receipt, risk/rollback.
+- Automation Studio order: portable template V1 stays task-reference mapping.
+  KAS-02 typed data binding is the next priority; do not expand the canvas or
+  add specialized nodes before binding is proven. PR #1648 needs independent
+  review before merge; redistribution needs a content preview and sensitive-value
+  qualification before it is presented as credential-safe.
+
 ## First-release V1 engineering mandate (owner decision, 2026-12-14)
 
 Karen has not released a supported public V1. Internal prototypes are not a
