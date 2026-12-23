@@ -1,0 +1,135 @@
+import React from "react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+const api = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), principal: "A", scoped: true }));
+vi.mock("@/lib/useAuth", () => ({
+  default: () => ({ isAuthenticated: true, isLoading: false, user: { tenant_id: "tenant", user_id: api.principal } }),
+}));
+vi.mock("@/lib/api", () => ({
+  apiClient: { get: (...args: unknown[]) => api.get(...args), post: (...args: unknown[]) => api.post(...args) },
+  captureApiPrincipalScope: () => (api.scoped ? { tenantId: "tenant", userId: api.principal } : null),
+  isCurrentApiPrincipalScope: () => api.scoped,
+}));
+
+import JobsPage from "@/components/automation/JobsPage";
+
+const createObjectURL = vi.fn(() => "blob:template");
+const revokeObjectURL = vi.fn();
+
+const TEMPLATE = {
+  kind: "karen.job-template",
+  apiVersion: 1,
+  name: "Morning briefing",
+  description: "Daily Jamaica briefing",
+  trigger: "Manual Run",
+  steps: [{ task: "Research", instructions: "Focus on Kingston" }],
+  exported_at: "2026-12-23T00:00:00+00:00",
+  source: { product: "AI-Karen" },
+};
+
+const JOBS = [{ id: "job1", name: "Saved job", description: "Existing", tasks: [{ task_id: "research", name: "Research" }] }];
+
+beforeAll(() => {
+  Object.defineProperty(URL, "createObjectURL", { value: createObjectURL, configurable: true });
+  Object.defineProperty(URL, "revokeObjectURL", { value: revokeObjectURL, configurable: true });
+});
+
+beforeEach(async () => {
+  await import("@/lib/api");
+  vi.clearAllMocks();
+  api.principal = "A";
+  api.scoped = true;
+  api.get.mockImplementation((path: string) => Promise.resolve(
+    path === "/api/tasks/"
+      ? [{ id: "research", name: "Research" }, { id: "write", name: "Write" }]
+      : path === "/api/automation/stats/"
+        ? { conditionContractsQualified: true }
+        : path === "/api/automation/jobs/job1/template"
+          ? TEMPLATE
+          : JOBS));
+  api.post.mockResolvedValue({ id: "new", name: "Morning briefing", status: "Pending", tasks: [] });
+});
+afterEach(cleanup);
+
+describe("Job template portability", () => {
+  it("exports an owned job as a verified template download", async () => {
+    render(<JobsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Export template Saved job" }));
+    await waitFor(() => expect(api.get).toHaveBeenCalledWith("/api/automation/jobs/job1/template", expect.anything()));
+    await waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledWith("blob:template"));
+  });
+
+  it("refuses to download a template that fails client verification", async () => {
+    api.get.mockImplementation((path: string) => Promise.resolve(
+      path === "/api/automation/jobs/job1/template" ? { kind: "something-else" } :
+        path === "/api/tasks/" ? [{ id: "research", name: "Research" }] :
+        path === "/api/automation/stats/" ? { conditionContractsQualified: true } : JOBS));
+    render(<JobsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Export template Saved job" }));
+    await waitFor(() => expect(screen.getByRole("status").textContent)
+      .toContain("The template for Saved job could not be verified. Nothing was downloaded."));
+    expect(createObjectURL).not.toHaveBeenCalled();
+  });
+
+  it("imports a pasted template through the import endpoint", async () => {
+    render(<JobsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Import template" }));
+    fireEvent.change(screen.getByLabelText("Template JSON"), { target: { value: JSON.stringify(TEMPLATE) } });
+    fireEvent.click(screen.getByRole("button", { name: "Inspect template" }));
+    expect((await screen.findByLabelText("Research") as HTMLSelectElement).value).toBe("research");
+    fireEvent.click(screen.getByRole("button", { name: "Create job from template" }));
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith("/api/automation/jobs/import-template", {
+      template: TEMPLATE,
+      task_map: { Research: "research" },
+    }));
+    await waitFor(() => expect(screen.queryByLabelText("Template JSON")).toBeNull());
+    await waitFor(() => expect(screen.getByRole("status").textContent)
+      .toContain("Imported job Morning briefing as a new manual definition. It is not scheduled and has not run."));
+    await waitFor(() => {
+      const refreshes = api.get.mock.calls.filter(call => call[0] === "/api/automation/jobs/");
+      expect(refreshes.length).toBeGreaterThanOrEqual(2);
+    });
+  });
+
+  it("blocks creation until every template reference is mapped", async () => {
+    const template = { ...TEMPLATE, steps: [{ task: "Research" }, { task: "Unknown task" }] };
+    render(<JobsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Import template" }));
+    fireEvent.change(screen.getByLabelText("Template JSON"), { target: { value: JSON.stringify(template) } });
+    fireEvent.click(screen.getByRole("button", { name: "Inspect template" }));
+    const unknown = await screen.findByLabelText("Unknown task") as HTMLSelectElement;
+    expect(unknown.value).toBe("");
+    expect(screen.getByRole("alert").textContent).toContain("Map every template task before creating: Unknown task");
+    expect((screen.getByRole("button", { name: "Create job from template" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(unknown, { target: { value: "write" } });
+    expect((screen.getByRole("button", { name: "Create job from template" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(api.post).not.toHaveBeenCalled();
+  });
+
+  it("reports invalid template JSON without submitting", async () => {
+    render(<JobsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Import template" }));
+    fireEvent.change(screen.getByLabelText("Template JSON"), { target: { value: "not json" } });
+    fireEvent.click(screen.getByRole("button", { name: "Inspect template" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("The text is not valid JSON.");
+    expect((screen.getByRole("button", { name: "Create job from template" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(api.post).not.toHaveBeenCalled();
+  });
+
+  it("keeps the dialog open with a typed message when the backend rejects an import", async () => {
+    render(<JobsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Import template" }));
+    fireEvent.change(screen.getByLabelText("Template JSON"), { target: { value: JSON.stringify(TEMPLATE) } });
+    fireEvent.click(screen.getByRole("button", { name: "Inspect template" }));
+    api.post.mockRejectedValueOnce({
+      status: 400,
+      message: "rejected",
+      details: { detail: { code: "job_template_task_unresolved", message: "Template step 1 primary task" } },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create job from template" }));
+    await waitFor(() => expect(screen.getByText("A template task has no mapping. Complete the mapping and try again.")).toBeTruthy());
+    expect(screen.getByLabelText("Template JSON")).toBeTruthy();
+  });
+});
