@@ -148,6 +148,15 @@ async def test_patch_semantics_stale_revision_and_terminal_cancel():
     )
     assert updated.title == "Renamed" and updated.revision == 2
     assert updated.description == ""
+    # Same change, different key, stale revision: conflict, never 422.
+    with pytest.raises(CalendarConflictError):
+        await repo.update(
+            tenant_id=TENANT_A, owner_id=OWNER_A, event_id=event.id,
+            payload=CalendarEventUpdate(
+                idempotency_key=uuid4(), expected_revision=1, title="Renamed",
+            ),
+            correlation_id="it-patch",
+        )
     with pytest.raises(CalendarConflictError):
         await repo.update(
             tenant_id=TENANT_A, owner_id=OWNER_A, event_id=event.id,

@@ -204,6 +204,11 @@ class CalendarEventRepository:
                 raise CalendarNotFoundError("Calendar event not found")
             if current.status != "scheduled":
                 raise CalendarConflictError("Cancelled calendar events are immutable")
+            if current.revision != payload.expected_revision:
+                # A stale revision is a conflict even when the patch restates
+                # the newer row's values (a duplicate edit under a different
+                # idempotency key); never report it as a 422.
+                raise CalendarConflictError("Calendar revision conflict: stale expected revision")
             apply_event_patch(current, provided, now=now)
             assignments = ", ".join(f"{field} = :{field}" for field in provided)
             params: dict[str, Any] = {
