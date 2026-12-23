@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field, UUID4, StrictBool, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, UUID4, StrictBool, StrictInt
 
 from ai_karen_engine.auth.models import UserData
 from ai_karen_engine.auth.session import get_current_user, get_current_user_with_session_witness
@@ -61,6 +61,21 @@ class JobCondition(BaseModel):
     equals: StrictBool
 
 
+class JobTaskInputSource(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    step: int = Field(..., ge=0)
+    field: str = Field(..., min_length=1, max_length=32)
+    path: Optional[str] = Field(None, max_length=256)
+
+
+class JobTaskInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(..., min_length=1, max_length=64)
+    type: str = Field(..., min_length=1, max_length=16)
+    source: JobTaskInputSource
+    required: bool = True
+
+
 class JobTask(BaseModel):
     # The browser selects an existing owner-scoped Task Definition. The server
     # resolves its name and registered primary agent; clients cannot choose an
@@ -82,6 +97,7 @@ class JobTask(BaseModel):
     review_required: Optional[bool] = Field(None, description="Server-populated human review requirement")
     else_task_id: Optional[str] = Field(None, min_length=1, max_length=128, description="Alternate saved task when the condition is false")
     when: Optional[JobCondition] = Field(None, description="Run only when a verified earlier boolean matches")
+    inputs: List[JobTaskInput] = Field(default_factory=list, description="Typed values bound from earlier steps")
 
 
 class JobDefinitionRequest(BaseModel):

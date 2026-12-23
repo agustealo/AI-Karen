@@ -38,6 +38,7 @@ class Repository:
         self.consumed = {}
         self.events = []
         self.verification_evidence = {}
+        self.binding_evidence = {}
         self.dispatched_contracts = {}
         self.fail_observation = False
 
@@ -90,7 +91,8 @@ class Repository:
     async def record_job_step(self, job_id, tenant_id, *, created_by, claim_token,
                               step_index, phase, task_definition_id, runtime_status=None,
                               runtime_completed=None, authorize_start=None,
-                              verification_contract_sha256=None, machine_verification=None):
+                              verification_contract_sha256=None, machine_verification=None,
+                              input_bindings=None):
         if authorize_start is not None:
             await authorize_start(self)
         if self.claim != claim_token or self.lose:
@@ -106,6 +108,7 @@ class Repository:
         else:
             assert machine_verification.get("contract_sha256") == self.dispatched_contracts[step_index]
             self.verification_evidence[step_index] = machine_verification
+            self.binding_evidence[step_index] = input_bindings or []
         self.events.append((step_index, phase, runtime_completed))
         return True
 
@@ -738,3 +741,79 @@ async def test_terminal_journal_failure_does_not_downgrade_completed_runtime(job
     assert repo.events == [(0, "dispatch", None), (0, "observed", True),
                            (1, "dispatch", None), (1, "observed", True)]
     assert repo.claim is not None and repo.finished == []
+
+
+@pytest.mark.asyncio
+async def test_job_passes_earlier_step_output_into_the_next_step(job, monkeypatch):
+    service, repo, user = job
+    repo.steps = [
+        {"task_id": "task-first"},
+        {
+            "task_id": "task-second",
+            "inputs": [{
+                "name": "evidence", "type": "string",
+                "source": {"step": 0, "field": "answer"}, "required": True,
+            }],
+        },
+    ]
+    seen = []
+
+    async def authorize(context, *, db_session):
+        assert db_session is repo
+
+    monkeypatch.setattr(
+        ChatExecutionContext, "revalidate_runtime_task_execution_session", authorize,
+    )
+
+    async def runtime(task, *, user, request_id, correlation_id, **kwargs):
+        seen.append((task["id"], kwargs.get("bound_inputs")))
+        answer = "Kingston headline and citation" if len(seen) == 1 else "Briefing written from bound evidence"
+        return ChatExecutionResult(
+            answer=answer, status=ChatExecutionStatus.OK,
+            metadata=ChatRuntimeMetadata(correlation_id=correlation_id),
+        )
+
+    monkeypatch.setattr(job_service, "execute_task_definition", runtime)
+    result = await service.execute_job("job-bind", user, idempotency_key=uuid.uuid4())
+
+    assert result["status"] == "Success"
+    assert seen[0][1] is None
+    assert seen[1][1] == {"evidence": "Kingston headline and citation"}
+    _status, results, _error = repo.finished[0]
+    receipt = results[1]["input_bindings"][0]
+    assert receipt["name"] == "evidence" and receipt["source_step"] == 0
+    assert len(receipt["sha256"]) == 64
+    assert repo.binding_evidence[1][0]["sha256"] == receipt["sha256"]
+
+
+@pytest.mark.asyncio
+async def test_create_job_validates_and_persists_step_bindings(job):
+    service, repo, user = job
+    created = await service.create_job({
+        "name": "Bound sequence",
+        "description": "Research then write",
+        "tasks": [
+            {"task_id": "task-first"},
+            {
+                "task_id": "task-second",
+                "inputs": [{
+                    "name": "evidence", "type": "string",
+                    "source": {"step": 0, "field": "answer"}, "required": True,
+                }],
+            },
+        ],
+    }, user_context=user)
+    assert created["tasks"][1]["inputs"][0]["name"] == "evidence"
+
+    with pytest.raises(ValueError, match="earlier step"):
+        await service.create_job({
+            "name": "Bad sequence",
+            "description": "Forward reference",
+            "tasks": [
+                {"task_id": "task-first", "inputs": [{
+                    "name": "evidence", "type": "string",
+                    "source": {"step": 1, "field": "answer"},
+                }]},
+                {"task_id": "task-second"},
+            ],
+        }, user_context=user)

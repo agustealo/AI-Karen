@@ -1,7 +1,9 @@
 # KAS-02 — Governed workflow data binding (contract draft)
 
-Status: design/source audit. Base `aa0e2cbaa` (PR #1648 and the slice directive
-merged). PRODUCTION_HOLD. No execution change is enabled by this document.
+Status: KAS-02A/B implemented; KAS-02C (live research→synthesis run) NOT_RUN.
+Base `aa0e2cbaa` (PR #1648 and the slice directive merged). PRODUCTION_HOLD.
+Bindings are available on the existing Job path; structured-content bindings
+depend on the still-unqualified structured-output runtime.
 
 ## Audit findings (current main)
 
@@ -23,12 +25,12 @@ new executor, registry or persistence store.
 | # | Decision | Direction |
 |---|---|---|
 | D1 | Binding location | Extend the stored job step with `inputs`, not the task definition. A task definition owns its output schema; a job step owns how this job feeds it. |
-| D2 | Output port | The existing `verificationContract.schema` is the output contract. No second schema authority. A task without a contract can still be a source only if the binding is optional and typed as `any` — preferred: require a contract for any consumed output. |
-| D3 | Input shape | `inputs: [{name, type, source: {step, path}, required}]`; JSON-schema subset for `type` (string/number/boolean/object/array), `path` is a dot/bracket field path within the source schema, never code or `$ref`. |
+| D2 | Output port | A step's runtime result is the output port: `answer` (string), `sources`/`citations` (array), and `structured` paths into the existing `verificationContract.schema`. Structured paths require a source contract; no second schema authority. |
+| D3 | Input shape | `inputs: [{name, type, source: {step, field, path?}, required}]`; types string/number/boolean/object/array; `field` is one of answer/sources/citations/structured; `path` is a dotted field path within the source contract. Never code or `$ref`. Max 8 bindings, 8 KiB per value, 16 KiB total. |
 | D4 | Resolution order | Only earlier steps (`source.step < current index`) may be referenced; forward references and self-references are rejected at save. Missing/renamed outputs fail closed before dispatch of the consuming step. |
 | D5 | Injecting values | `execute_task_definition` gains a bounded `bound_inputs` mapping (≤8 bindings, ≤16 KiB canonical JSON). It is rendered into the task's governed prompt context as a typed `INPUTS` block; no instruction string interpolation from untrusted text. |
 | D6 | Validation | At save: binding path must exist in the source step's verification schema and the declared type must be compatible. At run: source value is validated against its own schema, then against the binding type. |
-| D7 | Provenance | Step evidence gains `input_binding_receipts`: binding name, source step, source contract hash, SHA-256 of the canonical resolved value, byte size, type. Raw values stay out of persistence, consistent with `record_job_step`. |
+| D7 | Provenance | Step evidence gains `input_bindings`: binding name, source step, field/path, SHA-256 of the canonical resolved value, byte size, type, required. Raw values stay out of persistence, consistent with `record_job_step`. |
 | D8 | Failure behavior | Missing required input, schema mismatch, oversized value, forward/unknown reference, source step not accepted → step fails before dispatch or with a typed execution error; never an empty implicit input. |
 | D9 | Templates | Keep `karen.job-template.v1` unchanged; it imports unbound jobs. Template v2 (when bindings are stable) carries bindings by step index + path + required, never ids. |
 | D10 | Authority | `JobService` remains the only executor; `verificationContract` remains the only output schema; PostgreSQL remains the only job/step store. |

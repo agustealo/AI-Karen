@@ -1779,6 +1779,7 @@ class SqlAutomationRepository:
         runtime_status: Optional[str] = None, runtime_completed: Optional[bool] = None,
         verification_contract_sha256: Optional[str] = None,
         machine_verification: Optional[Dict[str, Any]] = None,
+        input_bindings: Optional[List[Dict[str, Any]]] = None,
         authorize_start: Optional[Callable[[AsyncSession], Awaitable[None]]] = None,
     ) -> bool:
         """Append redacted, attempt-scoped step evidence under the live job fence.
@@ -1792,7 +1793,7 @@ class SqlAutomationRepository:
             raise ValueError("Invalid job step task definition reference")
         if phase == "dispatch":
             if (not callable(authorize_start) or runtime_status is not None or runtime_completed is not None
-                    or machine_verification is not None
+                    or machine_verification is not None or input_bindings is not None
                     or (verification_contract_sha256 is not None and (
                         not isinstance(verification_contract_sha256, str)
                         or not re.fullmatch(r"[0-9a-f]{64}", verification_contract_sha256)
