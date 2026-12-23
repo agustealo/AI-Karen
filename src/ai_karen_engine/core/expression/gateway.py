@@ -515,6 +515,13 @@ class ExpressionGateway:
             attempt_recorded = False
             attempt_outcome = "exception"
             original_timeout_ms = task.timeout_ms
+            fallback_possible = (
+                level < len(sequence) - 1
+                and not (
+                    task.execution_admission is not None
+                    and not task.execution_admission.plan.degraded_allowed
+                )
+            )
             try:
                 await require_deadline()
                 if deadline is not None:
@@ -522,7 +529,20 @@ class ExpressionGateway:
                     if remaining_ms <= 0:
                         raise ExecutionDeadlineExceeded("execution_budget_exhausted_duration")
                     task.timeout_ms = min(original_timeout_ms, remaining_ms)
-                result = await engine.generate(task)
+                # Reserve time for an eligible fallback. Without a per-attempt
+                # cap the primary provider consumes the whole step budget while
+                # awaiting headers, the outer deadline cancels the turn, and no
+                # alternative engine can run. The cap is only applied when a
+                # later eligible engine exists and degraded execution is allowed.
+                attempt_budget_ms = task.timeout_ms
+                if fallback_possible:
+                    reserve_ms = max(5_000, int(task.timeout_ms * 0.4))
+                    attempt_budget_ms = max(1_000, task.timeout_ms - reserve_ms)
+                    async with asyncio.timeout(attempt_budget_ms / 1000.0):
+                        result = await engine.generate(task)
+                else:
+                    result = await engine.generate(task)
+
                 await require_deadline()
                 # Generated text can contain private user facts or tool evidence.
                 # Keep payloads out of runtime logs, even at DEBUG level.
