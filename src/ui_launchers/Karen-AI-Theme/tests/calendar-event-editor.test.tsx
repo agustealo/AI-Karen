@@ -229,6 +229,30 @@ describe("calendar event editor", () => {
     expect(cancelKey).not.toBe(updateKey);
   });
 
+  it("omits untouched metadata when a conflict refresh changed it elsewhere", async () => {
+    const refreshed: CalendarEvent = {
+      ...created, title: "Renamed by someone else", revision: 2,
+    };
+    calendarApi.update.mockResolvedValue({ event: refreshed, receipt });
+    const { rerender } = render(
+      <CalendarEventEditor
+        open mode="edit" timezone="UTC" writable event={created}
+        onClose={vi.fn()} onCommitted={vi.fn()} onConflict={vi.fn()}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Location"), { target: { value: "Room 9" } });
+    rerender(
+      <CalendarEventEditor
+        open mode="edit" timezone="UTC" writable event={refreshed}
+        onClose={vi.fn()} onCommitted={vi.fn()} onConflict={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(calendarApi.update).toHaveBeenCalled());
+    expect(calendarApi.update.mock.calls[0][1]).toBe(2);
+    expect(calendarApi.update.mock.calls[0][2]).toEqual({ location: "Room 9" });
+  });
+
   it("is read-only when writes are disabled", () => {
     render(
       <CalendarEventEditor

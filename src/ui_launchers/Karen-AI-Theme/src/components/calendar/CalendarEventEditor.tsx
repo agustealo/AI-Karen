@@ -55,12 +55,17 @@ export function CalendarEventEditor({
   onClose, onCommitted, onConflict,
 }: Props) {
   const initialAllDay = event ? event.start_date !== null : Boolean(defaults?.allDay);
-  const initialTitle = event?.title ?? "";
-  const initialDescription = event?.description ?? "";
-  const initialLocation = event?.location ?? "";
-  const [title, setTitle] = React.useState(initialTitle);
-  const [description, setDescription] = React.useState(initialDescription);
-  const [location, setLocation] = React.useState(initialLocation);
+  // Immutable baseline captured at open: a conflict refresh replaces `event`
+  // with authoritative values, but untouched draft fields must stay omitted.
+  const baseline = React.useRef({
+    title: event?.title ?? "",
+    description: event?.description ?? "",
+    location: event?.location ?? "",
+    allDay: initialAllDay,
+  });
+  const [title, setTitle] = React.useState(event?.title ?? "");
+  const [description, setDescription] = React.useState(event?.description ?? "");
+  const [location, setLocation] = React.useState(event?.location ?? "");
   const [allDay, setAllDay] = React.useState(initialAllDay);
   const [startsAt, setStartsAt] = React.useState(
     toLocalInput(event?.starts_at ?? defaults?.startsAt),
@@ -139,10 +144,10 @@ export function CalendarEventEditor({
   const buildEditPatch = (): CalendarEventPatch => {
     if (!event) return {};
     const patch: CalendarEventPatch = {};
-    if (title.trim() !== initialTitle) patch.title = title.trim();
-    if (description.trim() !== initialDescription) patch.description = description.trim();
-    if (location.trim() !== initialLocation) patch.location = location.trim();
-    const wasAllDay = event.start_date !== null;
+    if (title.trim() !== baseline.current.title) patch.title = title.trim();
+    if (description.trim() !== baseline.current.description) patch.description = description.trim();
+    if (location.trim() !== baseline.current.location) patch.location = location.trim();
+    const wasAllDay = baseline.current.allDay;
     const timedChanged = startsAt !== initialTimed.current.startsAt
       || endsAt !== initialTimed.current.endsAt;
     const datesChanged = startDate !== initialDates.current.startDate

@@ -46,7 +46,7 @@ image.
 
 Frontend (Vitest, jsdom):
 `tests/calendar-api.test.ts`, `tests/calendar-event-editor.test.tsx`,
-`tests/calendar-workspace.test.tsx` — 26 passed; the updated
+`tests/calendar-workspace.test.tsx` — 27 passed; the updated
 `tests/navigation/workspace-navigation.test.tsx` plus principal-isolation
 regressions (`job-canvas-integration`, `settings-ux-ownership`,
 `personal-model-credentials`) — 31 further passed.
