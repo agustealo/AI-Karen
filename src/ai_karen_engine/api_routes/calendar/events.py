@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from ai_karen_engine.auth.models import UserData
+from ai_karen_engine.auth.rbac_middleware import Permission, get_rbac_manager
 from ai_karen_engine.auth.session import get_current_user
 from ai_karen_engine.core.calendar.contracts import (
     CalendarEvent,
@@ -62,11 +63,15 @@ async def calendar_capabilities(
     request: Request,
     user: UserData = Depends(get_current_user),
 ) -> dict[str, bool]:
-    """Report the mounted calendar surface; the UI gates itself from this."""
-    return {
-        "read": True,
-        "write": bool(getattr(request.app.state, "calendar_write_enabled", False)),
-    }
+    """Report what this authenticated principal may actually do."""
+    manager = get_rbac_manager()
+    can_read = manager.has_permission(user, Permission.CALENDAR_READ)
+    can_write = (
+        can_read
+        and bool(getattr(request.app.state, "calendar_write_enabled", False))
+        and manager.has_permission(user, Permission.CALENDAR_WRITE)
+    )
+    return {"read": can_read, "write": can_write}
 
 
 @router.get("/events", response_model=CalendarEventPage)

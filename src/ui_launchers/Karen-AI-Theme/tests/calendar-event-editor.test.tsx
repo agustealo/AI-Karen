@@ -144,17 +144,13 @@ describe("calendar event editor", () => {
     render(
       <CalendarEventEditor
         open mode="edit" timezone="UTC" writable event={dstEvent}
-        onClose={vi.fn()} onCommitted={vi.fn()} onConflict={vi.fn()}
+        onCommitted={vi.fn()} onClose={vi.fn()} onConflict={vi.fn()}
       />,
     );
     fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Renamed only" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(calendarApi.update).toHaveBeenCalled());
-    expect(calendarApi.update.mock.calls[0][2]).toMatchObject({
-      title: "Renamed only",
-      starts_at: "2026-11-01T06:30:00Z",
-      ends_at: "2026-11-01T07:30:00Z",
-    });
+    expect(calendarApi.update.mock.calls[0][2]).toEqual({ title: "Renamed only" });
   });
 
   it("labels the timezone that actually interprets the inputs", () => {
@@ -189,6 +185,48 @@ describe("calendar event editor", () => {
     await act(async () => {
       release({ event: created, receipt });
     });
+  });
+
+  it("sends complete pairs when switching representation", async () => {
+    calendarApi.update.mockResolvedValue({ event: created, receipt });
+    render(
+      <CalendarEventEditor
+        open mode="edit" timezone="UTC" writable event={created}
+        onClose={vi.fn()} onCommitted={vi.fn()} onConflict={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("switch"));
+    fireEvent.change(screen.getByLabelText("Start date"), { target: { value: "2027-01-05" } });
+    fireEvent.change(screen.getByLabelText("End date (exclusive)"), { target: { value: "2027-01-06" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(calendarApi.update).toHaveBeenCalled());
+    expect(calendarApi.update.mock.calls[0][2]).toMatchObject({
+      start_date: "2027-01-05",
+      end_date: "2027-01-06",
+      starts_at: null,
+      ends_at: null,
+    });
+  });
+
+  it("binds retry keys to the operation and revision", async () => {
+    calendarApi.update.mockRejectedValue(new Error("network lost"));
+    calendarApi.cancel.mockResolvedValue({ event: { ...created, status: "cancelled" }, receipt });
+    render(
+      <CalendarEventEditor
+        open mode="edit" timezone="UTC" writable event={created}
+        onClose={vi.fn()} onCommitted={vi.fn()} onConflict={vi.fn()}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Changed" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(calendarApi.update).toHaveBeenCalled());
+    const updateKey = calendarApi.update.mock.calls[0][3];
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel event" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm cancel" }));
+    await waitFor(() => expect(calendarApi.cancel).toHaveBeenCalled());
+    const cancelKey = calendarApi.cancel.mock.calls[0][2];
+    expect(cancelKey).not.toBe(updateKey);
   });
 
   it("is read-only when writes are disabled", () => {

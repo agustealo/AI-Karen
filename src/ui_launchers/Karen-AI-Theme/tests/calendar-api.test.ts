@@ -89,6 +89,33 @@ describe("calendar api client", () => {
     expect(api.post.mock.calls[1][0]).toBe("/api/calendar/events/e1/cancel");
     expect(api.post.mock.calls[1][1]).toMatchObject({ expected_revision: 4 });
   });
+  it("threads the principal scope through every calendar request", async () => {
+    const scope = { tenant_id: "t", user_id: "u", revision: 7 };
+    api.get.mockResolvedValueOnce({ read: true, write: true });
+    await fetchCalendarCapabilities(scope);
+    expect(api.get.mock.calls.at(-1)?.[1]).toBe(scope);
+
+    api.get.mockResolvedValueOnce({ items: [], has_more: false, next_cursor: null });
+    await listCalendarWindow(
+      "2027-01-01T00:00:00Z", "2027-01-02T00:00:00Z", { timezone: "UTC", scope },
+    );
+    expect(api.get.mock.calls.at(-1)?.[1]).toBe(scope);
+
+    api.post.mockResolvedValueOnce({ event: timedEvent, receipt: {} });
+    await createCalendarEvent(
+      { title: "x", timezone: "UTC", start_date: "2027-01-01", end_date: "2027-01-02" },
+      "k", scope,
+    );
+    expect(api.post.mock.calls.at(-1)?.[3]).toBe(scope);
+
+    api.patch.mockResolvedValueOnce({ event: timedEvent, receipt: {} });
+    await updateCalendarEvent("e1", 3, { title: "y" }, "k", scope);
+    expect(api.patch.mock.calls.at(-1)?.[3]).toBe(scope);
+
+    api.post.mockResolvedValueOnce({ event: timedEvent, receipt: {} });
+    await cancelCalendarEvent("e1", 3, "k", scope);
+    expect(api.post.mock.calls.at(-1)?.[3]).toBe(scope);
+  });
 });
 
 describe("fullcalendar mapping", () => {

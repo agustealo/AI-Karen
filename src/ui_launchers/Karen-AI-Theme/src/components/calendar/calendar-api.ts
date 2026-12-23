@@ -1,6 +1,6 @@
 "use client";
 
-import { apiClient, ApiError } from "@/lib/api";
+import { apiClient, ApiError, type ApiPrincipalScope } from "@/lib/api";
 
 export type CalendarEventStatus = "scheduled" | "cancelled";
 
@@ -76,9 +76,11 @@ export function newIdempotencyKey(): string {
   });
 }
 
-export async function fetchCalendarCapabilities(): Promise<CalendarCapabilities> {
+export async function fetchCalendarCapabilities(
+  scope?: ApiPrincipalScope,
+): Promise<CalendarCapabilities> {
   try {
-    return await apiClient.get<CalendarCapabilities>("/api/calendar/capabilities");
+    return await apiClient.get<CalendarCapabilities>("/api/calendar/capabilities", scope);
   } catch (error) {
     if (error instanceof ApiError && error.status === 404) {
       return { read: false, write: false };
@@ -91,6 +93,7 @@ export type ListWindowOptions = {
   timezone?: string;
   includeCancelled?: boolean;
   limit?: number;
+  scope?: ApiPrincipalScope;
 };
 
 /** Fetch every event in the visible window, following the explicit cursor. */
@@ -109,7 +112,9 @@ export async function listCalendarWindow(
     });
     if (options.includeCancelled) params.set("include_cancelled", "true");
     if (cursor) params.set("cursor", cursor);
-    const result = await apiClient.get<CalendarPage>(`/api/calendar/events?${params.toString()}`);
+    const result = await apiClient.get<CalendarPage>(
+      `/api/calendar/events?${params.toString()}`, options.scope,
+    );
     collected.push(...result.items);
     if (!result.has_more) return collected;
     if (!result.next_cursor) {
@@ -122,10 +127,11 @@ export async function listCalendarWindow(
 
 export async function createCalendarEvent(
   input: CalendarEventInput, idempotencyKey: string = newIdempotencyKey(),
+  scope?: ApiPrincipalScope,
 ): Promise<CalendarMutation> {
   return apiClient.post<CalendarMutation>("/api/calendar/events", {
     ...input, idempotency_key: idempotencyKey,
-  });
+  }, {}, scope);
 }
 
 export type CalendarEventPatch = Partial<Omit<CalendarEventInput, "timezone">> & {
@@ -136,20 +142,24 @@ export type CalendarEventPatch = Partial<Omit<CalendarEventInput, "timezone">> &
 export async function updateCalendarEvent(
   eventId: string, expectedRevision: number, patch: CalendarEventPatch,
   idempotencyKey: string = newIdempotencyKey(),
+  scope?: ApiPrincipalScope,
 ): Promise<CalendarMutation> {
   return apiClient.patch<CalendarMutation>(
     `/api/calendar/events/${encodeURIComponent(eventId)}`,
     { ...patch, expected_revision: expectedRevision, idempotency_key: idempotencyKey },
+    {}, scope,
   );
 }
 
 export async function cancelCalendarEvent(
   eventId: string, expectedRevision: number,
   idempotencyKey: string = newIdempotencyKey(),
+  scope?: ApiPrincipalScope,
 ): Promise<CalendarMutation> {
   return apiClient.post<CalendarMutation>(
     `/api/calendar/events/${encodeURIComponent(eventId)}/cancel`,
     { expected_revision: expectedRevision, idempotency_key: idempotencyKey },
+    {}, scope,
   );
 }
 

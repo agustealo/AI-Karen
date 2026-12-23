@@ -10,10 +10,10 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
-import { ApiError } from "@/lib/api";
+import { ApiError, isCurrentApiPrincipalScope, type ApiPrincipalScope } from "@/lib/api";
 import {
   cancelCalendarEvent, createCalendarEvent, newIdempotencyKey, updateCalendarEvent,
-  type CalendarEvent, type CalendarReceipt,
+  type CalendarEvent, type CalendarEventInput, type CalendarEventPatch, type CalendarReceipt,
 } from "@/components/calendar/calendar-api";
 
 export type CalendarEditorDefaults = {
@@ -31,6 +31,7 @@ type Props = {
   event?: CalendarEvent | null;
   defaults?: CalendarEditorDefaults;
   writable: boolean;
+  captureScope?: () => ApiPrincipalScope | null;
   onClose: () => void;
   onCommitted: (receipt: CalendarReceipt) => void;
   onConflict: () => void;
@@ -50,13 +51,16 @@ function fromLocalInput(value: string): string {
 }
 
 export function CalendarEventEditor({
-  open, mode, timezone, event, defaults, writable,
+  open, mode, timezone, event, defaults, writable, captureScope,
   onClose, onCommitted, onConflict,
 }: Props) {
   const initialAllDay = event ? event.start_date !== null : Boolean(defaults?.allDay);
-  const [title, setTitle] = React.useState(event?.title ?? "");
-  const [description, setDescription] = React.useState(event?.description ?? "");
-  const [location, setLocation] = React.useState(event?.location ?? "");
+  const initialTitle = event?.title ?? "";
+  const initialDescription = event?.description ?? "";
+  const initialLocation = event?.location ?? "";
+  const [title, setTitle] = React.useState(initialTitle);
+  const [description, setDescription] = React.useState(initialDescription);
+  const [location, setLocation] = React.useState(initialLocation);
   const [allDay, setAllDay] = React.useState(initialAllDay);
   const [startsAt, setStartsAt] = React.useState(
     toLocalInput(event?.starts_at ?? defaults?.startsAt),
@@ -75,8 +79,6 @@ export function CalendarEventEditor({
   const [conflict, setConflict] = React.useState(false);
   const [confirmCancel, setConfirmCancel] = React.useState(false);
   const [receipt, setReceipt] = React.useState<CalendarReceipt | null>(null);
-  const [idempotencyKey, setIdempotencyKey] = React.useState(() => newIdempotencyKey());
-  const lastAttempt = React.useRef<{ payload: string; key: string } | null>(null);
   // Minute-precision local inputs must not reschedule unchanged instants
   // (repeated DST hours, stored seconds); compare against the initial draft.
   const initialTimed = React.useRef({
@@ -87,6 +89,8 @@ export function CalendarEventEditor({
     startDate: event?.start_date ?? defaults?.startDate ?? "",
     endDate: event?.end_date ?? defaults?.endDate ?? "",
   });
+  // Retry keys are bound to operation + event + revision + payload.
+  const attemptKeys = React.useRef(new Map<string, string>());
 
   React.useEffect(() => {
     if (!open) return;
@@ -94,14 +98,23 @@ export function CalendarEventEditor({
     setError("");
     setConfirmCancel(false);
     setReceipt(null);
-    // A new open, a new event or a refreshed revision starts a new mutation.
-    setIdempotencyKey(newIdempotencyKey());
-    lastAttempt.current = null;
+    attemptKeys.current.clear();
   }, [open, event?.id, event?.revision, mode]);
 
   const eventTimezone = event?.timezone || timezone;
 
-  const buildPayload = () => {
+  const keyFor = (operation: string, payload: unknown): string => {
+    const signature = [
+      operation, event?.id ?? "new", event?.revision ?? 0, JSON.stringify(payload),
+    ].join("|");
+    const existing = attemptKeys.current.get(signature);
+    if (existing) return existing;
+    const key = newIdempotencyKey();
+    attemptKeys.current.set(signature, key);
+    return key;
+  };
+
+  const buildCreatePayload = (): CalendarEventInput => {
     const base = {
       title: title.trim(),
       description: description.trim(),
@@ -110,24 +123,57 @@ export function CalendarEventEditor({
     };
     if (allDay) {
       return {
-        ...base,
-        start_date: startDate === initialDates.current.startDate && event?.start_date
-          ? event.start_date : startDate,
-        end_date: endDate === initialDates.current.endDate && event?.end_date
-          ? event.end_date : endDate,
-        starts_at: null,
-        ends_at: null,
+        ...base, start_date: startDate, end_date: endDate,
+        starts_at: null, ends_at: null,
       };
     }
     return {
       ...base,
-      starts_at: startsAt === initialTimed.current.startsAt && event?.starts_at
-        ? event.starts_at : (startsAt ? fromLocalInput(startsAt) : null),
-      ends_at: endsAt === initialTimed.current.endsAt && event?.ends_at
-        ? event.ends_at : (endsAt ? fromLocalInput(endsAt) : null),
-      start_date: null,
-      end_date: null,
+      starts_at: startsAt ? fromLocalInput(startsAt) : null,
+      ends_at: endsAt ? fromLocalInput(endsAt) : null,
+      start_date: null, end_date: null,
     };
+  };
+
+  /** Only fields the user intentionally changed; untouched values are omitted. */
+  const buildEditPatch = (): CalendarEventPatch => {
+    if (!event) return {};
+    const patch: CalendarEventPatch = {};
+    if (title.trim() !== initialTitle) patch.title = title.trim();
+    if (description.trim() !== initialDescription) patch.description = description.trim();
+    if (location.trim() !== initialLocation) patch.location = location.trim();
+    const wasAllDay = event.start_date !== null;
+    const timedChanged = startsAt !== initialTimed.current.startsAt
+      || endsAt !== initialTimed.current.endsAt;
+    const datesChanged = startDate !== initialDates.current.startDate
+      || endDate !== initialDates.current.endDate;
+    if (allDay !== wasAllDay) {
+      if (allDay) {
+        Object.assign(patch, {
+          start_date: startDate, end_date: endDate,
+          starts_at: null, ends_at: null,
+        });
+      } else {
+        Object.assign(patch, {
+          starts_at: startsAt ? fromLocalInput(startsAt) : null,
+          ends_at: endsAt ? fromLocalInput(endsAt) : null,
+          start_date: null, end_date: null,
+        });
+      }
+    } else if (allDay) {
+      if (datesChanged) {
+        patch.start_date = startDate === initialDates.current.startDate && event.start_date
+          ? event.start_date : startDate;
+        patch.end_date = endDate === initialDates.current.endDate && event.end_date
+          ? event.end_date : endDate;
+      }
+    } else if (timedChanged) {
+      patch.starts_at = startsAt === initialTimed.current.startsAt && event.starts_at
+        ? event.starts_at : (startsAt ? fromLocalInput(startsAt) : null);
+      patch.ends_at = endsAt === initialTimed.current.endsAt && event.ends_at
+        ? event.ends_at : (endsAt ? fromLocalInput(endsAt) : null);
+    }
+    return patch;
   };
 
   const handleFailure = (failure: unknown) => {
@@ -146,21 +192,29 @@ export function CalendarEventEditor({
       setError("A title is required.");
       return;
     }
+    const scope = captureScope?.() ?? null;
     setSaving(true);
     setError("");
     try {
-      const payload = buildPayload();
-      const fingerprint = JSON.stringify(payload);
-      let key = idempotencyKey;
-      if (lastAttempt.current && lastAttempt.current.payload !== fingerprint) {
-        // The draft changed since the last attempt: this is a new mutation.
-        key = newIdempotencyKey();
-        setIdempotencyKey(key);
+      if (mode === "edit" && event) {
+        const patch = buildEditPatch();
+        if (Object.keys(patch).length === 0) {
+          setError("No changes to save.");
+          return;
+        }
+        const key = keyFor("update", patch);
+        const result = await updateCalendarEvent(
+          event.id, event.revision, patch, key, scope ?? undefined,
+        );
+        if (scope && !isCurrentApiPrincipalScope(scope)) return;
+        setReceipt(result.receipt);
+        onCommitted(result.receipt);
+        return;
       }
-      lastAttempt.current = { payload: fingerprint, key };
-      const result = mode === "edit" && event
-        ? await updateCalendarEvent(event.id, event.revision, payload, key)
-        : await createCalendarEvent(payload, key);
+      const payload = buildCreatePayload();
+      const key = keyFor("create", payload);
+      const result = await createCalendarEvent(payload, key, scope ?? undefined);
+      if (scope && !isCurrentApiPrincipalScope(scope)) return;
       setReceipt(result.receipt);
       onCommitted(result.receipt);
     } catch (failure) {
@@ -172,10 +226,15 @@ export function CalendarEventEditor({
 
   const cancelEvent = async () => {
     if (!event || saving) return;
+    const scope = captureScope?.() ?? null;
     setSaving(true);
     setError("");
     try {
-      const result = await cancelCalendarEvent(event.id, event.revision, idempotencyKey);
+      const key = keyFor("cancel", {});
+      const result = await cancelCalendarEvent(
+        event.id, event.revision, key, scope ?? undefined,
+      );
+      if (scope && !isCurrentApiPrincipalScope(scope)) return;
       setReceipt(result.receipt);
       onCommitted(result.receipt);
     } catch (failure) {

@@ -23,6 +23,20 @@ Local-only; `PRODUCTION_HOLD` unchanged.
   authoritative window and surfaces a conflict notice; the editor preserves the
   user's input and allows a retry.
 - All-day events keep civil dates unchanged (no viewer-timezone shifting).
+- Capability availability is per principal: the capabilities route checks the
+  authenticated user's `calendar:read`/`calendar:write` RBAC grants as well as
+  the server flags.
+- Every load and mutation carries the existing `ApiPrincipalScope`, and results
+  are applied only while that principal is still current.
+- Edit patches include only fields the user changed; untouched values are
+  omitted (commit safety for concurrent edits).
+- Idempotency keys are bound to operation + event + revision + payload, so a
+  failed save and a cancellation never share a retry key.
+- A failed drag/resize reverts the optimistic gesture and reports whether the
+  authoritative refresh itself succeeded.
+- An all-day drag without an end advances the civil date (not 24 elapsed hours),
+  so a 25-hour autumn DST day cannot collapse the exclusive end; regression
+  covers November 1, 2026 in America/New_York.
 
 ## Verification
 
@@ -32,9 +46,10 @@ image.
 
 Frontend (Vitest, jsdom):
 `tests/calendar-api.test.ts`, `tests/calendar-event-editor.test.tsx`,
-`tests/calendar-workspace.test.tsx` — 22 passed; the updated
-`tests/navigation/workspace-navigation.test.tsx` passes with the new
-`calendar` destination.
+`tests/calendar-workspace.test.tsx` — 26 passed; the updated
+`tests/navigation/workspace-navigation.test.tsx` plus principal-isolation
+regressions (`job-canvas-integration`, `settings-ux-ownership`,
+`personal-model-credentials`) — 31 further passed.
 `tsc --noEmit` and ESLint on the changed files — clean.
 
 Not run: signed-in browser acceptance, visual regression, Playwright drag

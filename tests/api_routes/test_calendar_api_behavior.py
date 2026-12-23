@@ -58,17 +58,28 @@ def test_routes_are_absent_when_flags_are_off():
 
 
 def test_capabilities_report_read_and_write_flags():
+    from ai_karen_engine.auth.models import UserData
+
+    def user_with_roles(*roles: str) -> UserData:
+        return UserData(
+            user_id=str(uuid4()), tenant_id=str(uuid4()),
+            roles=list(roles), is_active=True,
+        )
+
     app = FastAPI()
     app.include_router(router)
-    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
-        tenant_id=str(uuid4()), user_id=str(uuid4()), is_active=True,
-    )
+    app.dependency_overrides[get_current_user] = lambda: user_with_roles("user")
     assert TestClient(app).get("/api/calendar/capabilities").json() == {
         "read": True, "write": False,
     }
     app.state.calendar_write_enabled = True
     assert TestClient(app).get("/api/calendar/capabilities").json() == {
         "read": True, "write": True,
+    }
+
+    app.dependency_overrides[get_current_user] = lambda: user_with_roles()
+    assert TestClient(app).get("/api/calendar/capabilities").json() == {
+        "read": False, "write": False,
     }
 
 

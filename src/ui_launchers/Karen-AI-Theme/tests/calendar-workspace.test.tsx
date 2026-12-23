@@ -10,6 +10,14 @@ vi.mock("@fullcalendar/react", () => ({
   },
 }));
 
+vi.mock("@/lib/useAuth", () => ({
+  default: () => ({
+    user: { tenant_id: "t1", user_id: "u1" },
+    isAuthenticated: true,
+    isLoading: false,
+  }),
+}));
+
 const calendarApi = vi.hoisted(() => ({
   capabilities: vi.fn(), list: vi.fn(), update: vi.fn(),
 }));
@@ -24,7 +32,7 @@ vi.mock("@/components/calendar/calendar-api", async (importOriginal) => {
   };
 });
 
-import CalendarWorkspace from "@/components/calendar/CalendarWorkspace";
+import CalendarWorkspace, { completeEnd } from "@/components/calendar/CalendarWorkspace";
 import { ApiError } from "@/lib/api";
 import type { CalendarEvent } from "@/components/calendar/calendar-api";
 
@@ -43,7 +51,7 @@ describe("calendar workspace", () => {
   it("explains when the backend calendar surface is disabled", async () => {
     calendarApi.capabilities.mockResolvedValue({ read: false, write: false });
     render(<CalendarWorkspace />);
-    expect(await screen.findByText(/not enabled on this runtime/i)).toBeTruthy();
+    expect(await screen.findByText(/not available for this account/i)).toBeTruthy();
   });
 
   it("loads the visible window through the API and maps events", async () => {
@@ -112,6 +120,7 @@ describe("calendar workspace", () => {
       const mapped = captured.props.events as Array<{ extendedProps: { revision: number } }>;
       expect(mapped[0].extendedProps.revision).toBe(2);
     });
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Retitled" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(calendarApi.update).toHaveBeenCalled());
     expect(calendarApi.update.mock.calls[0].slice(0, 2)).toEqual(["e2", 2]);
@@ -218,6 +227,24 @@ describe("calendar workspace", () => {
       start_date: "2027-01-03",
       end_date: "2027-01-04",
     });
+  });
+
+  it("advances the all-day civil date across a 25-hour DST day", () => {
+    const previous = process.env.TZ;
+    process.env.TZ = "America/New_York";
+    try {
+      const start = new Date(2026, 10, 1, 0, 0, 0);
+      const end = completeEnd(start, null, true);
+      expect(end?.getFullYear()).toBe(2026);
+      expect(end?.getMonth()).toBe(10);
+      expect(end?.getDate()).toBe(2);
+      expect((end as Date).getTime() - start.getTime()).toBe(25 * 60 * 60 * 1000);
+      // Elapsed-hour arithmetic would land back on Nov 1 (23:00 local).
+      expect(new Date(start.getTime() + 24 * 60 * 60 * 1000).getDate()).toBe(1);
+    } finally {
+      if (previous === undefined) delete process.env.TZ;
+      else process.env.TZ = previous;
+    }
   });
 
   it("marks the surface read-only when writes are disabled", async () => {
