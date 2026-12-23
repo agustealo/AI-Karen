@@ -19,8 +19,8 @@ from ai_karen_engine.core.calendar.recurrence import (
 NY = ZoneInfo("America/New_York")
 
 
-def _ny(year, month, day, hour=9):
-    return datetime(year, month, day, hour, tzinfo=NY)
+def _ny(year, month, day, hour=9, minute=0):
+    return datetime(year, month, day, hour, minute, tzinfo=NY)
 
 
 def test_timed_rule_requires_utc_until():
@@ -109,14 +109,117 @@ def test_expansion_is_bounded_not_silently_truncated():
     with pytest.raises(ExpansionLimitError):
         expand_series(
             series_id=__import__("uuid").uuid4(),
-            rule="FREQ=HOURLY;COUNT=900",
+            rule="FREQ=DAILY;COUNT=900",
             starts_at=_ny(2027, 1, 1, 0), ends_at=_ny(2027, 1, 1, 1),
             start_date=None, end_date=None, timezone_name="America/New_York",
             window_start=datetime(2027, 1, 1, tzinfo=timezone.utc),
-            window_end=datetime(2027, 2, 1, tzinfo=timezone.utc),
+            window_end=datetime(2027, 4, 1, tzinfo=timezone.utc),
             viewer_timezone="America/New_York",
-            cap=100,
+            cap=10,
         )
+
+
+def test_all_day_expansion_enforces_the_cap_during_iteration():
+    with pytest.raises(ExpansionLimitError):
+        expand_series(
+            series_id=__import__("uuid").uuid4(),
+            rule="FREQ=DAILY",
+            starts_at=None, ends_at=None, start_date=date(2027, 1, 1),
+            end_date=date(2027, 1, 2), timezone_name="UTC",
+            window_start=datetime(2027, 1, 1, tzinfo=timezone.utc),
+            window_end=datetime(2027, 2, 1, tzinfo=timezone.utc),
+            viewer_timezone="UTC",
+            cap=5,
+        )
+
+
+def test_unsupported_frequency_and_nonpositive_values_are_rejected():
+    with pytest.raises(RecurrenceError):
+        validate_rule(
+            "FREQ=HOURLY", starts_at=_ny(2027, 1, 1), start_date=None,
+            timezone_name="America/New_York",
+        )
+    with pytest.raises(RecurrenceError):
+        validate_rule(
+            "FREQ=DAILY;INTERVAL=0", starts_at=_ny(2027, 1, 1), start_date=None,
+            timezone_name="America/New_York",
+        )
+
+
+def test_lowercase_rules_cannot_bypass_count_validation():
+    from ai_karen_engine.core.calendar.recurrence import normalize_rule
+
+    assert normalize_rule(" freq=weekly; byday=mo ") == "FREQ=WEEKLY;BYDAY=MO"
+    validate_rule(
+        "freq=daily;count=3", starts_at=_ny(2027, 1, 1), start_date=None,
+        timezone_name="America/New_York",
+    )
+    with pytest.raises(RecurrenceError):
+        validate_rule(
+            "freq=daily;count=9000", starts_at=_ny(2027, 1, 1), start_date=None,
+            timezone_name="America/New_York",
+        )
+    original, continuation = split_rules(
+        "freq=weekly;byday=mo;count=6",
+        occurrence_start=_ny(2027, 1, 18), occurrence_index=2, all_day=False,
+    )
+    assert original == "FREQ=WEEKLY;BYDAY=MO;COUNT=2"
+    assert continuation == "FREQ=WEEKLY;BYDAY=MO;COUNT=4"
+
+
+def test_long_timed_occurrences_overlapping_the_window_are_all_returned():
+    occurrences = expand_series(
+        series_id=__import__("uuid").uuid4(),
+        rule="FREQ=DAILY;COUNT=5",
+        starts_at=_ny(2027, 1, 1, 0), ends_at=_ny(2027, 1, 4, 0),
+        start_date=None, end_date=None, timezone_name="America/New_York",
+        window_start=datetime(2027, 1, 3, 12, tzinfo=timezone.utc),
+        window_end=datetime(2027, 1, 3, 18, tzinfo=timezone.utc),
+        viewer_timezone="America/New_York",
+    )
+    assert [item["occurrence_key"] for item in occurrences] == [
+        "20270101T050000Z", "20270102T050000Z", "20270103T050000Z",
+    ]
+
+
+def test_all_day_occurrence_index_terminates_at_the_cap():
+    import time as _time
+
+    started = _time.monotonic()
+    with pytest.raises(RecurrenceError):
+        series_occurrence_index(
+            "FREQ=DAILY", starts_at=None, start_date=date(2027, 1, 1),
+            timezone_name="UTC", key="2027-01-09", cap=5,
+        )
+    assert _time.monotonic() - started < 2.0
+
+
+def test_nonexistent_and_ambiguous_local_times_are_deterministic():
+    spring = expand_series(
+        series_id=__import__("uuid").uuid4(),
+        rule="FREQ=WEEKLY;COUNT=2",
+        starts_at=_ny(2027, 3, 7, 2, 30), ends_at=_ny(2027, 3, 7, 3, 30),
+        start_date=None, end_date=None, timezone_name="America/New_York",
+        window_start=datetime(2027, 3, 1, tzinfo=timezone.utc),
+        window_end=datetime(2027, 3, 20, tzinfo=timezone.utc),
+        viewer_timezone="America/New_York",
+    )
+    assert [item["starts_at"].isoformat() for item in spring] == [
+        "2027-03-07T07:30:00+00:00", "2027-03-14T07:30:00+00:00",
+    ]
+    fall = expand_series(
+        series_id=__import__("uuid").uuid4(),
+        rule="FREQ=WEEKLY;COUNT=2",
+        starts_at=_ny(2026, 10, 25, 1, 30), ends_at=_ny(2026, 10, 25, 2, 30),
+        start_date=None, end_date=None, timezone_name="America/New_York",
+        window_start=datetime(2026, 10, 20, tzinfo=timezone.utc),
+        window_end=datetime(2026, 11, 10, tzinfo=timezone.utc),
+        viewer_timezone="America/New_York",
+    )
+    assert [item["starts_at"].isoformat() for item in fall] == [
+        "2026-10-25T05:30:00+00:00", "2026-11-01T05:30:00+00:00",
+    ]
+    assert len({item["occurrence_key"] for item in fall}) == 2
 
 
 def test_split_count_and_until_rules():

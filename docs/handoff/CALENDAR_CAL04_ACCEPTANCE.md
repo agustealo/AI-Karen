@@ -20,13 +20,33 @@ Date: 2026-12-23. Base: `d77c28945a` (CAL-03). Branch
 - Contracts accept and validate RRULE; occurrence cancel/override/split
   payloads and responses.
 
+## Corrective pass (independent review P1 findings)
+
+| Finding | Correction | Regression |
+|---|---|---|
+| Unbounded all-day occurrence index | `series_occurrence_index` breaks at `cap` for both representations; invalid keys fail within the bound | `test_all_day_occurrence_index_terminates_at_the_cap` (asserts < 2s with cap=5) |
+| Limits enforced after materialization | All-day expansion now iterates `xafter` from a duration-adjusted lower bound with `count=cap+2`; the cap is checked during iteration; unsupported frequencies (`HOURLY`/`MINUTELY`/`SECONDLY`) and non-positive COUNT/INTERVAL are rejected | `test_all_day_expansion_enforces_the_cap_during_iteration`, `test_unsupported_frequency_and_nonpositive_values_are_rejected` |
+| Only one preceding timed occurrence | Timed expansion starts at `window_start - duration`, so every occurrence overlapping the window is returned (daily 3-day event yields three) | `test_long_timed_occurrences_overlapping_the_window_are_all_returned` |
+| Case-sensitive COUNT/UNTIL checks | One canonical form (`normalize_rule`) uppercases, strips `RRULE:`, rejects DTSTART and malformed parts; contracts persist the canonical rule; split/count helpers normalize | `test_lowercase_rules_cannot_bypass_count_validation` |
+
+Additional qualification added:
+- DST nonexistent (spring-forward 02:30) and ambiguous (fall-back 01:30) local times
+  expand to deterministic instants with unique keys.
+- Split moves future cancellations/overrides to the new series and they remain
+  effective (`test_split_moves_future_exceptions_to_the_new_series`).
+- Series rule edits leave orphaned overrides stored but inert.
+- Cross-owner and cross-tenant mutation attempts are rejected.
+- Pagination over a merged series/single-event window has no missing or
+  duplicated ids.
+- Reusing an idempotency key with a different payload raises a conflict.
+
 ## Verification (local)
 
 | Check | Command | Result |
 |---|---|---|
-| Calendar unit + route suites | `pytest tests/core/calendar tests/api_routes/test_calendar_api_behavior.py -q` in `ai-karen-api` image | **45 passed** |
-| Recurrence helpers | included above | 38 passed |
-| Live PostgreSQL recurrence | `pytest tests/integration/test_calendar_recurrence_live.py -q` with the stack `DATABASE_URL` | **5 passed** |
+| Calendar unit + route suites | `pytest tests/core/calendar tests/api_routes/test_calendar_api_behavior.py -q` in `ai-karen-api` image | **51 passed** |
+| Recurrence helpers | included above | 44 passed |
+| Live PostgreSQL recurrence | `pytest tests/integration/test_calendar_recurrence_live.py -q` with the stack `DATABASE_URL` | **10 passed** |
 | Migration | applied to local `karen_hermes` DB | `COMMIT`, both tables present |
 | Contract smoke | direct repository script | create → expand → cancel → override → split, cleanup OK |
 
@@ -35,7 +55,9 @@ Live cases prove: DST-stable weekly expansion (13:00Z then 14:00Z around
 by default and shown with `include_cancelled`, cancel receipt replay, stale
 series revision 409, single-occurrence override leaving siblings untouched,
 split truncating the original to `COUNT=3` and continuing with `COUNT=2` plus
-receipt replay, and two concurrent cancels yielding exactly one winner.
+receipt replay, two concurrent cancels yielding exactly one winner, exception
+migration across a split, inert orphaned overrides after a rule change, owner
+isolation, pagination completeness, and conflicting-key replay rejection.
 
 ## Not covered here
 

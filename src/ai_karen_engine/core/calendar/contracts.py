@@ -14,7 +14,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from ai_karen_engine.core.calendar.recurrence import RecurrenceError, validate_rule
+from ai_karen_engine.core.calendar.recurrence import (
+    RecurrenceError,
+    normalize_rule,
+    validate_rule,
+)
 
 
 def _require_nonblank(value: str) -> str:
@@ -93,6 +97,16 @@ class CalendarEvent(BaseModel):
     def _title_must_be_nonblank(cls, value: str) -> str:
         return _require_nonblank(value)
 
+    @field_validator("recurrence_rule")
+    @classmethod
+    def _canonical_rule(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            return normalize_rule(value)
+        except RecurrenceError as exc:
+            raise ValueError(str(exc)) from exc
+
     @model_validator(mode="after")
     def validate_record(self) -> "CalendarEvent":
         _validate_temporal(
@@ -132,6 +146,16 @@ class CalendarEventCreate(BaseModel):
     @classmethod
     def _title_must_be_nonblank(cls, value: str) -> str:
         return _require_nonblank(value)
+
+    @field_validator("recurrence_rule")
+    @classmethod
+    def _canonical_rule(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            return normalize_rule(value)
+        except RecurrenceError as exc:
+            raise ValueError(str(exc)) from exc
 
     @model_validator(mode="after")
     def validate_create(self) -> "CalendarEventCreate":
@@ -173,6 +197,16 @@ class CalendarEventUpdate(BaseModel):
         if value is None:
             return None
         return _require_nonblank(value)
+
+    @field_validator("recurrence_rule")
+    @classmethod
+    def _canonical_rule(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            return normalize_rule(value)
+        except RecurrenceError as exc:
+            raise ValueError(str(exc)) from exc
 
     @model_validator(mode="after")
     def validate_patch_values(self) -> "CalendarEventUpdate":
