@@ -697,6 +697,20 @@ class CortexExecutionDecider:
                 topology=topology,
                 capabilities=capabilities,
             )
+            if direct_capability and capability_decision.intent in {
+                "search.general", "search.weather", "time.current",
+                "time.stopwatch", "planner.read",
+            }:
+                # A single authorized live-read capability is direct. An
+                # uncalibrated workflow/agent hint must not turn it into a
+                # graph request that bypasses the capability executor.
+                analysis["workflow_required"] = False
+                analysis["agent_delegation"] = False
+                topology["workflow_required"] = False
+                topology["agent_delegation"] = False
+                topology["requires_parallel_execution"] = False
+                topology["requires_resumability"] = False
+                workflow = {"required": False, "workflow_id": None}
             raw_modes = getattr(analysis, "reasoning_modes", []) or []
             if isinstance(raw_modes, str):
                 raw_modes = [raw_modes]
