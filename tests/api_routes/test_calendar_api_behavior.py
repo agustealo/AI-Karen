@@ -57,6 +57,32 @@ def test_routes_are_absent_when_flags_are_off():
     assert client.post("/api/calendar/events", json={}).status_code == 404
 
 
+def test_capabilities_report_read_and_write_flags():
+    from ai_karen_engine.auth.models import UserData
+
+    def user_with_roles(*roles: str) -> UserData:
+        return UserData(
+            user_id=str(uuid4()), tenant_id=str(uuid4()),
+            roles=list(roles), is_active=True,
+        )
+
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_current_user] = lambda: user_with_roles("user")
+    assert TestClient(app).get("/api/calendar/capabilities").json() == {
+        "read": True, "write": False,
+    }
+    app.state.calendar_write_enabled = True
+    assert TestClient(app).get("/api/calendar/capabilities").json() == {
+        "read": True, "write": True,
+    }
+
+    app.dependency_overrides[get_current_user] = lambda: user_with_roles()
+    assert TestClient(app).get("/api/calendar/capabilities").json() == {
+        "read": False, "write": False,
+    }
+
+
 def test_read_router_does_not_expose_mutations():
     client = _client(read=True, write=False)
     # The GET path exists, so POST is refused as method-not-allowed; a path

@@ -25,6 +25,15 @@
     "test:e2e:document-author": "playwright test e2e/document-author-consent-acceptance.spec.ts --config=e2e/playwright.config.ts --project=chromium"
   },
   "dependencies": {
+    "@ag-ui/client": "1.0.2",
+    "@copilotkit/react-core": "1.79.1",
+    "@copilotkit/runtime": "1.79.1",
+    "@fullcalendar/core": "^6.1.15",
+    "@fullcalendar/daygrid": "^6.1.15",
+    "@fullcalendar/interaction": "^6.1.15",
+    "@fullcalendar/list": "^6.1.15",
+    "@fullcalendar/react": "^6.1.15",
+    "@fullcalendar/timegrid": "^6.1.15",
     "@hookform/resolvers": "^4.1.3",
     "@radix-ui/react-accordion": "^1.2.3",
     "@radix-ui/react-alert-dialog": "^1.1.6",
@@ -71,10 +80,7 @@
     "tailwindcss": "^3.4.1",
     "tailwindcss-animate": "^1.0.7",
     "zod": "^3.24.2",
-    "zustand": "^5.0.12",
-    "@ag-ui/client": "1.0.2",
-    "@copilotkit/react-core": "1.79.1",
-    "@copilotkit/runtime": "1.79.1"
+    "zustand": "^5.0.12"
   },
   "devDependencies": {
     "@playwright/test": "^1.40.0",

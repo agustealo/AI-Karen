@@ -355,6 +355,7 @@ def wire_routers(app: FastAPI, settings: Any) -> None:
         app.include_router(personal_calendar_router)
     if settings.enable_personal_calendar_write_api:
         app.include_router(personal_calendar_write_router)
+    app.state.calendar_write_enabled = settings.enable_personal_calendar_write_api
     _include_optional_routers(app)
     logger.info("Canonical API routers registered")
 
