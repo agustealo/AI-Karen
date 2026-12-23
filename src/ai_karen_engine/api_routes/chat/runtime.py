@@ -427,7 +427,10 @@ def _stream_execution_request(
                 SecurityValidator.validate_user_input(value, max_length=500)
                 for value in request.recent_user_messages
             ],
-            **({"user_timezone": request.timezone} if request.timezone else {}),
+            **(
+                {"user_timezone": request.timezone, "timezone_source": "user_selected"}
+                if request.timezone else {}
+            ),
             **({"approval_id": request.approval_id} if request.approval_id else {}),
             **({"planner_mutation_idempotency_key": str(request.planner_idempotency_key)}
                if request.planner_idempotency_key else {}),
@@ -647,7 +650,10 @@ async def create_chat_response(
             attachment_references=list(request.attachment_references),
             metadata={
                 "transport": "http",
-                **({"user_timezone": request.timezone} if request.timezone else {}),
+                **(
+                    {"user_timezone": request.timezone, "timezone_source": "user_selected"}
+                    if request.timezone else {}
+                ),
                 **({"approval_id": request.approval_id} if request.approval_id else {}),
                 **({"planner_mutation_idempotency_key": str(request.planner_idempotency_key)}
                    if request.planner_idempotency_key else {}),
