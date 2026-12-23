@@ -704,8 +704,6 @@ class CortexExecutionDecider:
                 # A single authorized live-read capability is direct. An
                 # uncalibrated workflow/agent hint must not turn it into a
                 # graph request that bypasses the capability executor.
-                analysis["workflow_required"] = False
-                analysis["agent_delegation"] = False
                 topology["workflow_required"] = False
                 topology["agent_delegation"] = False
                 topology["requires_parallel_execution"] = False
