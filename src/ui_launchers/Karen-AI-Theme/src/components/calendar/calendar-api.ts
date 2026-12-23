@@ -120,9 +120,11 @@ export async function listCalendarWindow(
   throw new Error("Calendar pagination did not converge");
 }
 
-export async function createCalendarEvent(input: CalendarEventInput): Promise<CalendarMutation> {
+export async function createCalendarEvent(
+  input: CalendarEventInput, idempotencyKey: string = newIdempotencyKey(),
+): Promise<CalendarMutation> {
   return apiClient.post<CalendarMutation>("/api/calendar/events", {
-    ...input, idempotency_key: newIdempotencyKey(),
+    ...input, idempotency_key: idempotencyKey,
   });
 }
 
@@ -133,19 +135,21 @@ export type CalendarEventPatch = Partial<Omit<CalendarEventInput, "timezone">> &
 
 export async function updateCalendarEvent(
   eventId: string, expectedRevision: number, patch: CalendarEventPatch,
+  idempotencyKey: string = newIdempotencyKey(),
 ): Promise<CalendarMutation> {
   return apiClient.patch<CalendarMutation>(
     `/api/calendar/events/${encodeURIComponent(eventId)}`,
-    { ...patch, expected_revision: expectedRevision, idempotency_key: newIdempotencyKey() },
+    { ...patch, expected_revision: expectedRevision, idempotency_key: idempotencyKey },
   );
 }
 
 export async function cancelCalendarEvent(
   eventId: string, expectedRevision: number,
+  idempotencyKey: string = newIdempotencyKey(),
 ): Promise<CalendarMutation> {
   return apiClient.post<CalendarMutation>(
     `/api/calendar/events/${encodeURIComponent(eventId)}/cancel`,
-    { expected_revision: expectedRevision, idempotency_key: newIdempotencyKey() },
+    { expected_revision: expectedRevision, idempotency_key: idempotencyKey },
   );
 }
 

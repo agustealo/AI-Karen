@@ -12,7 +12,7 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { ApiError } from "@/lib/api";
 import {
-  cancelCalendarEvent, createCalendarEvent, updateCalendarEvent,
+  cancelCalendarEvent, createCalendarEvent, newIdempotencyKey, updateCalendarEvent,
   type CalendarEvent, type CalendarReceipt,
 } from "@/components/calendar/calendar-api";
 
@@ -75,6 +75,8 @@ export function CalendarEventEditor({
   const [conflict, setConflict] = React.useState(false);
   const [confirmCancel, setConfirmCancel] = React.useState(false);
   const [receipt, setReceipt] = React.useState<CalendarReceipt | null>(null);
+  const [idempotencyKey, setIdempotencyKey] = React.useState(() => newIdempotencyKey());
+  const lastAttempt = React.useRef<{ payload: string; key: string } | null>(null);
 
   React.useEffect(() => {
     if (!open) return;
@@ -82,7 +84,10 @@ export function CalendarEventEditor({
     setError("");
     setConfirmCancel(false);
     setReceipt(null);
-  }, [open, event?.id]);
+    // A new open, a new event or a refreshed revision starts a new mutation.
+    setIdempotencyKey(newIdempotencyKey());
+    lastAttempt.current = null;
+  }, [open, event?.id, event?.revision, mode]);
 
   const eventTimezone = event?.timezone || timezone;
 
@@ -131,9 +136,17 @@ export function CalendarEventEditor({
     setError("");
     try {
       const payload = buildPayload();
+      const fingerprint = JSON.stringify(payload);
+      let key = idempotencyKey;
+      if (lastAttempt.current && lastAttempt.current.payload !== fingerprint) {
+        // The draft changed since the last attempt: this is a new mutation.
+        key = newIdempotencyKey();
+        setIdempotencyKey(key);
+      }
+      lastAttempt.current = { payload: fingerprint, key };
       const result = mode === "edit" && event
-        ? await updateCalendarEvent(event.id, event.revision, payload)
-        : await createCalendarEvent(payload);
+        ? await updateCalendarEvent(event.id, event.revision, payload, key)
+        : await createCalendarEvent(payload, key);
       setReceipt(result.receipt);
       onCommitted(result.receipt);
     } catch (failure) {
@@ -148,7 +161,7 @@ export function CalendarEventEditor({
     setSaving(true);
     setError("");
     try {
-      const result = await cancelCalendarEvent(event.id, event.revision);
+      const result = await cancelCalendarEvent(event.id, event.revision, idempotencyKey);
       setReceipt(result.receipt);
       onCommitted(result.receipt);
     } catch (failure) {

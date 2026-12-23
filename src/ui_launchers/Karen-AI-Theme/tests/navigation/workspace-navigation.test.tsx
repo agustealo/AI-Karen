@@ -86,9 +86,9 @@ beforeEach(() => {
 afterEach(() => cleanup());
 
 describe("task-first Kari workspace navigation", () => {
-  it("keeps five canonical destinations and no duplicated plugin keys", () => {
+  it("keeps six canonical destinations and no duplicated plugin keys", () => {
     expect(WORKSPACE_PRIMARY_NAV.map((item) => item.key)).toEqual([
-      "chat", "commsCenter", "agentsOverview", "tasks", "pluginOverview",
+      "chat", "commsCenter", "agentsOverview", "tasks", "calendar", "pluginOverview",
     ]);
     expect(WORKSPACE_PLUGIN_NAV.map((item) => item.key)).toEqual(["pocketTts"]);
     expect(WORKSPACE_ADVANCED_NAV.map((item) => item.key)).toEqual(["cardStudio", "agents", "jobs", "cronJobs"]);

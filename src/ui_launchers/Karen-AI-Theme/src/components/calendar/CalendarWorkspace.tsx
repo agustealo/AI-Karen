@@ -38,6 +38,7 @@ export default function CalendarWorkspace() {
   const [mode, setMode] = React.useState<"create" | "edit">("create");
   const [selected, setSelected] = React.useState<CalendarEvent | null>(null);
   const [defaults, setDefaults] = React.useState<CalendarEditorDefaults>({ allDay: false });
+  const requestGeneration = React.useRef(0);
 
   React.useEffect(() => {
     let active = true;
@@ -50,15 +51,21 @@ export default function CalendarWorkspace() {
   const loadRange = React.useCallback(async (start: string, end: string) => {
     setRange({ start, end });
     if (!capabilities?.read) return;
+    const generation = requestGeneration.current + 1;
+    requestGeneration.current = generation;
     try {
       const items = await listCalendarWindow(start, end, { timezone });
+      if (generation !== requestGeneration.current) return; // superseded window
       setEvents(items);
+      // Keep an open editor bound to the authoritative revision after a
+      // conflict-driven refresh; the draft fields live inside the editor.
+      setSelected((previous) => (
+        previous ? items.find((item) => item.id === previous.id) ?? previous : previous
+      ));
       setNotice("");
-    } catch (failure) {
+    } catch {
+      if (generation !== requestGeneration.current) return;
       setNotice("error");
-      if (failure instanceof Error && failure.message) {
-        // Surfaced through the notice; the grid keeps the previous window.
-      }
     }
   }, [capabilities, timezone]);
 

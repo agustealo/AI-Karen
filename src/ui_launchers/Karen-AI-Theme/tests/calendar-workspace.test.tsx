@@ -11,7 +11,7 @@ vi.mock("@fullcalendar/react", () => ({
 }));
 
 const calendarApi = vi.hoisted(() => ({
-  capabilities: vi.fn(), list: vi.fn(),
+  capabilities: vi.fn(), list: vi.fn(), update: vi.fn(),
 }));
 
 vi.mock("@/components/calendar/calendar-api", async (importOriginal) => {
@@ -20,6 +20,7 @@ vi.mock("@/components/calendar/calendar-api", async (importOriginal) => {
     ...actual,
     fetchCalendarCapabilities: calendarApi.capabilities,
     listCalendarWindow: calendarApi.list,
+    updateCalendarEvent: calendarApi.update,
   };
 });
 
@@ -70,6 +71,49 @@ describe("calendar workspace", () => {
     expect(await screen.findByText("New calendar event")).toBeTruthy();
     expect(screen.getByLabelText("Title")).toBeTruthy();
     expect(screen.getByLabelText("Starts")).toBeTruthy();
+  });
+
+  it("binds the editor to the refreshed authoritative revision after a conflict", async () => {
+    calendarApi.capabilities.mockResolvedValue({ read: true, write: true });
+    calendarApi.list.mockResolvedValue([allDay]);
+    calendarApi.update.mockResolvedValue({
+      event: { ...allDay, revision: 2 },
+      receipt: {
+        event_id: "e2", tenant_id: "t1", revision: 2, idempotency_key: "k",
+        persisted_at: "2027-01-01T00:00:00Z", correlation_id: "c",
+      },
+    });
+    render(<CalendarWorkspace />);
+    await waitFor(() => expect(captured.props.datesSet).toBeTruthy());
+    await act(async () => {
+      (captured.props.datesSet as (arg: { start: Date; end: Date }) => void)({
+        start: new Date("2026-12-28T00:00:00Z"),
+        end: new Date("2027-02-01T00:00:00Z"),
+      });
+    });
+    await waitFor(() => expect((captured.props.events as unknown[]).length).toBe(1));
+    act(() => {
+      (captured.props.eventClick as (arg: { event: { id: string } }) => void)({
+        event: { id: "e2" },
+      });
+    });
+    expect(await screen.findByText("Edit calendar event")).toBeTruthy();
+
+    // The conflict handler refreshes the window and returns revision 2.
+    calendarApi.list.mockResolvedValue([{ ...allDay, revision: 2 }]);
+    await act(async () => {
+      (captured.props.datesSet as (arg: { start: Date; end: Date }) => void)({
+        start: new Date("2026-12-28T00:00:00Z"),
+        end: new Date("2027-02-01T00:00:00Z"),
+      });
+    });
+    await waitFor(() => {
+      const mapped = captured.props.events as Array<{ extendedProps: { revision: number } }>;
+      expect(mapped[0].extendedProps.revision).toBe(2);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(calendarApi.update).toHaveBeenCalled());
+    expect(calendarApi.update.mock.calls[0].slice(0, 2)).toEqual(["e2", 2]);
   });
 
   it("marks the surface read-only when writes are disabled", async () => {

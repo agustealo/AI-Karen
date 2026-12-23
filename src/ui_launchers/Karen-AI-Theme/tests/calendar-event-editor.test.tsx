@@ -103,8 +103,35 @@ describe("calendar event editor", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel event" }));
     expect(calendarApi.cancel).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Confirm cancel" }));
-    await waitFor(() => expect(calendarApi.cancel).toHaveBeenCalledWith("e1", 1));
+    await waitFor(() => expect(calendarApi.cancel).toHaveBeenCalled());
+    expect(calendarApi.cancel.mock.calls[0].slice(0, 2)).toEqual(["e1", 1]);
     expect(onCommitted).toHaveBeenCalledWith(receipt);
+  });
+
+  it("reuses the retry key for the same draft and rotates it when the draft changes", async () => {
+    calendarApi.create
+      .mockRejectedValueOnce(new Error("network lost"))
+      .mockRejectedValueOnce(new Error("network lost"))
+      .mockResolvedValueOnce({ event: created, receipt });
+    render(
+      <CalendarEventEditor
+        open mode="create" timezone="UTC" writable
+        defaults={{ allDay: true, startDate: "2027-01-01", endDate: "2027-01-02" }}
+        onClose={vi.fn()} onCommitted={vi.fn()} onConflict={vi.fn()}
+      />,
+    );
+    const title = screen.getByLabelText("Title");
+    fireEvent.change(title, { target: { value: "Same draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(calendarApi.create).toHaveBeenCalledTimes(1));
+    const firstKey = calendarApi.create.mock.calls[0][1];
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(calendarApi.create).toHaveBeenCalledTimes(2));
+    expect(calendarApi.create.mock.calls[1][1]).toBe(firstKey);
+    fireEvent.change(title, { target: { value: "Edited draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(calendarApi.create).toHaveBeenCalledTimes(3));
+    expect(calendarApi.create.mock.calls[2][1]).not.toBe(firstKey);
   });
 
   it("is read-only when writes are disabled", () => {
