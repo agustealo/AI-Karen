@@ -40,13 +40,15 @@ No new persistence table, scheduler or registry was introduced.
 ## CAL-06B — unified temporal projection
 
 `GET /api/calendar/agenda?from&to&timezone&sources&limit` returns `AgendaPage`:
-each item carries `source_type` (calendar/planner/scheduler), `source_id`,
-`occurrence_id`, `title`, temporal kind (timed/all-day/deadline/schedule),
+each item carries `source_type` (calendar/planner/scheduler/execution), `source_id`,
+`occurrence_id`, `title`, temporal kind (timed/all-day/deadline/schedule/execution),
 `status`, `blocks_availability`, principal-level `allowed_actions`, `revision`
 and `source_reference`. `sources` reports per-authority `ok|denied|unavailable`
 and `partial` is true when any source failed, so a failure is never an empty
 success. Mutations are not exposed: actions name the owning authority
-(`edit_occurrence`, `complete`, `pause`, `reschedule`, …).
+(`edit_occurrence`, `complete`, `pause`, `reschedule`, `view_execution`). The
+projection has no execution method; a scheduled occurrence is display only and
+never runs a job because it appears on a date.
 
 Reads conform to each owner's bounds: calendar 200 rows (series projected
 through `list_occurrences`) and planner via the new bounded
@@ -57,8 +59,8 @@ through `list_occurrences`) and planner via the new bounded
 
 | Check | Result |
 |---|---|
-| `pytest tests/core/calendar/test_calendar_agenda.py -q` | 6 passed |
-| Live agenda (authenticated local principal) | 200; sources calendar/planner/scheduler all `ok`, `partial=false` |
+| `pytest tests/core/calendar/test_calendar_agenda.py -q` | 7 passed |
+| Live agenda (authenticated local principal) | 200; sources calendar/planner/scheduler/execution all `ok`, `partial=false` |
 | Live items | `scheduler 07:00 NY` (blocks=false), `calendar 10:00 NY` (blocks=true), `planner due 17:00 NY` (blocks=false), next-day scheduler; ordered by instant |
 | Allowed actions | calendar `edit/reschedule/cancel`; planner `complete/change_deadline`; scheduler `pause/reschedule` |
 

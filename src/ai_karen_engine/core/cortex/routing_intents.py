@@ -297,11 +297,15 @@ CAPABILITY_ROUTES: Dict[str, Dict[str, Any]] = {
     },
     "calendar.read": {
         # The native calendar is a governed read: no model-only agenda.
-        "triggers": ["what am i doing today", "what's on my calendar", "show my agenda"],
+        "triggers": ["what am i doing today", "what's on my calendar", "show my agenda", "what is karen doing"],
         "patterns": [
             r"^what\s+am\s+i\s+doing\s+(?:today|tomorrow|this\s+week|on\s+.+)[?!.]*$",
             r"^what(?:'s|\s+is)?\s+(?:on|in)\s+my\s+calendar(?:\s+(?:today|tomorrow|this\s+week|on\s+.+))?[?!.]*$",
             r"^(?:please\s+)?(?:show|list|display)\s+(?:me\s+)?(?:my\s+)?(?:calendar|agenda|schedule)(?:\s+(?:for\s+)?(?:today|tomorrow|this\s+week|on\s+.+|monday|tuesday|wednesday|thursday|friday|saturday|sunday))?[?!.]*$",
+            # Unified temporal projection: automations and completed runs are
+            # part of what the user is doing, next to events and deadlines.
+            r"^what\s+is\s+karen\s+doing\s+(?:today|tomorrow)[?!.]*$",
+            r"^what\s+did\s+karen\s+(?:complete|do)\s+(?:today|yesterday)[?!.]*$",
         ],
         "required_capability": "calendar.read",
         "requires_live_data": True,

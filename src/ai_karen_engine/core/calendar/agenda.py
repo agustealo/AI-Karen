@@ -37,6 +37,7 @@ class AgendaTemporalKind(str, Enum):
     ALL_DAY = "all_day"
     DEADLINE = "deadline"
     SCHEDULE = "schedule"
+    EXECUTION = "execution"
 
 
 class AgendaSourceStatus(BaseModel):
@@ -114,10 +115,12 @@ class TemporalAgendaService:
         calendar_service: CalendarEventService | None = None,
         planner_service: Any | None = None,
         definition_service: Any | None = None,
+        job_service: Any | None = None,
     ) -> None:
         self._calendar = calendar_service
         self._planner = planner_service
         self._definitions = definition_service
+        self._jobs = job_service
 
     def _calendar_service(self) -> CalendarEventService:
         if self._calendar is None:
@@ -140,6 +143,13 @@ class TemporalAgendaService:
             self._definitions = get_automation_definition_service()
         return self._definitions
 
+    def _job_service(self) -> Any:
+        if self._jobs is None:
+            from ai_karen_engine.services.job_service import get_job_service
+
+            self._jobs = get_job_service()
+        return self._jobs
+
     async def agenda(
         self,
         *,
@@ -155,6 +165,7 @@ class TemporalAgendaService:
             AgendaSourceType.CALENDAR,
             AgendaSourceType.PLANNER,
             AgendaSourceType.SCHEDULER,
+            AgendaSourceType.EXECUTION,
         ]
         unknown = [value for value in requested if value not in set(AgendaSourceType)]
         if unknown:
@@ -219,6 +230,24 @@ class TemporalAgendaService:
                 statuses.append(AgendaSourceStatus(
                     source_type=AgendaSourceType.SCHEDULER,
                     status="unavailable", error="scheduler_projection_failed",
+                ))
+
+        if AgendaSourceType.EXECUTION in requested:
+            try:
+                items.extend(await self._execution_items(
+                    user=user, window_start=window_start, window_end=window_end,
+                ))
+                statuses.append(AgendaSourceStatus(
+                    source_type=AgendaSourceType.EXECUTION, status="ok",
+                ))
+            except PermissionError:
+                statuses.append(AgendaSourceStatus(
+                    source_type=AgendaSourceType.EXECUTION, status="denied",
+                ))
+            except Exception:
+                statuses.append(AgendaSourceStatus(
+                    source_type=AgendaSourceType.EXECUTION,
+                    status="unavailable", error="execution_projection_failed",
                 ))
 
         items.sort(key=_sort_key)
@@ -327,6 +356,37 @@ class TemporalAgendaService:
                 ))
                 emitted += 1
                 cursor = next_cron_run(schedule, timezone_id=timezone_id, now=cursor + timedelta(seconds=1))
+        return items
+
+    async def _execution_items(
+        self, *, user: UserData, window_start: datetime, window_end: datetime,
+    ) -> list[AgendaItem]:
+        jobs = await self._job_service().list_jobs(user)
+        items: list[AgendaItem] = []
+        for job in jobs:
+            ran_at = job.get("last_run")
+            if not isinstance(ran_at, datetime) or ran_at.tzinfo is None:
+                continue
+            if not window_start <= ran_at < window_end:
+                continue
+            status = str(job.get("status") or "unknown")
+            items.append(AgendaItem(
+                source_type=AgendaSourceType.EXECUTION,
+                source_id=str(job.get("id") or ""),
+                occurrence_id=ran_at.astimezone(dt_timezone.utc).isoformat(),
+                title=str(job.get("name") or "Automation run"),
+                temporal_kind=AgendaTemporalKind.EXECUTION,
+                starts_at=ran_at,
+                timezone="UTC",
+                status=status,
+                blocks_availability=False,
+                allowed_actions=["open", "view_execution"],
+                revision=1,
+                source_reference={
+                    "kind": "automation_job",
+                    "id": str(job.get("id") or ""),
+                },
+            ))
         return items
 
 
