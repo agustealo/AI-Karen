@@ -120,6 +120,26 @@ def _carries_value(value: Any) -> bool:
     return True
 
 
+# Any of these makes a saved message "rich": it claims execution evidence or a
+# captured surface that must be bound to a completed run before it is replayed.
+_RICH_METADATA_KEYS = frozenset(
+    _UNSUPPORTED_RICH | _RUNTIME_RECEIPT | {
+        "sources",
+        "citations",
+        "verified_citation_receipt_v1",
+        "verified_presentations_v1",
+        "structured_content",
+    }
+)
+
+
+def _carries_rich_metadata(metadata: Mapping[str, Any]) -> bool:
+    return (
+        any(_carries_value(metadata.get(key)) for key in _RICH_METADATA_KEYS)
+        or COMPLETED_ATTACHMENT_RECEIPT_KEY in metadata
+    )
+
+
 _DIRECT_CAPABILITY_STATUS_KEYS = frozenset({
     "status", "target", "next_action", "required_capability",
     "missing_fields", "mode", "query",
@@ -440,6 +460,7 @@ def project_owned_history(
     events: list[dict[str, Any]] = []
     seen_message_ids: set[str] = set()
     omitted_rich_message_count = 0
+    omitted_unattested_message_count = 0
     previous_users: dict[str, Message] = {}
     restored_attachment_users: set[str] = set()
 
@@ -459,6 +480,15 @@ def project_owned_history(
         metadata = message.metadata
         if not isinstance(metadata, Mapping):
             raise UnreplayableHistory("invalid_message_metadata")
+        attestation = attestations.get(identifier)
+        if _carries_rich_metadata(metadata) and attestation is None:
+            # Restoration is not coupled to execution attestation. A saved
+            # message whose completed-run receipt is missing still restores as
+            # canonical text; every execution artifact, receipt, action and
+            # captured surface is withheld, and the degradation is counted.
+            omitted_unattested_message_count += 1
+            messages.append({"id": identifier, "role": role, "content": content})
+            continue
         has_attachment_receipt = COMPLETED_ATTACHMENT_RECEIPT_KEY in metadata
         if role == "user":
             previous_users[identifier] = message
@@ -824,6 +854,12 @@ def project_owned_history(
             "continuation_authorized": True,
             "omitted_rich_message_count": omitted_rich_message_count,
         })
+    if omitted_unattested_message_count:
+        # KUX-03: the conversation restored, but at least one execution
+        # receipt could not be verified and was withheld. Never render this
+        # as verified evidence; callers surface a bounded notice instead.
+        result["history_degraded"] = True
+        result["unattested_message_count"] = omitted_unattested_message_count
     try:
         length = len(json.dumps(result, allow_nan=False, separators=(",", ":")).encode("utf-8"))
     except (TypeError, ValueError, OverflowError) as exc:

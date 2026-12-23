@@ -393,25 +393,27 @@ async def test_unknown_or_unattested_rich_history_refuses_entire_snapshot(
         lambda: Owned(),
     )
     monkeypatch.setattr(route, "SqlChatRunRepository", NoAttestation)
-    with pytest.raises(HTTPException) as error:
-        await route.get_ag_ui_owned_history(
-            thread_id=THREAD, user={"user_id": USER, "tenant_id": TENANT},
-        )
-    assert error.value.status_code == 409
-    assert error.value.detail == "Complete governed replay is unavailable"
-    assert error.value.headers is not None
-    assert error.value.headers["X-Karen-History-Replay-Reason"] == "unattested_runtime_metadata"
-    assert error.value.headers["X-Correlation-Id"]
+    result = await route.get_ag_ui_owned_history(
+        thread_id=THREAD, user={"user_id": USER, "tenant_id": TENANT},
+    )
+    assert result.status_code == 200
+    import json as _json
+
+    body = _json.loads(result.body)
+    # KUX-03: the conversation restores; unattested execution evidence is
+    # withheld and the degradation is reported instead of blocking history.
+    assert body["history_degraded"] is True
+    assert body["unattested_message_count"] >= 1
+    assert body["replayEvents"] == []
+    assert "canonical answer" in str(body)
+    assert "structured_content" not in str(body)
+    assert "secret_debug_field" not in str(body)
+    assert "never expose" not in str(body)
     rejected = [
         record for record in caplog.records
         if record.message == "governed_history_replay_rejected"
     ]
-    assert len(rejected) == 1
-    assert rejected[0].reason_code == "unattested_runtime_metadata"
-    assert rejected[0].failure_class == "governed_history_replay"
-    assert rejected[0].correlation_id
-    assert "secret_debug_field" not in caplog.text
-    assert "canonical answer" not in caplog.text
+    assert rejected == []
 
 
 @pytest.mark.asyncio
@@ -518,8 +520,9 @@ def test_standalone_history_requires_exact_completed_run_attestation(save):
     assert project_owned_history(snap, attestations=attested)["replayEvents"] == [
         {"type": "CUSTOM", "name": f"karen.{key}.v1", "messageId": ASSISTANT, "value": value},
     ]
-    with pytest.raises(UnreplayableHistory, match="unattested_runtime_metadata"):
-        project_owned_history(snap, attestations={})
+    without_proof = project_owned_history(snap, attestations={})
+    assert without_proof["history_degraded"] is True
+    assert without_proof["replayEvents"] == []
     message.metadata["structured_content"][key] = {**value, "agent" if save else "primary_agent": "other"}
     with pytest.raises(UnreplayableHistory, match="modified_attested_message"):
         project_owned_history(snap, attestations=attested)
