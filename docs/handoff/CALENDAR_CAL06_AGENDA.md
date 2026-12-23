@@ -60,7 +60,7 @@ through `list_occurrences`) and planner via the new bounded
 | Check | Result |
 |---|---|
 | `pytest tests/core/calendar/test_calendar_agenda.py -q` | 7 passed |
-| Live agenda (authenticated local principal) | 200; sources calendar/planner/scheduler all `ok`, `partial=false` |
+| Live agenda (authenticated local principal) | 200; sources calendar/planner/scheduler/execution all `ok`, `partial=false` |
 | Live items | `scheduler 07:00 NY` (blocks=false), `calendar 10:00 NY` (blocks=true), `planner due 17:00 NY` (blocks=false), next-day scheduler; ordered by instant |
 | Allowed actions | calendar `edit/reschedule/cancel`; planner `complete/change_deadline`; scheduler `pause/reschedule` |
 
