@@ -111,6 +111,10 @@ class Permission(str, Enum):
     PLANNER_READ = "planner:read"
     PLANNER_WRITE = "planner:write"
 
+    # Personal calendar events (distinct from planner commitments and jobs)
+    CALENDAR_READ = "calendar:read"
+    CALENDAR_WRITE = "calendar:write"
+
     # Personal countdowns, distinct from training automation scheduling
     TIMER_READ = "timer:read"
     TIMER_WRITE = "timer:write"
@@ -280,6 +284,8 @@ def _default_role_entries() -> Dict[str, Dict[str, Any]]:
                 Permission.FILE_EXPLORER_DELETE_EMPTY.value,
                 Permission.PLANNER_READ.value,
                 Permission.PLANNER_WRITE.value,
+                Permission.CALENDAR_READ.value,
+                Permission.CALENDAR_WRITE.value,
                 Permission.TASK_DEFINITION_CREATE_OWN.value,
                 Permission.TASK_DEFINITION_EXECUTE_OWN.value,
                 Permission.CARD_STUDIO_READ.value,
