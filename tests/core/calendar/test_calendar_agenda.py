@@ -89,6 +89,17 @@ class _Definitions:
         return self.records
 
 
+class _Jobs:
+    def __init__(self, records=None, error=None):
+        self.records = records or []
+        self.error = error
+
+    async def list_jobs(self, user):
+        if self.error:
+            raise self.error
+        return self.records
+
+
 def _cron_record():
     return {
         "id": "cron-jamaica",
@@ -105,10 +116,15 @@ def test_unified_agenda_represents_all_sources_without_mutation_authority():
     event = _event()
     planner = _Planner([_commitment()])
     definitions = _Definitions([_cron_record()])
+    jobs = _Jobs([{
+        "id": "job_briefing", "name": "Jamaica briefing run", "status": "Success",
+        "last_run": datetime(2026, 12, 24, 18, 0, tzinfo=timezone.utc),
+    }])
     service = TemporalAgendaService(
         calendar_service=_Calendar(CalendarEventPage(items=[event], next_cursor=None, has_more=False)),
         planner_service=planner,
         definition_service=definitions,
+        job_service=jobs,
     )
     page = asyncio.run(service.agenda(
         user=_user(), window_start=WINDOW_START, window_end=WINDOW_END,
@@ -116,7 +132,10 @@ def test_unified_agenda_represents_all_sources_without_mutation_authority():
     ))
     assert page.partial is False
     kinds = {item.source_type for item in page.items}
-    assert kinds == {AgendaSourceType.CALENDAR, AgendaSourceType.PLANNER, AgendaSourceType.SCHEDULER}
+    assert kinds == {
+        AgendaSourceType.CALENDAR, AgendaSourceType.PLANNER,
+        AgendaSourceType.SCHEDULER, AgendaSourceType.EXECUTION,
+    }
     calendar_item = next(i for i in page.items if i.source_type == AgendaSourceType.CALENDAR)
     assert calendar_item.temporal_kind == AgendaTemporalKind.TIMED
     assert calendar_item.blocks_availability is True
@@ -129,6 +148,11 @@ def test_unified_agenda_represents_all_sources_without_mutation_authority():
     assert len(scheduler_items) == 3
     assert all(i.blocks_availability is False for i in scheduler_items)
     assert all("pause" in i.allowed_actions for i in scheduler_items)
+    execution_item = next(i for i in page.items if i.source_type == AgendaSourceType.EXECUTION)
+    assert execution_item.temporal_kind == AgendaTemporalKind.EXECUTION
+    assert execution_item.status == "Success"
+    assert execution_item.blocks_availability is False
+    assert execution_item.allowed_actions == ["open", "view_execution"]
     ordered = [i.starts_at for i in page.items if i.starts_at is not None]
     assert ordered == sorted(ordered)
 
@@ -138,6 +162,7 @@ def test_planner_failure_yields_explicit_partial_agenda():
         calendar_service=_Calendar(CalendarEventPage(items=[_event()], next_cursor=None, has_more=False)),
         planner_service=_Planner([], error=RuntimeError("planner unavailable")),
         definition_service=_Definitions([_cron_record()]),
+        job_service=_Jobs([]),
     )
     page = asyncio.run(service.agenda(
         user=_user(), window_start=WINDOW_START, window_end=WINDOW_END,
@@ -159,6 +184,7 @@ def test_denied_source_is_not_reported_as_empty_success():
         calendar_service=_Denied(),
         planner_service=_Planner([_commitment()]),
         definition_service=_Definitions([]),
+        job_service=_Jobs([]),
     )
     page = asyncio.run(service.agenda(
         user=_user(), window_start=WINDOW_START, window_end=WINDOW_END,
@@ -175,6 +201,7 @@ def test_planner_items_outside_the_window_are_not_invented():
         calendar_service=_Calendar(CalendarEventPage(items=[], next_cursor=None, has_more=False)),
         planner_service=_Planner([outside]),
         definition_service=_Definitions([]),
+        job_service=_Jobs([]),
     )
     page = asyncio.run(service.agenda(
         user=_user(), window_start=WINDOW_START, window_end=WINDOW_END,
@@ -197,6 +224,7 @@ def test_recurring_series_is_projected_through_its_owner_service():
     )
     service = TemporalAgendaService(
         calendar_service=calendar, planner_service=_Planner([]), definition_service=_Definitions([]),
+        job_service=_Jobs([]),
     )
     page = asyncio.run(service.agenda(
         user=_user(), window_start=WINDOW_START, window_end=WINDOW_END,
@@ -210,10 +238,37 @@ def test_recurring_series_is_projected_through_its_owner_service():
     assert [name for name, _ in calendar.calls] == ["list_owned", "list_occurrences"]
 
 
+def test_schedule_change_moves_projection_without_creating_calendar_records():
+    record = _cron_record()
+    definitions = _Definitions([record])
+    service = TemporalAgendaService(
+        calendar_service=_Calendar(CalendarEventPage(items=[], next_cursor=None, has_more=False)),
+        planner_service=_Planner([]), definition_service=definitions, job_service=_Jobs([]),
+    )
+    first = asyncio.run(service.agenda(
+        user=_user(), window_start=WINDOW_START, window_end=WINDOW_END,
+        timezone="America/New_York", sources=[AgendaSourceType.SCHEDULER],
+    ))
+    assert [i.starts_at for i in first.items][:1] == [
+        datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc)
+    ]
+    record["next_run_at"] = datetime(2026, 12, 23, 13, 0, tzinfo=timezone.utc)
+    second = asyncio.run(service.agenda(
+        user=_user(), window_start=WINDOW_START, window_end=WINDOW_END,
+        timezone="America/New_York", sources=[AgendaSourceType.SCHEDULER],
+    ))
+    assert [i.starts_at for i in second.items][:1] == [
+        datetime(2026, 12, 23, 13, 0, tzinfo=timezone.utc)
+    ]
+    assert all(i.source_type == AgendaSourceType.SCHEDULER for i in second.items)
+    assert not hasattr(service, "execute")
+
+
 def test_forbidden_window_and_unknown_source_fail_closed():
     service = TemporalAgendaService(
         calendar_service=_Calendar(CalendarEventPage(items=[], next_cursor=None, has_more=False)),
         planner_service=_Planner([]), definition_service=_Definitions([]),
+        job_service=_Jobs([]),
     )
     with pytest.raises(ValueError):
         asyncio.run(service.agenda(
