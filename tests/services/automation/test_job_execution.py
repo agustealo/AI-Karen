@@ -499,6 +499,34 @@ async def test_job_rechecks_same_session_and_excludes_parallel_admission(job, mo
 
 
 @pytest.mark.asyncio
+async def test_job_accepts_eligible_fallback_as_degraded_evidence(job, monkeypatch):
+    service, repo, user = job
+
+    async def authorize(context, *, db_session):
+        return None
+
+    async def runtime(task, *, user, request_id, correlation_id):
+        return ChatExecutionResult(
+            answer="Fallback briefing over the bound evidence.",
+            status=ChatExecutionStatus.DEGRADED,
+            metadata=ChatRuntimeMetadata(
+                correlation_id=correlation_id, degraded_mode=True,
+                degradation_reason="model_engine_fallback", fallback_level=1,
+            ),
+        )
+
+    monkeypatch.setattr(ChatExecutionContext, "revalidate_runtime_task_execution_session", authorize)
+    monkeypatch.setattr(job_service, "execute_task_definition", runtime)
+    await service.execute_job("job-a", user, idempotency_key=uuid.uuid4())
+    status, results, failure = repo.finished[0]
+    assert status == "Success" and failure is None
+    assert results[0]["success"] is True
+    assert results[0]["degraded"] is True
+    assert results[0]["degradation_reason"] == "model_engine_fallback"
+    assert results[0]["response"] == "Fallback briefing over the bound evidence."
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["degraded", "revoked", "lost"])
 async def test_job_stops_after_degradation_revocation_or_claim_loss(job, monkeypatch, failure):
     service, repo, user = job
