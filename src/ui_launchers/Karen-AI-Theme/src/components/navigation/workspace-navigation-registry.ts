@@ -2,6 +2,7 @@ import {
   Bell,
   BookText,
   Bot,
+  CalendarDays,
   Clock3,
   Drama,
   LayoutGrid,
@@ -25,6 +26,7 @@ export const WORKSPACE_PRIMARY_NAV: readonly WorkspaceDestination[] = [
   { key: "commsCenter", label: "Activity", icon: Bell },
   { key: "agentsOverview", label: "Automations", icon: Bot },
   { key: "tasks", label: "My Tasks", icon: ScrollText },
+  { key: "calendar", label: "Calendar", icon: CalendarDays },
   { key: "pluginOverview", label: "Tools & plugins", icon: PlugZap },
 ];
 

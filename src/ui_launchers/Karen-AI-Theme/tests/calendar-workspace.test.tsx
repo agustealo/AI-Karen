@@ -1,0 +1,82 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+
+const captured = vi.hoisted(() => ({ props: {} as Record<string, unknown> }));
+
+vi.mock("@fullcalendar/react", () => ({
+  default: (props: Record<string, unknown>) => {
+    captured.props = props;
+    return null;
+  },
+}));
+
+const calendarApi = vi.hoisted(() => ({
+  capabilities: vi.fn(), list: vi.fn(),
+}));
+
+vi.mock("@/components/calendar/calendar-api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/components/calendar/calendar-api")>();
+  return {
+    ...actual,
+    fetchCalendarCapabilities: calendarApi.capabilities,
+    listCalendarWindow: calendarApi.list,
+  };
+});
+
+import CalendarWorkspace from "@/components/calendar/CalendarWorkspace";
+import type { CalendarEvent } from "@/components/calendar/calendar-api";
+
+const allDay: CalendarEvent = {
+  id: "e2", tenant_id: "t1", owner_id: "u1", title: "Birthday",
+  description: "", location: "", status: "scheduled",
+  starts_at: null, ends_at: null,
+  start_date: "2027-01-01", end_date: "2027-01-02",
+  timezone: "Pacific/Honolulu", revision: 1,
+  created_at: "2027-01-01T00:00:00Z", updated_at: "2027-01-01T00:00:00Z",
+};
+
+beforeEach(() => vi.clearAllMocks());
+
+describe("calendar workspace", () => {
+  it("explains when the backend calendar surface is disabled", async () => {
+    calendarApi.capabilities.mockResolvedValue({ read: false, write: false });
+    render(<CalendarWorkspace />);
+    expect(await screen.findByText(/not enabled on this runtime/i)).toBeTruthy();
+  });
+
+  it("loads the visible window through the API and maps events", async () => {
+    calendarApi.capabilities.mockResolvedValue({ read: true, write: true });
+    calendarApi.list.mockResolvedValue([allDay]);
+    render(<CalendarWorkspace />);
+    await waitFor(() => expect(captured.props.datesSet).toBeTruthy());
+    await act(async () => {
+      (captured.props.datesSet as (arg: { start: Date; end: Date }) => void)({
+        start: new Date("2026-12-28T00:00:00Z"),
+        end: new Date("2027-02-01T00:00:00Z"),
+      });
+    });
+    await waitFor(() => expect(calendarApi.list).toHaveBeenCalledTimes(1));
+    const mapped = captured.props.events as Array<{ start: string; allDay: boolean }>;
+    expect(mapped[0]).toMatchObject({ start: "2027-01-01", allDay: true });
+    expect(screen.getByRole("button", { name: "New event" })).toBeTruthy();
+  });
+
+  it("opens the accessible editor from the New event action", async () => {
+    calendarApi.capabilities.mockResolvedValue({ read: true, write: true });
+    calendarApi.list.mockResolvedValue([]);
+    render(<CalendarWorkspace />);
+    const button = await screen.findByRole("button", { name: "New event" });
+    fireEvent.click(button);
+    expect(await screen.findByText("New calendar event")).toBeTruthy();
+    expect(screen.getByLabelText("Title")).toBeTruthy();
+    expect(screen.getByLabelText("Starts")).toBeTruthy();
+  });
+
+  it("marks the surface read-only when writes are disabled", async () => {
+    calendarApi.capabilities.mockResolvedValue({ read: true, write: false });
+    calendarApi.list.mockResolvedValue([]);
+    render(<CalendarWorkspace />);
+    expect(await screen.findByText(/writes are disabled/i)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "New event" })).toBeNull();
+  });
+});

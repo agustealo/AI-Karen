@@ -90,6 +90,11 @@ const KarenCopilotConsumerChat = dynamic(
   { ssr: false },
 );
 
+const CalendarWorkspace = dynamic(
+  () => import("@/components/calendar/CalendarWorkspace"),
+  { ssr: false },
+);
+
 type ActiveView =
   | "chat"
   | "commsCenter"
@@ -101,6 +106,7 @@ type ActiveView =
   | "agents"
   | "tasks"
   | "jobs"
+  | "calendar"
   | "cronJobs"
   | "pluginOverview"
   | "pocketTts"
@@ -382,6 +388,7 @@ function DashboardWorkspace() {
       agents: <AgentWorkspaceView openChat={() => setActiveMainView("chat")} />,
       tasks: <TasksPage refreshVersion={automationRefreshVersion} />,
       jobs: <JobsPage />,
+      calendar: <CalendarWorkspace />,
       cronJobs: <CronJobsPage refreshVersion={automationRefreshVersion} />,
       commsCenter: <CommsWorkspaceView
         onOpenAgents={() => setActiveMainView("agents")}

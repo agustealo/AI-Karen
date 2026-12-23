@@ -57,6 +57,18 @@ def _calendar_http_error(exc: Exception) -> HTTPException:
     raise exc
 
 
+@router.get("/capabilities")
+async def calendar_capabilities(
+    request: Request,
+    user: UserData = Depends(get_current_user),
+) -> dict[str, bool]:
+    """Report the mounted calendar surface; the UI gates itself from this."""
+    return {
+        "read": True,
+        "write": bool(getattr(request.app.state, "calendar_write_enabled", False)),
+    }
+
+
 @router.get("/events", response_model=CalendarEventPage)
 async def list_calendar_events(
     from_: datetime = Query(alias="from", description="Window start, tz-aware ISO"),

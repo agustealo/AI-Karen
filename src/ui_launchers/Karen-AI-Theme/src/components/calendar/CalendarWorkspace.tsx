@@ -1,0 +1,234 @@
+"use client";
+
+import * as React from "react";
+import FullCalendar from "@fullcalendar/react";
+import dayGridPlugin from "@fullcalendar/daygrid";
+import interactionPlugin from "@fullcalendar/interaction";
+import listPlugin from "@fullcalendar/list";
+import timeGridPlugin from "@fullcalendar/timegrid";
+import type {
+  DateSelectArg, EventClickArg, EventDropArg,
+} from "@fullcalendar/core";
+import type { EventResizeDoneArg } from "@fullcalendar/interaction";
+
+import { Button } from "@/components/ui/button";
+import { ApiError } from "@/lib/api";
+import {
+  browserTimezone, fetchCalendarCapabilities, listCalendarWindow, toFullCalendarEvent,
+  updateCalendarEvent, type CalendarCapabilities, type CalendarEvent,
+} from "@/components/calendar/calendar-api";
+import {
+  CalendarEventEditor, type CalendarEditorDefaults,
+} from "@/components/calendar/CalendarEventEditor";
+
+type Notice = "" | "unavailable" | "error" | "conflict";
+
+function isoDate(value: Date): string {
+  const pad = (part: number) => String(part).padStart(2, "0");
+  return `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}`;
+}
+
+export default function CalendarWorkspace() {
+  const timezone = React.useMemo(() => browserTimezone(), []);
+  const [capabilities, setCapabilities] = React.useState<CalendarCapabilities | null>(null);
+  const [events, setEvents] = React.useState<CalendarEvent[]>([]);
+  const [range, setRange] = React.useState<{ start: string; end: string } | null>(null);
+  const [notice, setNotice] = React.useState<Notice>("");
+  const [editorOpen, setEditorOpen] = React.useState(false);
+  const [mode, setMode] = React.useState<"create" | "edit">("create");
+  const [selected, setSelected] = React.useState<CalendarEvent | null>(null);
+  const [defaults, setDefaults] = React.useState<CalendarEditorDefaults>({ allDay: false });
+
+  React.useEffect(() => {
+    let active = true;
+    fetchCalendarCapabilities()
+      .then((result) => { if (active) setCapabilities(result); })
+      .catch(() => { if (active) { setCapabilities({ read: false, write: false }); setNotice("unavailable"); } });
+    return () => { active = false; };
+  }, []);
+
+  const loadRange = React.useCallback(async (start: string, end: string) => {
+    setRange({ start, end });
+    if (!capabilities?.read) return;
+    try {
+      const items = await listCalendarWindow(start, end, { timezone });
+      setEvents(items);
+      setNotice("");
+    } catch (failure) {
+      setNotice("error");
+      if (failure instanceof Error && failure.message) {
+        // Surfaced through the notice; the grid keeps the previous window.
+      }
+    }
+  }, [capabilities, timezone]);
+
+  React.useEffect(() => {
+    if (!capabilities?.read || !range) return;
+    void loadRange(range.start, range.end);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [capabilities?.read]);
+
+  const refresh = React.useCallback(() => {
+    if (range) void loadRange(range.start, range.end);
+  }, [loadRange, range]);
+
+  const findEvent = (id: string) => events.find((item) => item.id === id) ?? null;
+
+  const onSelect = (selection: DateSelectArg) => {
+    if (!capabilities?.write) return;
+    const start = selection.start;
+    const end = selection.end ?? new Date(start.getTime() + 60 * 60 * 1000);
+    setMode("create");
+    setSelected(null);
+    setDefaults({
+      allDay: selection.allDay,
+      startsAt: selection.allDay ? undefined : start.toISOString(),
+      endsAt: selection.allDay ? undefined : end.toISOString(),
+      startDate: selection.allDay ? isoDate(start) : undefined,
+      endDate: selection.allDay ? isoDate(end) : undefined,
+    });
+    setEditorOpen(true);
+  };
+
+  const onEventClick = (info: EventClickArg) => {
+    const found = findEvent(info.event.id);
+    if (!found) return;
+    setMode("edit");
+    setSelected(found);
+    setEditorOpen(true);
+  };
+
+  const persistMove = async (
+    id: string, startIso: string | null, endIso: string | null,
+    allDay: boolean, startDate: string | null, endDate: string | null,
+  ) => {
+    const current = findEvent(id);
+    if (!current) return;
+    try {
+      await updateCalendarEvent(id, current.revision, {
+        starts_at: allDay ? null : startIso,
+        ends_at: allDay ? null : endIso,
+        start_date: allDay ? startDate : null,
+        end_date: allDay ? endDate : null,
+      });
+      refresh();
+    } catch (failure) {
+      if (failure instanceof ApiError && failure.status === 409) setNotice("conflict");
+      else setNotice("error");
+      refresh();
+    }
+  };
+
+  const onEventDrop = (info: EventDropArg) => {
+    const allDay = info.event.allDay;
+    void persistMove(
+      info.event.id,
+      info.event.start?.toISOString() ?? null,
+      info.event.end?.toISOString() ?? null,
+      allDay,
+      allDay ? isoDate(info.event.start as Date) : null,
+      allDay && info.event.end ? isoDate(info.event.end) : null,
+    );
+  };
+
+  const onEventResize = (info: EventResizeDoneArg) => {
+    const allDay = info.event.allDay;
+    void persistMove(
+      info.event.id,
+      info.event.start?.toISOString() ?? null,
+      info.event.end?.toISOString() ?? null,
+      allDay,
+      allDay ? isoDate(info.event.start as Date) : null,
+      allDay && info.event.end ? isoDate(info.event.end) : null,
+    );
+  };
+
+  const header = (
+    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+      <div>
+        <h2 className="text-lg font-semibold">Calendar</h2>
+        <p className="text-xs text-muted-foreground">
+          Displayed in {timezone}; all-day events keep their calendar dates.
+        </p>
+      </div>
+      <div className="flex items-center gap-2">
+        {!capabilities?.write && capabilities?.read ? (
+          <span className="text-xs text-muted-foreground">Read-only: calendar writes are disabled.</span>
+        ) : null}
+        {capabilities?.write ? (
+          <Button type="button" onClick={() => {
+            const now = new Date();
+            setMode("create");
+            setSelected(null);
+            setDefaults({
+              allDay: false,
+              startsAt: now.toISOString(),
+              endsAt: new Date(now.getTime() + 60 * 60 * 1000).toISOString(),
+            });
+            setEditorOpen(true);
+          }}>New event</Button>
+        ) : null}
+      </div>
+    </div>
+  );
+
+  if (capabilities && !capabilities.read) {
+    return (
+      <div className="space-y-2">
+        {header}
+        <p role="status" className="rounded-lg border p-4 text-sm text-muted-foreground">
+          Calendar is not enabled on this runtime. Enable the calendar read API to use it.
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-3">
+      {header}
+      {notice === "conflict" && (
+        <p role="alert" className="rounded-lg border border-amber-500/40 p-2 text-sm">
+          Another change updated this event first. Authoritative state was refreshed; retry your change.
+        </p>
+      )}
+      {notice === "error" && (
+        <p role="alert" className="rounded-lg border border-destructive/40 p-2 text-sm">
+          Calendar request failed. Authoritative state was refreshed.
+        </p>
+      )}
+      <div className="rounded-lg border p-2">
+        <FullCalendar
+          plugins={[dayGridPlugin, timeGridPlugin, listPlugin, interactionPlugin]}
+          initialView="dayGridMonth"
+          headerToolbar={{
+            left: "prev,next today",
+            center: "title",
+            right: "dayGridMonth,timeGridWeek,timeGridDay,listWeek",
+          }}
+          height="auto"
+          nowIndicator
+          selectable={Boolean(capabilities?.write)}
+          editable={Boolean(capabilities?.write)}
+          events={events.map(toFullCalendarEvent)}
+          datesSet={(info) => { void loadRange(info.start.toISOString(), info.end.toISOString()); }}
+          select={onSelect}
+          eventClick={onEventClick}
+          eventDrop={onEventDrop}
+          eventResize={onEventResize}
+        />
+      </div>
+      <CalendarEventEditor
+        key={`${mode}-${selected?.id ?? "new"}-${editorOpen}`}
+        open={editorOpen}
+        mode={mode}
+        timezone={timezone}
+        event={selected}
+        defaults={defaults}
+        writable={Boolean(capabilities?.write)}
+        onClose={() => setEditorOpen(false)}
+        onCommitted={() => { setEditorOpen(false); refresh(); }}
+        onConflict={refresh}
+      />
+    </div>
+  );
+}
