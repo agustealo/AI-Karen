@@ -53,7 +53,7 @@ Focused suites inside `ai-karen-api:latest` with the worktree mounted and real
 python -m pytest tests/core/calendar tests/api_routes/test_calendar_api_behavior.py \
   tests/integration/test_personal_calendar_live.py tests/core/planner \
   tests/core/runtime/test_planner_policy_authorization.py -q
-106 passed
+107 passed
 ```
 
 The live module covers, on real PostgreSQL: create/replay/receipt, changed

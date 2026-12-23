@@ -310,13 +310,22 @@ class CalendarEventRepository:
         }
         # All-day events are civil dates: inclusion is a date-range overlap in
         # the viewer's zone, never an instant conversion of the stored dates.
+        # An intraday window end still touches its final civil day; only an end
+        # exactly at local midnight makes that date exclusive.
+        local_end = (
+            "(CAST(:window_end AS timestamptz)"
+            " AT TIME ZONE CAST(:viewer_tz AS text))"
+        )
+        all_day_end_exclusive = (
+            f"(({local_end})::date + CASE WHEN ({local_end})::time > TIME '00:00:00'"
+            " THEN 1 ELSE 0 END)"
+        )
         overlap = (
             "((starts_at IS NOT NULL"
             " AND starts_at < CAST(:window_end AS timestamptz)"
             " AND ends_at > CAST(:window_start AS timestamptz))"
             " OR (starts_at IS NULL"
-            " AND start_date < ((CAST(:window_end AS timestamptz)"
-            " AT TIME ZONE CAST(:viewer_tz AS text))::date)"
+            f" AND start_date < {all_day_end_exclusive}"
             " AND end_date > ((CAST(:window_start AS timestamptz)"
             " AT TIME ZONE CAST(:viewer_tz AS text))::date)))"
         )

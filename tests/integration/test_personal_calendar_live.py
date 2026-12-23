@@ -260,6 +260,35 @@ async def test_all_day_event_visible_across_dateline_in_viewers_civil_day():
 
 
 @pytest.mark.asyncio
+async def test_all_day_event_visible_for_intraday_window_end():
+    """A window ending mid-day in the viewer zone still touches that civil day."""
+    repo = CalendarEventRepository()
+    event, _ = await repo.create(
+        tenant_id=TENANT_A, owner_id=OWNER_A,
+        payload=CalendarEventCreate(
+            idempotency_key=uuid4(), title="Conference day",
+            timezone="UTC",
+            start_date=date(2027, 3, 2), end_date=date(2027, 3, 3),
+        ),
+        correlation_id="it-intraday",
+    )
+    intraday, _, _ = await repo.list_owned(
+        tenant_id=TENANT_A, owner_id=OWNER_A,
+        window_start=datetime(2027, 3, 2, 9, 0, tzinfo=timezone.utc),
+        window_end=datetime(2027, 3, 2, 17, 0, tzinfo=timezone.utc),
+        viewer_timezone="UTC", include_cancelled=False, limit=10, cursor=None,
+    )
+    assert event.id in {item.id for item in intraday}
+    prior_day, _, _ = await repo.list_owned(
+        tenant_id=TENANT_A, owner_id=OWNER_A,
+        window_start=datetime(2027, 3, 1, 0, 0, tzinfo=timezone.utc),
+        window_end=datetime(2027, 3, 2, 0, 0, tzinfo=timezone.utc),
+        viewer_timezone="UTC", include_cancelled=False, limit=10, cursor=None,
+    )
+    assert event.id not in {item.id for item in prior_day}
+
+
+@pytest.mark.asyncio
 async def test_cursor_pagination_never_silently_truncates():
     repo = CalendarEventRepository()
     created = []

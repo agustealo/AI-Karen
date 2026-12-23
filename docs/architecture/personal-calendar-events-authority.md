@@ -56,9 +56,11 @@ Exactly one representation per row, enforced by a table CHECK constraint:
   IANA zone** (`timezone` query parameter): `start_date < to_date AND end_date > from_date`.
   They are never converted to absolute instants for membership, so a birthday
   saved on January 1 in `Pacific/Honolulu` still appears on January 1 viewed
-  from `Pacific/Kiritimati`. Ordering and cursors use the event's effective
-  start expressed in that same viewer zone. The event's stored IANA timezone
-  remains provenance and is never overwritten by the viewer's zone.
+  from `Pacific/Kiritimati`. An intraday window end still touches its final
+  civil day; only an end exactly at local midnight makes that date exclusive.
+  Ordering and cursors use the event's effective start expressed in that same
+  viewer zone. The event's stored IANA timezone remains provenance and is never
+  overwritten by the viewer's zone.
 - Timed events keep instant overlap (`starts_at < to AND ends_at > from`).
 - `ends_at > starts_at`; `end_date > start_date`; all timestamps tz-aware.
 
