@@ -108,6 +108,63 @@ def test_user_or_injected_context_claims_do_not_grant_external_access() -> None:
     assert _permitted(_context(roles=["admin"], permissions=["admin.providers:manage"])) is False
 
 
+def _published_plan(provider_id: str = "hermes_proxy") -> AuthorizedExecutionPlan:
+    return AuthorizedExecutionPlan(
+        execution_id="exec-a",
+        policy_decision_id="policy-a",
+        authorized_user_id="user-a",
+        authorized_tenant_id="tenant-a",
+        authorized_session_id="session-a",
+        provider_constraints={"provider": provider_id, "model": "deepseek/deepseek-v4.1-flash"},
+    )
+
+
+def _publish_provider(monkeypatch, *, enabled: bool = True, chat_enabled: bool = True) -> None:
+    from types import SimpleNamespace
+    from ai_karen_engine.config import llm_provider_config
+
+    provider = SimpleNamespace(
+        name="hermes_proxy", enabled=enabled, chat_enabled=chat_enabled,
+    )
+    monkeypatch.setattr(
+        llm_provider_config, "get_provider_config_manager",
+        lambda: SimpleNamespace(get_provider=lambda provider_id: provider if provider_id == "hermes_proxy" else None),
+    )
+
+
+def test_standard_user_with_published_provider_permission_may_use_shared_chat_provider(monkeypatch):
+    _publish_provider(monkeypatch)
+    context = _context(principal_permissions=["chat:external_provider:use"])
+    assert _permitted(context, plan=_published_plan()) is True
+
+
+def test_standard_user_permission_without_a_published_provider_stays_denied(monkeypatch):
+    _publish_provider(monkeypatch, enabled=False)
+    context = _context(principal_permissions=["chat:external_provider:use"])
+    assert _permitted(context, plan=_published_plan()) is False
+    _publish_provider(monkeypatch, chat_enabled=False)
+    assert _permitted(context, plan=_published_plan()) is False
+
+
+def test_standard_user_uses_only_published_providers(monkeypatch):
+    _publish_provider(monkeypatch)
+    assert _permitted(_context(), plan=_published_plan()) is True
+    _publish_provider(monkeypatch, enabled=False)
+    assert _permitted(_context(), plan=_published_plan()) is False
+
+
+def test_role_without_the_provider_permission_stays_denied(monkeypatch):
+    _publish_provider(monkeypatch)
+    context = _context(principal_roles=["readonly"])
+    assert _permitted(context, plan=_published_plan()) is False
+
+
+def test_standard_user_permission_requires_a_bound_provider_constraint(monkeypatch):
+    _publish_provider(monkeypatch)
+    context = _context(principal_permissions=["chat:external_provider:use"])
+    assert _permitted(context) is False
+
+
 def test_authentication_and_scope_must_match_live_principal() -> None:
     principal = _context(principal_roles=["admin"])
     assert _permitted(_context(principal_roles=["admin"], active=False)) is False

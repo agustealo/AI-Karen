@@ -43,6 +43,9 @@ class Permission(str, Enum):
     BROWSER = "browser"
     COMMAND = "command"
     MCP = "mcp"
+    # Use an administrator-published shared chat provider. This does not
+    # enable a provider, certify health, or grant provider management.
+    CHAT_EXTERNAL_PROVIDER = "chat:external_provider:use"
 
     # Training and experimentation
     TRAINING_READ = "training:read"
@@ -295,6 +298,7 @@ def _default_role_entries() -> Dict[str, Dict[str, Any]]:
                 Permission.TIMER_WRITE.value,
                 Permission.MEMORY_READ.value,
                 Permission.MEMORY_WRITE.value,
+                Permission.CHAT_EXTERNAL_PROVIDER.value,
             ],
         },
         Role.READONLY.value: {

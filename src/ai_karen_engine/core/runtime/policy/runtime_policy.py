@@ -503,8 +503,30 @@ class RuntimePolicyEnforcer:
             return False
         from ai_karen_engine.auth.rbac_middleware import Permission, get_rbac_manager
 
-        return get_rbac_manager().has_permission(
-            principal, Permission.ADMIN_PROVIDERS_MANAGE,
+        rbac = get_rbac_manager()
+        if rbac.has_permission(principal, Permission.ADMIN_PROVIDERS_MANAGE):
+            return True
+        if not rbac.has_permission(principal, Permission.CHAT_EXTERNAL_PROVIDER):
+            return False
+        # A standard user may use only a shared provider the administrator has
+        # enabled and published for chat. The provider registry stays the
+        # authority; this permission grants no management or health authority.
+        constraints = plan.provider_constraints if isinstance(plan.provider_constraints, dict) else {}
+        provider_id = str(constraints.get("provider") or "").strip()
+        if not provider_id:
+            return False
+        try:
+            from ai_karen_engine.config.llm_provider_config import (
+                get_provider_config_manager,
+            )
+
+            provider = get_provider_config_manager().get_provider(provider_id)
+        except Exception:
+            return False
+        return bool(
+            provider is not None
+            and provider.enabled is True
+            and provider.chat_enabled is True
         )
 
     async def probe_optional_verification(

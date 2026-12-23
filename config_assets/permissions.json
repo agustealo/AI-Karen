@@ -83,6 +83,7 @@
         "channel.consent",
         "channel.link",
         "chat:use",
+        "chat:external_provider:use",
         "data:read_own",
         "artifact:create_own",
         "response_feedback:write_own",
