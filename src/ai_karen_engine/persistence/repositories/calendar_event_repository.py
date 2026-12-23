@@ -10,9 +10,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-from datetime import date, datetime, timezone as dt_timezone
+from datetime import date, datetime, time, timedelta, timezone as dt_timezone
 from typing import Any
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
 
@@ -21,8 +22,21 @@ from ai_karen_engine.core.calendar.contracts import (
     CalendarEventCancel,
     CalendarEventCreate,
     CalendarEventUpdate,
+    OccurrenceCancel,
+    OccurrenceOverride,
     PersistedCalendarEventReceipt,
+    PersistedCalendarOccurrenceReceipt,
+    SeriesSplit,
     apply_event_patch,
+)
+from ai_karen_engine.core.calendar.recurrence import (
+    ExpansionLimitError,
+    RecurrenceError,
+    expand_series,
+    occurrence_id,
+    occurrence_key as build_occurrence_key,
+    series_occurrence_index,
+    split_rules,
 )
 from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
 
@@ -36,7 +50,8 @@ class CalendarNotFoundError(LookupError):
 
 
 _COLUMNS = """id, tenant_id, owner_id, title, description, location, status,
-starts_at, ends_at, start_date, end_date, timezone, revision, created_at, updated_at"""
+starts_at, ends_at, start_date, end_date, timezone, recurrence_rule,
+revision, created_at, updated_at"""
 
 _EFFECTIVE_START = (
     "COALESCE(starts_at, (start_date::timestamp"
@@ -144,16 +159,17 @@ class CalendarEventRepository:
                 INSERT INTO public.personal_calendar_events
                 (id, tenant_id, owner_id, title, description, location, status,
                  starts_at, ends_at, start_date, end_date, timezone,
-                 revision, created_at, updated_at)
+                 recurrence_rule, revision, created_at, updated_at)
                 VALUES (:id, :tenant, :owner, :title, :description, :location,
                         'scheduled', :starts_at, :ends_at, :start_date, :end_date,
-                        :timezone, 1, :created, :updated)
+                        :timezone, :recurrence_rule, 1, :created, :updated)
             """), {
                 "id": event_id, "tenant": tenant_id, "owner": owner_id,
                 "title": payload.title, "description": payload.description,
                 "location": payload.location, "starts_at": payload.starts_at,
                 "ends_at": payload.ends_at, "start_date": payload.start_date,
                 "end_date": payload.end_date, "timezone": payload.timezone,
+                "recurrence_rule": payload.recurrence_rule,
                 "created": now, "updated": now,
             })
             event = CalendarEvent(
@@ -162,8 +178,8 @@ class CalendarEventRepository:
                 location=payload.location, status="scheduled",
                 starts_at=payload.starts_at, ends_at=payload.ends_at,
                 start_date=payload.start_date, end_date=payload.end_date,
-                timezone=payload.timezone, revision=1,
-                created_at=now, updated_at=now,
+                timezone=payload.timezone, recurrence_rule=payload.recurrence_rule,
+                revision=1, created_at=now, updated_at=now,
             )
             receipt = PersistedCalendarEventReceipt(
                 event_id=event_id, tenant_id=tenant_id, revision=1,
@@ -329,35 +345,620 @@ class CalendarEventRepository:
             " AND end_date > ((CAST(:window_start AS timestamptz)"
             " AT TIME ZONE CAST(:viewer_tz AS text))::date)))"
         )
-        cursor_predicate = ""
-        if cursor is not None:
-            cursor_start, cursor_id = decode_cursor(cursor)
-            params.update(cursor_start=cursor_start, cursor_id=cursor_id)
-            cursor_predicate = (
-                f" AND ({_EFFECTIVE_START} > CAST(:cursor_start AS timestamptz)"
-                f" OR ({_EFFECTIVE_START} = CAST(:cursor_start AS timestamptz)"
-                " AND id > CAST(:cursor_id AS uuid)))"
-            )
+        zone = ZoneInfo(viewer_timezone)
         async with async_transaction_scope(str(tenant_id)) as session:
-            rows = (await session.execute(text(f"""
-                SELECT {_COLUMNS}, {_EFFECTIVE_START} AS effective_start
-                FROM public.personal_calendar_events
+            single_rows = (await session.execute(text(f"""
+                SELECT {_COLUMNS} FROM public.personal_calendar_events
                 WHERE tenant_id = :tenant AND owner_id = :owner
                   AND (CAST(:include_cancelled AS boolean) OR status = 'scheduled')
-                  AND {overlap}{cursor_predicate}
-                ORDER BY {_EFFECTIVE_START} ASC, id ASC
-                LIMIT :limit_plus_one
-            """), {**params, "limit_plus_one": limit + 1})).mappings().all()
-        events = [_event_from_row(row) for row in rows]
-        has_more = len(events) > limit
-        if has_more:
-            events = events[:limit]
+                  AND recurrence_rule IS NULL AND {overlap}
+            """), params)).mappings().all()
+            series_rows = (await session.execute(text(f"""
+                SELECT {_COLUMNS} FROM public.personal_calendar_events
+                WHERE tenant_id = :tenant AND owner_id = :owner
+                  AND status = 'scheduled' AND recurrence_rule IS NOT NULL
+            """), params)).mappings().all()
+            series = [_event_from_row(row) for row in series_rows]
+            exception_map: dict[tuple[UUID, str], Any] = {}
+            if series:
+                exception_rows = (await session.execute(text("""
+                    SELECT series_id, occurrence_key, action, override_snapshot
+                    FROM public.personal_calendar_event_exceptions
+                    WHERE tenant_id = :tenant AND owner_id = :owner
+                """), params)).mappings().all()
+                exception_map = {
+                    (UUID(str(row["series_id"])), row["occurrence_key"]): row
+                    for row in exception_rows
+                }
+        items: list[tuple[datetime, CalendarEvent]] = []
+        for row in single_rows:
+            event = _event_from_row(row)
+            items.append((self._effective_start(event, zone), event))
+        for series_event in series:
+            occurrences = expand_series(
+                series_id=series_event.id,
+                rule=series_event.recurrence_rule or "",
+                starts_at=series_event.starts_at, ends_at=series_event.ends_at,
+                start_date=series_event.start_date, end_date=series_event.end_date,
+                timezone_name=series_event.timezone,
+                window_start=window_start, window_end=window_end,
+                viewer_timezone=viewer_timezone,
+                include_cancelled=include_cancelled,
+            )
+            for occurrence in occurrences:
+                key = occurrence["occurrence_key"]
+                exception = exception_map.get((series_event.id, key))
+                cancelled = exception is not None and exception["action"] == "cancelled"
+                if cancelled and not include_cancelled:
+                    continue
+                data = series_event.model_dump()
+                if series_event.starts_at is not None:
+                    data.update(
+                        starts_at=occurrence["starts_at"], ends_at=occurrence["ends_at"],
+                        start_date=None, end_date=None,
+                    )
+                else:
+                    data.update(
+                        start_date=occurrence["start_date"], end_date=occurrence["end_date"],
+                        starts_at=None, ends_at=None,
+                    )
+                if exception is not None and exception["action"] == "overridden":
+                    snapshot = exception["override_snapshot"] or {}
+                    for field in (
+                        "title", "description", "location",
+                        "starts_at", "ends_at", "start_date", "end_date",
+                    ):
+                        if field in snapshot:
+                            data[field] = snapshot[field]
+                    data["occurrence_override"] = True
+                data.update(
+                    id=occurrence_id(series_event.id, key),
+                    series_id=series_event.id,
+                    occurrence_key=key,
+                    status="cancelled" if cancelled else "scheduled",
+                    occurrence_override=bool(
+                        exception is not None and exception["action"] == "overridden"
+                    ),
+                )
+                projection = CalendarEvent.model_validate(data)
+                items.append((self._effective_start(projection, zone), projection))
+        items.sort(key=lambda pair: (pair[0], str(pair[1].id)))
+        if cursor is not None:
+            cursor_start, cursor_id = decode_cursor(cursor)
+            items = [
+                pair for pair in items
+                if pair[0] > cursor_start
+                or (pair[0] == cursor_start and str(pair[1].id) > str(cursor_id))
+            ]
+        page = items[: limit + 1]
+        has_more = len(page) > limit
+        events = [event for _, event in page[:limit]]
         next_cursor = None
         if has_more and events:
-            # Use PostgreSQL's own effective-start value for the cursor so an
-            # ambiguous local midnight sorts exactly as the next page filters.
-            next_cursor = encode_cursor(rows[limit - 1]["effective_start"], events[-1].id)
+            next_cursor = encode_cursor(page[limit - 1][0], events[-1].id)
         return events, next_cursor, has_more
+
+    @staticmethod
+    def _effective_start(event: CalendarEvent, zone: ZoneInfo) -> datetime:
+        if event.starts_at is not None:
+            return event.starts_at
+        assert event.start_date is not None
+        return datetime.combine(event.start_date, time.min, tzinfo=zone)
+
+    async def list_occurrences(
+        self, *, tenant_id: UUID, owner_id: UUID, series_id: UUID,
+        window_start: datetime, window_end: datetime,
+        viewer_timezone: str, include_cancelled: bool = False,
+    ) -> list[CalendarEvent]:
+        async with async_transaction_scope(str(tenant_id)) as session:
+            current = await self._fetch(session, tenant_id, owner_id, series_id)
+            if current is None:
+                raise CalendarNotFoundError("Calendar event not found")
+            if not current.recurrence_rule:
+                zone = ZoneInfo(viewer_timezone)
+                effective = self._effective_start(current, zone)
+                return [current] if window_start <= effective < window_end else []
+            exception_rows = (await session.execute(text("""
+                SELECT occurrence_key, action, override_snapshot
+                FROM public.personal_calendar_event_exceptions
+                WHERE tenant_id = :tenant AND owner_id = :owner
+                  AND series_id = :series
+            """), {
+                "tenant": tenant_id, "owner": owner_id, "series": series_id,
+            })).mappings().all()
+            exception_map = {row["occurrence_key"]: row for row in exception_rows}
+        occurrences = expand_series(
+            series_id=current.id, rule=current.recurrence_rule,
+            starts_at=current.starts_at, ends_at=current.ends_at,
+            start_date=current.start_date, end_date=current.end_date,
+            timezone_name=current.timezone,
+            window_start=window_start, window_end=window_end,
+            viewer_timezone=viewer_timezone, include_cancelled=include_cancelled,
+        )
+        result: list[CalendarEvent] = []
+        for occurrence in occurrences:
+            key = occurrence["occurrence_key"]
+            exception = exception_map.get(key)
+            cancelled = exception is not None and exception["action"] == "cancelled"
+            if cancelled and not include_cancelled:
+                continue
+            data = current.model_dump()
+            if current.starts_at is not None:
+                data.update(
+                    starts_at=occurrence["starts_at"], ends_at=occurrence["ends_at"],
+                    start_date=None, end_date=None,
+                )
+            else:
+                data.update(
+                    start_date=occurrence["start_date"], end_date=occurrence["end_date"],
+                    starts_at=None, ends_at=None,
+                )
+            if exception is not None and exception["action"] == "overridden":
+                snapshot = exception["override_snapshot"] or {}
+                for field in (
+                    "title", "description", "location",
+                    "starts_at", "ends_at", "start_date", "end_date",
+                ):
+                    if field in snapshot:
+                        data[field] = snapshot[field]
+            data.update(
+                id=occurrence_id(current.id, key),
+                series_id=current.id, occurrence_key=key,
+                status="cancelled" if cancelled else "scheduled",
+                occurrence_override=bool(
+                    exception is not None and exception["action"] == "overridden"
+                ),
+            )
+            result.append(CalendarEvent.model_validate(data))
+        return result
+
+    async def cancel_occurrence(
+        self, *, tenant_id: UUID, owner_id: UUID, series_id: UUID,
+        occurrence_key: str, payload: OccurrenceCancel, correlation_id: str,
+    ) -> tuple[CalendarEvent, PersistedCalendarOccurrenceReceipt]:
+        self._require_correlation(correlation_id)
+        fingerprint = _fingerprint(
+            "occurrence_cancel", series_id, payload.expected_series_revision,
+            {"occurrence_key": occurrence_key},
+        )
+        now = datetime.now(dt_timezone.utc)
+        async with async_transaction_scope(str(tenant_id)) as session:
+            await self._lock_series(session, series_id)
+            replay = await self._read_occurrence_receipt(
+                session, tenant_id, owner_id, payload.idempotency_key,
+                fingerprint=fingerprint, operation="cancel", series_id=series_id,
+            )
+            if replay is not None:
+                occurrence, receipt = replay
+                return CalendarEvent.model_validate(occurrence), receipt
+            current = await self._fetch_for_update(session, tenant_id, owner_id, series_id)
+            if current is None:
+                raise CalendarNotFoundError("Calendar event not found")
+            if current.status != "scheduled":
+                raise CalendarConflictError("Cancelled calendar events are immutable")
+            if current.revision != payload.expected_series_revision:
+                raise CalendarConflictError("Calendar revision conflict: stale expected revision")
+            if not current.recurrence_rule:
+                raise ValueError("Calendar event is not a recurring series")
+            series_occurrence_index(
+                current.recurrence_rule,
+                starts_at=current.starts_at, start_date=current.start_date,
+                timezone_name=current.timezone, key=occurrence_key,
+            )
+            await self._upsert_exception(
+                session, tenant_id, owner_id, series_id, occurrence_key,
+                action="cancelled", snapshot=None, now=now,
+            )
+            updated = await self._bump_series(
+                session, tenant_id, owner_id, series_id,
+                expected=payload.expected_series_revision, now=now,
+            )
+            projection = self._occurrence_projection(
+                updated, occurrence_key, cancelled=True, revision=updated.revision,
+            )
+            receipt = PersistedCalendarOccurrenceReceipt(
+                series_id=series_id, occurrence_key=occurrence_key,
+                operation="cancel", revision=updated.revision,
+                idempotency_key=payload.idempotency_key, persisted_at=now,
+                correlation_id=correlation_id,
+            )
+            await self._write_occurrence_receipt(
+                session, tenant_id, owner_id, payload.idempotency_key,
+                "cancel", fingerprint, series_id, occurrence_key,
+                json.dumps(projection.model_dump(mode="json")), updated.revision,
+                correlation_id, now,
+            )
+        return projection, receipt
+
+    async def override_occurrence(
+        self, *, tenant_id: UUID, owner_id: UUID, series_id: UUID,
+        occurrence_key: str, payload: OccurrenceOverride, correlation_id: str,
+    ) -> tuple[CalendarEvent, PersistedCalendarOccurrenceReceipt]:
+        self._require_correlation(correlation_id)
+        provided = payload.model_dump(
+            exclude_unset=True,
+            exclude={"idempotency_key", "expected_series_revision"},
+        )
+        if not provided:
+            raise ValueError("At least one occurrence field must change")
+        fingerprint = _fingerprint(
+            "occurrence_override", series_id, payload.expected_series_revision,
+            {"occurrence_key": occurrence_key, **provided},
+        )
+        now = datetime.now(dt_timezone.utc)
+        async with async_transaction_scope(str(tenant_id)) as session:
+            await self._lock_series(session, series_id)
+            replay = await self._read_occurrence_receipt(
+                session, tenant_id, owner_id, payload.idempotency_key,
+                fingerprint=fingerprint, operation="override", series_id=series_id,
+            )
+            if replay is not None:
+                occurrence, receipt = replay
+                return CalendarEvent.model_validate(occurrence), receipt
+            current = await self._fetch_for_update(session, tenant_id, owner_id, series_id)
+            if current is None:
+                raise CalendarNotFoundError("Calendar event not found")
+            if current.status != "scheduled":
+                raise CalendarConflictError("Cancelled calendar events are immutable")
+            if current.revision != payload.expected_series_revision:
+                raise CalendarConflictError("Calendar revision conflict: stale expected revision")
+            if not current.recurrence_rule:
+                raise ValueError("Calendar event is not a recurring series")
+            series_occurrence_index(
+                current.recurrence_rule,
+                starts_at=current.starts_at, start_date=current.start_date,
+                timezone_name=current.timezone, key=occurrence_key,
+            )
+            base = self._occurrence_projection(
+                current, occurrence_key, revision=current.revision + 1,
+            )
+            data = base.model_dump()
+            for field, value in provided.items():
+                data[field] = value
+            data.update(
+                id=occurrence_id(series_id, occurrence_key), series_id=series_id,
+                occurrence_key=occurrence_key, occurrence_override=True,
+                status="scheduled",
+            )
+            candidate = CalendarEvent.model_validate(data)
+            snapshot = {
+                "title": candidate.title,
+                "description": candidate.description,
+                "location": candidate.location,
+                "starts_at": candidate.starts_at,
+                "ends_at": candidate.ends_at,
+                "start_date": candidate.start_date,
+                "end_date": candidate.end_date,
+            }
+            await self._upsert_exception(
+                session, tenant_id, owner_id, series_id, occurrence_key,
+                action="overridden",
+                snapshot=json.dumps(_canonical(snapshot)), now=now,
+            )
+            updated = await self._bump_series(
+                session, tenant_id, owner_id, series_id,
+                expected=payload.expected_series_revision, now=now,
+            )
+            projection = self._occurrence_projection(
+                updated, occurrence_key, snapshot=snapshot,
+                revision=updated.revision,
+            )
+            receipt = PersistedCalendarOccurrenceReceipt(
+                series_id=series_id, occurrence_key=occurrence_key,
+                operation="override", revision=updated.revision,
+                idempotency_key=payload.idempotency_key, persisted_at=now,
+                correlation_id=correlation_id,
+            )
+            await self._write_occurrence_receipt(
+                session, tenant_id, owner_id, payload.idempotency_key,
+                "override", fingerprint, series_id, occurrence_key,
+                json.dumps(projection.model_dump(mode="json")), updated.revision,
+                correlation_id, now,
+            )
+        return projection, receipt
+
+    async def split_series(
+        self, *, tenant_id: UUID, owner_id: UUID, series_id: UUID,
+        payload: SeriesSplit, correlation_id: str,
+    ) -> tuple[CalendarEvent, CalendarEvent, PersistedCalendarOccurrenceReceipt]:
+        self._require_correlation(correlation_id)
+        key = payload.occurrence_key
+        fingerprint = _fingerprint(
+            "split", series_id, payload.expected_revision, {"key": key},
+        )
+        now = datetime.now(dt_timezone.utc)
+        async with async_transaction_scope(str(tenant_id)) as session:
+            await self._lock_series(session, series_id)
+            replay = await self._read_occurrence_receipt(
+                session, tenant_id, owner_id, payload.idempotency_key,
+                fingerprint=fingerprint, operation="split", series_id=series_id,
+            )
+            if replay is not None:
+                snapshot, receipt = replay
+                return (
+                    CalendarEvent.model_validate(snapshot["original"]),
+                    CalendarEvent.model_validate(snapshot["new"]),
+                    receipt,
+                )
+            current = await self._fetch_for_update(session, tenant_id, owner_id, series_id)
+            if current is None:
+                raise CalendarNotFoundError("Calendar event not found")
+            if current.status != "scheduled":
+                raise CalendarConflictError("Cancelled calendar events are immutable")
+            if current.revision != payload.expected_revision:
+                raise CalendarConflictError("Calendar revision conflict: stale expected revision")
+            if not current.recurrence_rule:
+                raise ValueError("Calendar event is not a recurring series")
+            index = series_occurrence_index(
+                current.recurrence_rule,
+                starts_at=current.starts_at, start_date=current.start_date,
+                timezone_name=current.timezone, key=key,
+            )
+            all_day = current.starts_at is None
+            occurrence_start = (
+                date.fromisoformat(key) if all_day
+                else self._parse_instant(key)
+            )
+            original_rule, continuation_rule = split_rules(
+                current.recurrence_rule, occurrence_start=occurrence_start,
+                occurrence_index=index, all_day=all_day,
+            )
+            updated = await self._update_rule(
+                session, tenant_id, owner_id, series_id,
+                expected=payload.expected_revision, rule=original_rule, now=now,
+            )
+            new_id = uuid4()
+            changes = payload.model_dump(
+                exclude_unset=True,
+                exclude={"idempotency_key", "expected_revision", "occurrence_key"},
+            )
+            if all_day:
+                days = (current.end_date - current.start_date).days
+                new_start_date = occurrence_start
+                new_end_date = occurrence_start + timedelta(days=days)
+                new_starts_at = None
+                new_ends_at = None
+            else:
+                duration = current.ends_at - current.starts_at
+                new_starts_at = occurrence_start
+                new_ends_at = occurrence_start + duration
+                new_start_date = None
+                new_end_date = None
+            await session.execute(text("""
+                INSERT INTO public.personal_calendar_events
+                (id, tenant_id, owner_id, title, description, location, status,
+                 starts_at, ends_at, start_date, end_date, timezone,
+                 recurrence_rule, revision, created_at, updated_at)
+                VALUES (:id, :tenant, :owner, :title, :description, :location,
+                        'scheduled', :starts_at, :ends_at, :start_date, :end_date,
+                        :timezone, :rule, 1, :created, :updated)
+            """), {
+                "id": new_id, "tenant": tenant_id, "owner": owner_id,
+                "title": changes.get("title", current.title),
+                "description": changes.get("description", current.description),
+                "location": changes.get("location", current.location),
+                "starts_at": new_starts_at, "ends_at": new_ends_at,
+                "start_date": new_start_date, "end_date": new_end_date,
+                "timezone": current.timezone, "rule": continuation_rule,
+                "created": now, "updated": now,
+            })
+            await session.execute(text("""
+                UPDATE public.personal_calendar_event_exceptions
+                SET series_id = :new, updated_at = :updated
+                WHERE tenant_id = :tenant AND owner_id = :owner
+                  AND series_id = :old AND occurrence_key >= :key
+            """), {
+                "new": new_id, "tenant": tenant_id, "owner": owner_id,
+                "old": series_id, "key": key, "updated": now,
+            })
+            new_event = CalendarEvent(
+                id=new_id, tenant_id=tenant_id, owner_id=owner_id,
+                title=changes.get("title", current.title),
+                description=changes.get("description", current.description),
+                location=changes.get("location", current.location),
+                status="scheduled", starts_at=new_starts_at, ends_at=new_ends_at,
+                start_date=new_start_date, end_date=new_end_date,
+                timezone=current.timezone, recurrence_rule=continuation_rule,
+                revision=1, created_at=now, updated_at=now,
+            )
+            receipt = PersistedCalendarOccurrenceReceipt(
+                series_id=series_id, occurrence_key=key,
+                operation="split", revision=updated.revision,
+                idempotency_key=payload.idempotency_key, persisted_at=now,
+                correlation_id=correlation_id,
+            )
+            await self._write_occurrence_receipt(
+                session, tenant_id, owner_id, payload.idempotency_key,
+                "split", fingerprint, series_id, key,
+                json.dumps({
+                    "original": updated.model_dump(mode="json"),
+                    "new": new_event.model_dump(mode="json"),
+                }), updated.revision,
+                correlation_id, now,
+            )
+        return updated, new_event, receipt
+
+    def _occurrence_projection(
+        self, series: CalendarEvent, key: str, *,
+        cancelled: bool = False, snapshot: dict | None = None,
+        revision: int | None = None,
+    ) -> CalendarEvent:
+        data = series.model_dump()
+        if series.starts_at is None:
+            assert series.start_date is not None and series.end_date is not None
+            occ_start = date.fromisoformat(key)
+            duration = (series.end_date - series.start_date).days
+            data.update(
+                start_date=occ_start, end_date=occ_start + timedelta(days=duration),
+                starts_at=None, ends_at=None,
+            )
+        else:
+            assert series.ends_at is not None
+            occ_start = self._parse_instant(key)
+            duration = series.ends_at - series.starts_at
+            data.update(
+                starts_at=occ_start, ends_at=occ_start + duration,
+                start_date=None, end_date=None,
+            )
+        if snapshot:
+            for field in (
+                "title", "description", "location",
+                "starts_at", "ends_at", "start_date", "end_date",
+            ):
+                if field in snapshot:
+                    data[field] = snapshot[field]
+        data.update(
+            id=occurrence_id(series.id, key), series_id=series.id,
+            occurrence_key=key, status="cancelled" if cancelled else "scheduled",
+            occurrence_override=bool(snapshot),
+            revision=revision if revision is not None else series.revision,
+        )
+        return CalendarEvent.model_validate(data)
+
+    @staticmethod
+    def _parse_instant(key: str) -> datetime:
+        try:
+            return datetime.strptime(key, "%Y%m%dT%H%M%SZ").replace(
+                tzinfo=dt_timezone.utc,
+            )
+        except ValueError as exc:
+            raise RecurrenceError("Invalid occurrence key") from exc
+
+    @staticmethod
+    async def _lock_series(session: Any, series_id: UUID) -> None:
+        await session.execute(text("""
+            SELECT pg_advisory_xact_lock(hashtextextended(:scope, 0))
+        """), {"scope": f"calendar-series:{series_id}"})
+
+    @staticmethod
+    async def _fetch_for_update(session: Any, tenant_id: UUID, owner_id: UUID,
+                                series_id: UUID) -> CalendarEvent | None:
+        row = (await session.execute(text(f"""
+            SELECT {_COLUMNS} FROM public.personal_calendar_events
+            WHERE id = :id AND tenant_id = :tenant AND owner_id = :owner
+            FOR UPDATE
+        """), {
+            "id": series_id, "tenant": tenant_id, "owner": owner_id,
+        })).mappings().first()
+        return _event_from_row(row) if row is not None else None
+
+    @staticmethod
+    async def _upsert_exception(
+        session: Any, tenant_id: UUID, owner_id: UUID, series_id: UUID,
+        occurrence_key: str, *, action: str, snapshot: str | None,
+        now: datetime,
+    ) -> None:
+        await session.execute(text("""
+            INSERT INTO public.personal_calendar_event_exceptions
+            (id, tenant_id, owner_id, series_id, occurrence_key, action,
+             override_snapshot, revision, created_at, updated_at)
+            VALUES (:id, :tenant, :owner, :series, :key, :action,
+                    CAST(:snapshot AS jsonb), 1, :now, :now)
+            ON CONFLICT (series_id, occurrence_key) DO UPDATE
+            SET action = EXCLUDED.action,
+                override_snapshot = EXCLUDED.override_snapshot,
+                revision = personal_calendar_event_exceptions.revision + 1,
+                updated_at = EXCLUDED.updated_at
+        """), {
+            "id": uuid4(), "tenant": tenant_id, "owner": owner_id,
+            "series": series_id, "key": occurrence_key, "action": action,
+            "snapshot": snapshot, "now": now,
+        })
+
+    @staticmethod
+    async def _bump_series(
+        session: Any, tenant_id: UUID, owner_id: UUID, series_id: UUID,
+        *, expected: int, now: datetime,
+    ) -> CalendarEvent:
+        row = (await session.execute(text(f"""
+            UPDATE public.personal_calendar_events
+            SET revision = revision + 1, updated_at = :updated
+            WHERE id = :id AND tenant_id = :tenant AND owner_id = :owner
+              AND revision = :expected AND status = 'scheduled'
+            RETURNING {_COLUMNS}
+        """), {
+            "id": series_id, "tenant": tenant_id, "owner": owner_id,
+            "expected": expected, "updated": now,
+        })).mappings().first()
+        if row is None:
+            raise CalendarConflictError("Calendar revision conflict; reload and retry")
+        return _event_from_row(row)
+
+    @staticmethod
+    async def _update_rule(
+        session: Any, tenant_id: UUID, owner_id: UUID, series_id: UUID,
+        *, expected: int, rule: str, now: datetime,
+    ) -> CalendarEvent:
+        row = (await session.execute(text(f"""
+            UPDATE public.personal_calendar_events
+            SET recurrence_rule = :rule, revision = revision + 1, updated_at = :updated
+            WHERE id = :id AND tenant_id = :tenant AND owner_id = :owner
+              AND revision = :expected AND status = 'scheduled'
+            RETURNING {_COLUMNS}
+        """), {
+            "id": series_id, "tenant": tenant_id, "owner": owner_id,
+            "expected": expected, "rule": rule, "updated": now,
+        })).mappings().first()
+        if row is None:
+            raise CalendarConflictError("Calendar revision conflict; reload and retry")
+        return _event_from_row(row)
+
+    @staticmethod
+    async def _read_occurrence_receipt(
+        session: Any, tenant_id: UUID, owner_id: UUID, idempotency_key: UUID,
+        *, fingerprint: str, operation: str, series_id: UUID,
+    ) -> tuple[Any, PersistedCalendarOccurrenceReceipt] | None:
+        row = (await session.execute(text("""
+            SELECT series_id, occurrence_key, operation, request_fingerprint,
+                   result_snapshot, revision, idempotency_key, persisted_at,
+                   correlation_id
+            FROM public.personal_calendar_exception_receipts
+            WHERE tenant_id = :tenant AND owner_id = :owner
+              AND idempotency_key = :key
+        """), {
+            "tenant": tenant_id, "owner": owner_id, "key": idempotency_key,
+        })).mappings().first()
+        if row is None:
+            return None
+        if row["request_fingerprint"] != fingerprint or row["operation"] != operation:
+            raise CalendarConflictError(
+                "Idempotency key reused with a different occurrence mutation"
+            )
+        if UUID(str(row["series_id"])) != series_id:
+            raise CalendarConflictError(
+                "Idempotency key reused for a different calendar series"
+            )
+        receipt = PersistedCalendarOccurrenceReceipt(
+            series_id=UUID(str(row["series_id"])),
+            occurrence_key=row["occurrence_key"],
+            operation=row["operation"], revision=int(row["revision"]),
+            idempotency_key=UUID(str(row["idempotency_key"])),
+            persisted_at=row["persisted_at"], correlation_id=row["correlation_id"],
+        )
+        return row["result_snapshot"], receipt
+
+    @staticmethod
+    async def _write_occurrence_receipt(
+        session: Any, tenant_id: UUID, owner_id: UUID, idempotency_key: UUID,
+        operation: str, fingerprint: str, series_id: UUID,
+        occurrence_key: str, snapshot: str, revision: int,
+        correlation_id: str, persisted_at: datetime,
+    ) -> None:
+        await session.execute(text("""
+            INSERT INTO public.personal_calendar_exception_receipts
+            (tenant_id, owner_id, idempotency_key, operation, request_fingerprint,
+             series_id, occurrence_key, result_snapshot, revision,
+             correlation_id, persisted_at)
+            VALUES (:tenant, :owner, :key, :operation, :fingerprint, :series,
+                    :occurrence, CAST(:snapshot AS jsonb), :revision,
+                    :correlation, :persisted_at)
+        """), {
+            "tenant": tenant_id, "owner": owner_id, "key": idempotency_key,
+            "operation": operation, "fingerprint": fingerprint,
+            "series": series_id, "occurrence": occurrence_key,
+            "snapshot": snapshot, "revision": revision,
+            "correlation": correlation_id, "persisted_at": persisted_at,
+        })
 
     @staticmethod
     def _require_correlation(correlation_id: str) -> None:

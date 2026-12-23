@@ -14,6 +14,12 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ai_karen_engine.core.calendar.recurrence import (
+    RecurrenceError,
+    normalize_rule,
+    validate_rule,
+)
+
 
 def _require_nonblank(value: str) -> str:
     if not value or not value.strip():
@@ -78,6 +84,10 @@ class CalendarEvent(BaseModel):
     start_date: date | None = None
     end_date: date | None = None
     timezone: str = Field(min_length=1, max_length=128)
+    recurrence_rule: str | None = Field(default=None, max_length=1024)
+    series_id: UUID | None = None
+    occurrence_key: str | None = Field(default=None, max_length=64)
+    occurrence_override: bool = False
     revision: int = Field(ge=1)
     created_at: datetime
     updated_at: datetime
@@ -86,6 +96,16 @@ class CalendarEvent(BaseModel):
     @classmethod
     def _title_must_be_nonblank(cls, value: str) -> str:
         return _require_nonblank(value)
+
+    @field_validator("recurrence_rule")
+    @classmethod
+    def _canonical_rule(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            return normalize_rule(value)
+        except RecurrenceError as exc:
+            raise ValueError(str(exc)) from exc
 
     @model_validator(mode="after")
     def validate_record(self) -> "CalendarEvent":
@@ -98,6 +118,13 @@ class CalendarEvent(BaseModel):
         _require_aware(self.updated_at, "updated_at")
         if self.updated_at < self.created_at:
             raise ValueError("updated_at precedes created_at")
+        try:
+            validate_rule(
+                self.recurrence_rule, starts_at=self.starts_at,
+                start_date=self.start_date, timezone_name=self.timezone,
+            )
+        except RecurrenceError as exc:
+            raise ValueError(str(exc)) from exc
         return self
 
 
@@ -109,6 +136,7 @@ class CalendarEventCreate(BaseModel):
     description: str = Field(default="", max_length=10_000)
     location: str = Field(default="", max_length=512)
     timezone: str = Field(min_length=1, max_length=128)
+    recurrence_rule: str | None = Field(default=None, max_length=1024)
     starts_at: datetime | None = None
     ends_at: datetime | None = None
     start_date: date | None = None
@@ -119,6 +147,16 @@ class CalendarEventCreate(BaseModel):
     def _title_must_be_nonblank(cls, value: str) -> str:
         return _require_nonblank(value)
 
+    @field_validator("recurrence_rule")
+    @classmethod
+    def _canonical_rule(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            return normalize_rule(value)
+        except RecurrenceError as exc:
+            raise ValueError(str(exc)) from exc
+
     @model_validator(mode="after")
     def validate_create(self) -> "CalendarEventCreate":
         _validate_temporal(
@@ -126,6 +164,13 @@ class CalendarEventCreate(BaseModel):
             start_date=self.start_date, end_date=self.end_date,
             timezone=self.timezone,
         )
+        try:
+            validate_rule(
+                self.recurrence_rule, starts_at=self.starts_at,
+                start_date=self.start_date, timezone_name=self.timezone,
+            )
+        except RecurrenceError as exc:
+            raise ValueError(str(exc)) from exc
         return self
 
 
@@ -140,6 +185,7 @@ class CalendarEventUpdate(BaseModel):
     description: str | None = Field(default=None, max_length=10_000)
     location: str | None = Field(default=None, max_length=512)
     timezone: str | None = Field(default=None, min_length=1, max_length=128)
+    recurrence_rule: str | None = Field(default=None, max_length=1024)
     starts_at: datetime | None = None
     ends_at: datetime | None = None
     start_date: date | None = None
@@ -151,6 +197,16 @@ class CalendarEventUpdate(BaseModel):
         if value is None:
             return None
         return _require_nonblank(value)
+
+    @field_validator("recurrence_rule")
+    @classmethod
+    def _canonical_rule(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            return normalize_rule(value)
+        except RecurrenceError as exc:
+            raise ValueError(str(exc)) from exc
 
     @model_validator(mode="after")
     def validate_patch_values(self) -> "CalendarEventUpdate":
@@ -167,6 +223,65 @@ class CalendarEventCancel(BaseModel):
 
     idempotency_key: UUID
     expected_revision: int = Field(ge=1)
+
+
+class OccurrenceCancel(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    idempotency_key: UUID
+    expected_series_revision: int = Field(ge=1)
+
+
+class OccurrenceOverride(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    idempotency_key: UUID
+    expected_series_revision: int = Field(ge=1)
+    title: str | None = Field(default=None, min_length=1, max_length=240)
+    description: str | None = Field(default=None, max_length=10_000)
+    location: str | None = Field(default=None, max_length=512)
+    starts_at: datetime | None = None
+    ends_at: datetime | None = None
+    start_date: date | None = None
+    end_date: date | None = None
+
+
+class SeriesSplit(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    idempotency_key: UUID
+    expected_revision: int = Field(ge=1)
+    occurrence_key: str = Field(min_length=1, max_length=64)
+    title: str | None = Field(default=None, min_length=1, max_length=240)
+    description: str | None = Field(default=None, max_length=10_000)
+    location: str | None = Field(default=None, max_length=512)
+
+
+class PersistedCalendarOccurrenceReceipt(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    series_id: UUID
+    occurrence_key: str
+    operation: Literal["cancel", "override", "split"]
+    revision: int = Field(ge=1)
+    idempotency_key: UUID
+    persisted_at: datetime
+    correlation_id: str
+
+
+class CalendarOccurrenceMutation(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    occurrence: CalendarEvent
+    receipt: PersistedCalendarOccurrenceReceipt
+
+
+class CalendarSeriesSplitMutation(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    original: CalendarEvent
+    new_event: CalendarEvent
+    receipt: PersistedCalendarOccurrenceReceipt
 
 
 class PersistedCalendarEventReceipt(BaseModel):
@@ -196,7 +311,7 @@ class CalendarEventPage(BaseModel):
 
 
 MUTABLE_EVENT_FIELDS = (
-    "title", "description", "location", "timezone",
+    "title", "description", "location", "timezone", "recurrence_rule",
     "starts_at", "ends_at", "start_date", "end_date",
 )
 

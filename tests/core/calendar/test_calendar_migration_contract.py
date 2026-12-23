@@ -10,22 +10,49 @@ ROOT = Path(__file__).resolve().parents[3]
 MIGRATIONS = ROOT / "supabase" / "migrations"
 VERSION = "20261223010000"
 NAME = "20261223010000_92_personal_calendar_events.sql"
+RECURRENCE_VERSION = "20261224010000"
+RECURRENCE_NAME = "20261224010000_93_calendar_recurrence.sql"
 
 
 def _sql() -> str:
     return (MIGRATIONS / NAME).read_text()
 
 
+def _recurrence_sql() -> str:
+    return (MIGRATIONS / RECURRENCE_NAME).read_text()
+
+
 def test_calendar_migration_is_forward_only_and_uniquely_versioned():
     paths = sorted(MIGRATIONS.glob("*.sql"))
     versions = [path.name.split("_", 1)[0] for path in paths]
     assert versions.count(VERSION) == 1
-    assert versions.index(VERSION) == len(versions) - 1
+    assert versions.count(RECURRENCE_VERSION) == 1
+    assert versions.index(VERSION) < versions.index(RECURRENCE_VERSION)
     sql = _sql()
     assert sql.count("BEGIN;") == 1
     assert sql.count("COMMIT;") == 1
     assert "DROP TABLE" not in sql
     assert "ALTER TABLE public.automation_tasks" not in sql
+
+
+def test_recurrence_migration_is_additive_and_tenant_scoped():
+    sql = _recurrence_sql()
+    assert sql.count("BEGIN;") == 1
+    assert sql.count("COMMIT;") == 1
+    assert "DROP TABLE" not in sql
+    assert "ADD COLUMN recurrence_rule text" in sql
+    assert "CREATE TABLE public.personal_calendar_event_exceptions (" in sql
+    assert "CREATE TABLE public.personal_calendar_exception_receipts (" in sql
+    assert "UNIQUE (series_id, occurrence_key)" in sql
+    assert "REFERENCES public.personal_calendar_events (id, tenant_id, owner_id)" in sql
+    for table in (
+        "personal_calendar_event_exceptions",
+        "personal_calendar_exception_receipts",
+    ):
+        assert f"ALTER TABLE public.{table} ENABLE ROW LEVEL SECURITY;" in sql
+        assert f"ALTER TABLE public.{table} FORCE ROW LEVEL SECURITY;" in sql
+    assert "action IN ('cancelled', 'overridden')" in sql
+    assert "operation IN ('cancel', 'override', 'split')" in sql
 
 
 def test_calendar_tables_anchor_scope_and_receipts():

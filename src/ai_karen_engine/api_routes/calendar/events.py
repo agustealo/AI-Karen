@@ -22,7 +22,12 @@ from ai_karen_engine.core.calendar.contracts import (
     CalendarEventCreate,
     CalendarEventPage,
     CalendarEventUpdate,
+    CalendarOccurrenceMutation,
+    CalendarSeriesSplitMutation,
+    OccurrenceCancel,
+    OccurrenceOverride,
     PersistedCalendarEventReceipt,
+    SeriesSplit,
 )
 from ai_karen_engine.middleware.correlation_middleware import get_request_correlation_id
 from ai_karen_engine.persistence.repositories.calendar_event_repository import (
@@ -160,6 +165,99 @@ async def cancel_calendar_event(
             correlation_id=correlation_id,
         )
         return CalendarMutationResponse(event=event, receipt=receipt)
+    except (
+        CalendarAuthorizationError, CalendarConflictError,
+        CalendarNotFoundError, ValueError,
+    ) as exc:
+        raise _calendar_http_error(exc) from exc
+
+
+@router.get(
+    "/events/{event_id}/occurrences", response_model=CalendarEventPage,
+)
+async def list_calendar_occurrences(
+    event_id: UUID,
+    from_: datetime = Query(alias="from", description="Window start, tz-aware ISO"),
+    to: datetime = Query(description="Window end, tz-aware ISO"),
+    timezone: str = Query(description="Viewer IANA zone"),
+    include_cancelled: bool = False,
+    user: UserData = Depends(get_current_user),
+) -> CalendarEventPage:
+    """Bounded occurrence projection for one recurring series."""
+    try:
+        return await CalendarEventService().list_occurrences(
+            user=user, series_id=event_id, window_start=from_, window_end=to,
+            timezone=timezone, include_cancelled=include_cancelled,
+        )
+    except (
+        CalendarAuthorizationError, CalendarNotFoundError, ValueError,
+    ) as exc:
+        raise _calendar_http_error(exc) from exc
+
+
+@write_router.post(
+    "/events/{event_id}/occurrences/{occurrence_key}/cancel",
+    response_model=CalendarOccurrenceMutation,
+)
+async def cancel_calendar_occurrence(
+    event_id: UUID,
+    occurrence_key: str,
+    payload: OccurrenceCancel,
+    request: Request,
+    user: UserData = Depends(get_current_user),
+) -> CalendarOccurrenceMutation:
+    correlation_id = get_request_correlation_id(request)
+    try:
+        return await CalendarEventService().cancel_occurrence(
+            user=user, series_id=event_id, occurrence_key=occurrence_key,
+            payload=payload, correlation_id=correlation_id,
+        )
+    except (
+        CalendarAuthorizationError, CalendarConflictError,
+        CalendarNotFoundError, ValueError,
+    ) as exc:
+        raise _calendar_http_error(exc) from exc
+
+
+@write_router.post(
+    "/events/{event_id}/occurrences/{occurrence_key}/override",
+    response_model=CalendarOccurrenceMutation,
+)
+async def override_calendar_occurrence(
+    event_id: UUID,
+    occurrence_key: str,
+    payload: OccurrenceOverride,
+    request: Request,
+    user: UserData = Depends(get_current_user),
+) -> CalendarOccurrenceMutation:
+    correlation_id = get_request_correlation_id(request)
+    try:
+        return await CalendarEventService().override_occurrence(
+            user=user, series_id=event_id, occurrence_key=occurrence_key,
+            payload=payload, correlation_id=correlation_id,
+        )
+    except (
+        CalendarAuthorizationError, CalendarConflictError,
+        CalendarNotFoundError, ValueError,
+    ) as exc:
+        raise _calendar_http_error(exc) from exc
+
+
+@write_router.post(
+    "/events/{event_id}/split", response_model=CalendarSeriesSplitMutation,
+)
+async def split_calendar_series(
+    event_id: UUID,
+    payload: SeriesSplit,
+    request: Request,
+    user: UserData = Depends(get_current_user),
+) -> CalendarSeriesSplitMutation:
+    correlation_id = get_request_correlation_id(request)
+    try:
+        return await CalendarEventService().split_series(
+            user=user, series_id=event_id, payload=payload,
+            correlation_id=correlation_id,
+        )
     except (
         CalendarAuthorizationError, CalendarConflictError,
         CalendarNotFoundError, ValueError,

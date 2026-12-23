@@ -20,7 +20,13 @@ from ai_karen_engine.core.calendar.contracts import (
     CalendarEventCreate,
     CalendarEventPage,
     CalendarEventUpdate,
+    CalendarOccurrenceMutation,
+    CalendarSeriesSplitMutation,
+    OccurrenceCancel,
+    OccurrenceOverride,
     PersistedCalendarEventReceipt,
+    PersistedCalendarOccurrenceReceipt,
+    SeriesSplit,
 )
 from ai_karen_engine.persistence.repositories.calendar_event_repository import (
     CalendarEventRepository,
@@ -151,4 +157,70 @@ class CalendarEventService:
         )
         return CalendarEventPage(
             items=events, next_cursor=next_cursor, has_more=has_more,
+        )
+
+    async def list_occurrences(
+        self, *, user: UserData, series_id: UUID,
+        window_start: datetime, window_end: datetime, timezone: str,
+        include_cancelled: bool = False,
+    ) -> CalendarEventPage:
+        identity = CalendarPrincipal.from_authenticated_user(user)
+        _authorize(user, Permission.CALENDAR_READ)
+        if window_start.tzinfo is None or window_start.utcoffset() is None:
+            raise ValueError("Calendar window start must be timezone-aware")
+        if window_end.tzinfo is None or window_end.utcoffset() is None:
+            raise ValueError("Calendar window end must be timezone-aware")
+        if window_start >= window_end:
+            raise ValueError("Calendar window must end after it starts")
+        if window_end - window_start > MAX_WINDOW:
+            raise ValueError("Calendar window exceeds 366 days")
+        try:
+            ZoneInfo(timezone)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError("Unknown calendar viewer timezone") from exc
+        items = await self._repository.list_occurrences(
+            tenant_id=identity.tenant_id, owner_id=identity.owner_id,
+            series_id=series_id, window_start=window_start, window_end=window_end,
+            viewer_timezone=timezone, include_cancelled=include_cancelled,
+        )
+        return CalendarEventPage(items=items, next_cursor=None, has_more=False)
+
+    async def cancel_occurrence(
+        self, *, user: UserData, series_id: UUID, occurrence_key: str,
+        payload: OccurrenceCancel, correlation_id: str,
+    ) -> CalendarOccurrenceMutation:
+        identity = CalendarPrincipal.from_authenticated_user(user)
+        _authorize(user, Permission.CALENDAR_WRITE, correlation_id=correlation_id)
+        occurrence, receipt = await self._repository.cancel_occurrence(
+            tenant_id=identity.tenant_id, owner_id=identity.owner_id,
+            series_id=series_id, occurrence_key=occurrence_key,
+            payload=payload, correlation_id=correlation_id,
+        )
+        return CalendarOccurrenceMutation(occurrence=occurrence, receipt=receipt)
+
+    async def override_occurrence(
+        self, *, user: UserData, series_id: UUID, occurrence_key: str,
+        payload: OccurrenceOverride, correlation_id: str,
+    ) -> CalendarOccurrenceMutation:
+        identity = CalendarPrincipal.from_authenticated_user(user)
+        _authorize(user, Permission.CALENDAR_WRITE, correlation_id=correlation_id)
+        occurrence, receipt = await self._repository.override_occurrence(
+            tenant_id=identity.tenant_id, owner_id=identity.owner_id,
+            series_id=series_id, occurrence_key=occurrence_key,
+            payload=payload, correlation_id=correlation_id,
+        )
+        return CalendarOccurrenceMutation(occurrence=occurrence, receipt=receipt)
+
+    async def split_series(
+        self, *, user: UserData, series_id: UUID, payload: SeriesSplit,
+        correlation_id: str,
+    ) -> CalendarSeriesSplitMutation:
+        identity = CalendarPrincipal.from_authenticated_user(user)
+        _authorize(user, Permission.CALENDAR_WRITE, correlation_id=correlation_id)
+        original, new_event, receipt = await self._repository.split_series(
+            tenant_id=identity.tenant_id, owner_id=identity.owner_id,
+            series_id=series_id, payload=payload, correlation_id=correlation_id,
+        )
+        return CalendarSeriesSplitMutation(
+            original=original, new_event=new_event, receipt=receipt,
         )
