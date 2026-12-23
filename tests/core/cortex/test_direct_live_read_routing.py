@@ -35,6 +35,7 @@ def test_search_stays_direct_capability_despite_workflow_hints():
         executive._analyze_request(
             "Search the internet for the latest Jamaica news and summarize with sources.",
             ctx,
+            metadata={"saved_task_live_search": True},
         )
     )
     assert analysis["workflow_id"] is None
