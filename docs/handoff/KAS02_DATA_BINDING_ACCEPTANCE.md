@@ -32,7 +32,7 @@ PRODUCTION_HOLD unchanged.
 
 | Check | Command | Result |
 |---|---|---|
-| Binding + execution + template + API routes | `pytest tests/services/automation/test_job_bindings.py tests/services/automation/test_job_execution.py tests/services/automation/test_job_templates.py tests/api/test_job_template_routes.py tests/api/test_job_execution_routes.py -q` | **65 passed** |
+| Binding + execution + template + API routes | `pytest tests/services/automation/test_job_bindings.py tests/services/automation/test_job_execution.py tests/services/automation/test_job_templates.py tests/api/test_job_template_routes.py tests/api/test_job_execution_routes.py -q` | **66 passed** |
 | Compile | `py_compile` on changed modules | clean |
 
 Covered: valid builtin and structured bindings; forward/self reference and

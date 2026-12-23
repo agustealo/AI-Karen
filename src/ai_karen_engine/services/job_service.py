@@ -320,6 +320,13 @@ class JobService:
                 )
             except JobBindingError as exc:
                 raise ValueError(str(exc)) from exc
+            for binding in step_inputs:
+                source_step = int(binding["source"]["step"])
+                if raw_tasks[source_step].get("when") is not None:
+                    raise ValueError(
+                        f"Job step {index + 1} input {binding['name']!r} cannot bind "
+                        "from a conditional step; its output contract depends on the branch"
+                    )
             normalized_tasks.append({
                 "task_id": task_id,
                 "instructions": instructions,
@@ -399,6 +406,11 @@ class JobService:
 
         steps: List[JobTemplateStep] = []
         for index, raw_step in enumerate(raw_steps):
+            if raw_step.get("inputs"):
+                raise JobTemplateExportUnavailable(
+                    f"Job step {index + 1} has input bindings; template v1 cannot "
+                    "represent them and would lose the data flow"
+                )
             primary_name = await _library_name(raw_step.get("task_id"), index, "primary")
             condition = raw_step.get("when")
             alternate_name: Optional[str] = None
