@@ -28,6 +28,13 @@ function isoDate(value: Date): string {
   return `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}`;
 }
 
+/** FullCalendar 6.1.15 clears end when dragging across the all-day boundary. */
+function completeEnd(start: Date | null, end: Date | null, allDay: boolean): Date | null {
+  if (!start) return null;
+  if (end) return end;
+  return new Date(start.getTime() + (allDay ? 24 * 60 * 60 * 1000 : 60 * 60 * 1000));
+}
+
 export default function CalendarWorkspace() {
   const timezone = React.useMemo(() => browserTimezone(), []);
   const [capabilities, setCapabilities] = React.useState<CalendarCapabilities | null>(null);
@@ -135,25 +142,27 @@ export default function CalendarWorkspace() {
 
   const onEventDrop = (info: EventDropArg) => {
     const allDay = info.event.allDay;
+    const end = completeEnd(info.event.start, info.event.end, allDay);
     void persistMove(
       info.event.id,
       info.event.start?.toISOString() ?? null,
-      info.event.end?.toISOString() ?? null,
+      end?.toISOString() ?? null,
       allDay,
-      allDay ? isoDate(info.event.start as Date) : null,
-      allDay && info.event.end ? isoDate(info.event.end) : null,
+      allDay && info.event.start ? isoDate(info.event.start) : null,
+      allDay && end ? isoDate(end) : null,
     );
   };
 
   const onEventResize = (info: EventResizeDoneArg) => {
     const allDay = info.event.allDay;
+    const end = completeEnd(info.event.start, info.event.end, allDay);
     void persistMove(
       info.event.id,
       info.event.start?.toISOString() ?? null,
-      info.event.end?.toISOString() ?? null,
+      end?.toISOString() ?? null,
       allDay,
-      allDay ? isoDate(info.event.start as Date) : null,
-      allDay && info.event.end ? isoDate(info.event.end) : null,
+      allDay && info.event.start ? isoDate(info.event.start) : null,
+      allDay && end ? isoDate(end) : null,
     );
   };
 
@@ -228,6 +237,9 @@ export default function CalendarWorkspace() {
           nowIndicator
           selectable={Boolean(capabilities?.write)}
           editable={Boolean(capabilities?.write)}
+          forceEventDuration
+          defaultAllDayEventDuration={{ days: 1 }}
+          defaultTimedEventDuration="01:00"
           events={events.map(toFullCalendarEvent)}
           datesSet={(info) => { void loadRange(info.start.toISOString(), info.end.toISOString()); }}
           select={onSelect}
