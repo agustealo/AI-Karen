@@ -171,6 +171,20 @@ async function readKarenGovernedHistory(
     }
     recoveryRun = { runId: run.runId, submissionId: run.submissionId as string | null, status: run.status };
   }
+  let historyDegraded = false;
+  let unattestedMessageCount = 0;
+  if (data.history_degraded !== undefined || data.unattested_message_count !== undefined) {
+    // KUX-03: restoration proceeds with degraded evidence; the flag and count
+    // are bounded and must never be used to render withheld artifacts.
+    if (data.history_degraded !== true ||
+        !Number.isInteger(data.unattested_message_count) ||
+        (data.unattested_message_count as number) < 1 ||
+        (data.unattested_message_count as number) > MAX_MESSAGES) {
+      return failure("Invalid governed conversation history", 502);
+    }
+    historyDegraded = true;
+    unattestedMessageCount = data.unattested_message_count as number;
+  }
   const allowedRoles = new Set(["user", "assistant"]);
   const messages: Array<{ id: string; role: "user" | "assistant"; content: string }> = [];
   const owners = new Map<string, string>();
@@ -224,8 +238,16 @@ async function readKarenGovernedHistory(
         omitted_rich_message_count: data.omitted_rich_message_count,
         history_window_has_older: data.history_window_has_older,
         history_window_message_limit: 500,
+        ...(historyDegraded
+          ? { history_degraded: true, unattested_message_count: unattestedMessageCount }
+          : {}),
       }
-      : { threadId, messages, replayEvents, recovery_run: recoveryRun, ...attachmentCapability },
+      : {
+        threadId, messages, replayEvents, recovery_run: recoveryRun, ...attachmentCapability,
+        ...(historyDegraded
+          ? { history_degraded: true, unattested_message_count: unattestedMessageCount }
+          : {}),
+      },
     { headers: { "Cache-Control": "private, no-store" } },
   );
 }

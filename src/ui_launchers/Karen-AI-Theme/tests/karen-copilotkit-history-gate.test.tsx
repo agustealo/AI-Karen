@@ -1257,6 +1257,24 @@ it("restores an interrupted run observation and refreshes without starting infer
 
 
 
+it("shows a bounded notice when history restored with withheld execution receipts", async () => {
+  backend.fetchConversation.mockResolvedValueOnce({
+    threadId: CONVERSATION_A,
+    messages: [{ id: "m1", role: "assistant", content: "Saved answer" }],
+    replayEvents: [], recovery_run: null,
+    history_degraded: true, unattested_message_count: 1,
+  });
+  render(guardedHistory());
+  await waitFor(() => expect(screen.getByTestId("karen-history-degraded-banner")).toBeTruthy());
+  const banner = screen.getByTestId("karen-history-degraded-banner");
+  expect(banner.textContent).toContain("1 execution receipt(s) could not be verified and were withheld");
+  expect(screen.getByTestId("agent-chat")).toBeTruthy();
+  expect(backend.agent.setMessages).toHaveBeenCalledWith([
+    { id: "m1", role: "assistant", content: "Saved answer" },
+  ]);
+});
+
+
 function AttachmentCapabilityConsumer() {
   const { attachmentDraftSubmission } = useKarenScopedAgent();
   return <div data-testid="attachment-capability">{String(attachmentDraftSubmission)}</div>;
