@@ -100,6 +100,11 @@ class DirectCapabilityResult:
                 "standalone_task_proposal",
                 "automation_proposal",
                 "planner_receipt",
+                "calendar_receipt",
+                "calendar_items",
+                "calendar_confirmation",
+                "calendar_free_slots",
+                "calendar_status",
                 "missing_fields",
                 "plugin_inspection",
                 "plugin_action_receipt",
@@ -2529,6 +2534,15 @@ class DirectCapabilityExecutor:
             return await self._execute_standalone_task_proposal(request, decision, plan, meter)
         if decision.intent == STANDALONE_TASK_SAVE_CAPABILITY:
             return await self._execute_standalone_task_save(request, decision, plan, meter)
+        from ai_karen_engine.core.runtime.personal_calendar_capability import (
+            CALENDAR_CAPABILITIES,
+            execute_calendar_capability,
+        )
+        if decision.intent in CALENDAR_CAPABILITIES:
+            return await execute_calendar_capability(
+                request=request, decision=decision, plan=plan, meter=meter,
+                resolved_context=resolved_context,
+            )
         route = CAPABILITY_ROUTES.get(str(decision.intent or ""))
         if not route:
             return DirectCapabilityResult(handled=False)
