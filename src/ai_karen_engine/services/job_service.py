@@ -12,7 +12,8 @@ import asyncio
 import copy
 import logging
 import uuid
-from typing import Any, Dict, List, Optional
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Mapping, Optional
 
 from ai_karen_engine.auth.models import UserData
 from ai_karen_engine.core.runtime.chat_runtime_contract import ChatExecutionStatus
@@ -40,6 +41,20 @@ from ai_karen_engine.persistence.repositories.automation_repository import (
 from ai_karen_engine.services.automation.legacy_job_migration import (
     LegacyAutomationMigrationRequired,
     assert_legacy_job_cutover_complete,
+)
+from ai_karen_engine.services.automation.job_templates import (
+    JobTemplateDocument,
+    JobTemplateError,
+    JobTemplateExportUnavailable,
+    JobTemplateInvalid,
+    JobTemplateReferenceUnresolved,
+    JobTemplateStep,
+    JobTemplateUnsupportedVersion,
+    JobTemplateUnsafeContent,
+    build_job_template_document,
+    job_record_step_to_template_step,
+    parse_job_template_document,
+    render_template_to_job_request,
 )
 
 
@@ -319,6 +334,97 @@ class JobService:
             job_id, str(user.tenant_id), created_by=str(user.user_id)
         )
 
+    async def export_job_template(
+        self, job_id: str, *, user_context: Any,
+    ) -> Dict[str, Any]:
+        """Owner-scoped portable representation of a stored job definition.
+
+        The document is constructed from an explicit allowlist — never a
+        copy or a filter of the stored record — so tenant ids, user ids,
+        job ids, revisions, statuses and execution evidence cannot travel.
+        Task references become task-library names; an unresolvable
+        reference fails closed instead of exporting a broken template.
+        """
+        self._assert_legacy_cutover()
+        user = self._user(user_context)
+        record = await self._repository.get_job(
+            job_id, str(user.tenant_id), created_by=str(user.user_id)
+        )
+        if record is None:
+            raise JobNotFoundError("Job not found")
+        raw_steps = [
+            step if isinstance(step, dict) else {}
+            for step in record.get("tasks") or []
+        ]
+        if not raw_steps:
+            raise JobTemplateExportUnavailable("Job has no steps to export")
+
+        resolved_name_ids: Dict[str, str] = {}
+
+        async def _library_name(task_id: Any, index: int, role: str) -> str:
+            clean_id = str(task_id or "").strip()
+            task = (
+                await self._repository.get_task(
+                    clean_id, str(user.tenant_id), created_by=str(user.user_id),
+                )
+                if clean_id else None
+            )
+            name = str((task or {}).get("name") or "").strip()
+            if task is None or not name:
+                raise JobTemplateExportUnavailable(
+                    f"Job step {index + 1} {role} task is unavailable; "
+                    "the template would carry an unresolvable reference"
+                )
+            known_id = resolved_name_ids.setdefault(name, clean_id)
+            if known_id != clean_id:
+                raise JobTemplateExportUnavailable(
+                    f"Distinct saved tasks share the name {name!r}; "
+                    "the template reference would be ambiguous"
+                )
+            return name
+
+        steps: List[JobTemplateStep] = []
+        for index, raw_step in enumerate(raw_steps):
+            primary_name = await _library_name(raw_step.get("task_id"), index, "primary")
+            condition = raw_step.get("when")
+            alternate_name: Optional[str] = None
+            if condition is not None:
+                alternate_id = str(raw_step.get("else_task_id") or "").strip()
+                if not alternate_id:
+                    raise JobTemplateExportUnavailable(
+                        f"Job step {index + 1} condition has no alternate task to export"
+                    )
+                alternate_name = await _library_name(alternate_id, index, "alternate")
+            steps.append(job_record_step_to_template_step(
+                raw_step, primary_name=primary_name, alternate_name=alternate_name,
+            ))
+        return build_job_template_document(
+            name=str(record.get("name") or ""),
+            description=str(record.get("description") or ""),
+            trigger=str(record.get("trigger") or "Manual Run"),
+            steps=steps,
+            exported_at=datetime.now(timezone.utc).isoformat(),
+        )
+
+    async def import_job_template(
+        self, document: Any, *, task_map: Mapping[str, str],
+        name: Optional[str] = None, description: Optional[str] = None,
+        user_context: Any,
+    ) -> Dict[str, Any]:
+        """Create a new manual job definition from a portable template.
+
+        Validation and name resolution happen here; creation happens through
+        the canonical ``create_job`` gates (RBAC, owned-task resolution,
+        unattended eligibility, verification contracts, condition
+        qualification). Importing never schedules and never executes.
+        """
+        self._assert_legacy_cutover()
+        parsed = parse_job_template_document(document)
+        job_data = render_template_to_job_request(
+            parsed, task_map, name=name, description=description,
+        )
+        return await self.create_job(job_data, user_context=user_context)
+
     async def execute_job(
         self, job_id: str, user_context: Any, *, idempotency_key: uuid.UUID,
     ) -> Dict[str, Any]:
@@ -584,5 +690,13 @@ __all__ = [
     "JobNotFoundError",
     "JobService",
     "LegacyAutomationMigrationRequired",
+    "JobTemplateError",
+    "JobTemplateInvalid",
+    "JobTemplateUnsupportedVersion",
+    "JobTemplateUnsafeContent",
+    "JobTemplateReferenceUnresolved",
+    "JobTemplateExportUnavailable",
+    "JobTemplateDocument",
+    "JobTemplateStep",
     "get_job_service",
 ]

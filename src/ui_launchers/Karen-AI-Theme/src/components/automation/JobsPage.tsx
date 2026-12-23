@@ -11,8 +11,9 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { Workflow, PlusCircle, Trash2, Info, Play, Bot, Network, CalendarClock } from "lucide-react";
+import { Workflow, PlusCircle, Trash2, Info, Play, Bot, Network, CalendarClock, Download } from "lucide-react";
 import { JobScheduleDialog } from "@/components/automation/JobScheduleDialog";
+import { JobTemplateImportDialog } from "@/components/automation/JobTemplateImportDialog";
 import { JobWorkflowCanvas, workflowIssues, type WorkflowTask, type JobCondition, type LibraryTask } from "@/components/automation/JobWorkflowCanvas";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -88,6 +89,10 @@ export default function SequencesPage() {
   const runKey = (id: string) => JSON.stringify([principal, id]);
   const abandoning = React.useRef(new Set<string>());
   const [pendingAbandonments, setPendingAbandonments] = React.useState<ReadonlySet<string>>(new Set());
+  const exporting = React.useRef(new Set<string>());
+  const [pendingExports, setPendingExports] = React.useState<ReadonlySet<string>>(new Set());
+  const [templateNotice, setTemplateNotice] = React.useState<{ scope: ApiPrincipalScope; message: string } | null>(null);
+  const [importOpen, setImportOpen] = React.useState(false);
   const evidenceRevision = React.useRef(0);
   const [evidence, setEvidence] = React.useState<{
     scope: ApiPrincipalScope; jobId: string; loading: boolean;
@@ -196,6 +201,8 @@ export default function SequencesPage() {
     setFormOwner(principal);
     setNewJobTasks([]); setJobName(""); setJobDescription("");
     setConditionsQualified(false);
+    setImportOpen(false);
+    setTemplateNotice(null);
 
   }, [principal]);
 
@@ -340,6 +347,60 @@ export default function SequencesPage() {
     }
   };
 
+  const handleExportTemplate = async (job: Job) => {
+    if (!verifiedJobs || !user?.tenant_id || !user.user_id) return;
+    const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
+    if (!scope || !isCurrentApiPrincipalScope(scope)) return;
+    const key = runKey(job.id);
+    if (exporting.current.has(key)) return;
+    exporting.current.add(key);
+    setPendingExports(new Set(exporting.current));
+    setTemplateNotice(null);
+    try {
+      const template = await apiClient.get<Record<string, unknown>>(
+        `/api/automation/jobs/${encodeURIComponent(job.id)}/template`, scope,
+      );
+      if (!isCurrentApiPrincipalScope(scope)) return;
+      if (!template || template.kind !== "karen.job-template" || template.apiVersion !== 1 ||
+          !Array.isArray(template.steps) || template.steps.length === 0) {
+        setTemplateNotice({ scope, message: `The template for ${job.name} could not be verified. Nothing was downloaded.` });
+        return;
+      }
+      const blob = new Blob([JSON.stringify(template, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      try {
+        const link = window.document.createElement("a");
+        const slug = (typeof template.name === "string" && template.name ? template.name : job.name)
+          .toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "job";
+        link.href = url;
+        link.download = `${slug}.job-template.json`;
+        window.document.body.appendChild(link);
+        link.click();
+        link.remove();
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    } catch {
+      if (isCurrentApiPrincipalScope(scope)) {
+        setTemplateNotice({ scope, message: `The template for ${job.name} could not be exported. Nothing was downloaded.` });
+      }
+    } finally {
+      exporting.current.delete(key);
+      setPendingExports(new Set(exporting.current));
+    }
+  };
+
+  const handleImported = (imported: { id: string; name: string; status: string }) => {
+    setImportOpen(false);
+    if (user?.tenant_id && user.user_id) {
+      const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
+      if (scope) {
+        setTemplateNotice({ scope, message: `Imported job ${imported.name} as a new manual definition. It is not scheduled and has not run.` });
+      }
+    }
+    void fetchJobs();
+  };
+
   const handleCreateJob = async () => {
     if (!principal || !verifiedTasks || formOwner !== principal) {
       setErrorMsg("Sign in to manage jobs.");
@@ -454,9 +515,12 @@ export default function SequencesPage() {
         <div className="min-w-0">
           {/* Job List */}
           <div className="min-w-0 space-y-4 xl:col-span-2">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-lg font-semibold">Active Job Definitions</h3>
-              <Button variant="outline" size="sm" onClick={() => void fetchJobs()} disabled={isAuthLoading || !isAuthenticated}>Refresh</Button>
+              <div className="flex items-center gap-1">
+                <Button variant="outline" size="sm" onClick={() => setImportOpen(true)} disabled={!verifiedTasks}>Import template</Button>
+                <Button variant="outline" size="sm" onClick={() => void fetchJobs()} disabled={isAuthLoading || !isAuthenticated}>Refresh</Button>
+              </div>
             </div>
             
             {isAuthLoading ? (
@@ -488,6 +552,11 @@ export default function SequencesPage() {
                             const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
                             if (scope && isCurrentApiPrincipalScope(scope)) setScheduleTarget({ job, scope });
                           }}><CalendarClock className="h-4 w-4" /></Button>
+                        <Button variant="ghost" size="icon" aria-label={`Export template ${job.name}`}
+                          disabled={pendingExports.has(runKey(job.id)) || job.tasks?.some(task => !task.task_id)}
+                          onClick={() => void handleExportTemplate(job)}>
+                          <Download className="h-4 w-4" />
+                        </Button>
                         <Button variant="ghost" size="icon" aria-label={`View workflow ${job.name}`}
                           onClick={() => setPreviewId(job.id)}><Network className="h-4 w-4" /></Button>
                         <Button variant="ghost" size="icon" aria-label={`Run job ${job.name}`}
@@ -589,6 +658,9 @@ export default function SequencesPage() {
           <AlertTitle>System Integrity</AlertTitle>
           <AlertDescription>
             Job definitions and recorded outcomes are stored by the backend. Execution uses Karen&apos;s canonical runtime. An interrupted job may require reconciliation; restart does not establish that its steps completed.
+            {templateNotice && isCurrentApiPrincipalScope(templateNotice.scope) && (
+              <p role="status" className="mt-2">{templateNotice.message}</p>
+            )}
             {runNotice && isCurrentApiPrincipalScope(runNotice.scope) && (
                 <div className="mt-2 space-y-2">
                   <p role="alert">{runNotice.message}</p>
@@ -610,6 +682,8 @@ export default function SequencesPage() {
         </Alert>
       </div>
 
+      {importOpen && verifiedTasks &&
+        <JobTemplateImportDialog tasks={visibleTasks} onClose={() => setImportOpen(false)} onImported={handleImported} />}
       {scheduleTarget && verifiedJobs && isCurrentApiPrincipalScope(scheduleTarget.scope) &&
         <JobScheduleDialog job={scheduleTarget.job} scope={scheduleTarget.scope} onClose={() => setScheduleTarget(null)} />}
       <Dialog open={verifiedJobs && !!previewId} onOpenChange={open => !open && setPreviewId(null)}>
