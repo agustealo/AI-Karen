@@ -241,7 +241,7 @@ class TemporalAgendaService:
         page: CalendarEventPage = await service.list_owned(
             user=user, window_start=window_start, window_end=window_end,
             timezone=timezone, include_cancelled=False,
-            limit=MAX_AGENDA_ITEMS,
+            limit=200,
         )
         items: list[AgendaItem] = []
         for event in page.items:
@@ -259,8 +259,8 @@ class TemporalAgendaService:
     async def _planner_items(
         self, *, user: UserData, window_start: datetime, window_end: datetime,
     ) -> list[AgendaItem]:
-        commitments = await self._planner_service().list_owned(
-            user=user, limit=MAX_AGENDA_ITEMS,
+        commitments = await self._planner_service().list_due_between(
+            user=user, start=window_start, end=window_end, limit=20,
         )
         items: list[AgendaItem] = []
         for commitment in commitments:

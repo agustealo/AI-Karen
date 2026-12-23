@@ -69,8 +69,10 @@ class _Planner:
     def __init__(self, items, error=None):
         self.items = items
         self.error = error
+        self.calls = []
 
-    async def list_owned(self, **kwargs):
+    async def list_due_between(self, **kwargs):
+        self.calls.append(kwargs)
         if self.error:
             raise self.error
         return self.items
