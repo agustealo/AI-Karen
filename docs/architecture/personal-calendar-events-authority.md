@@ -1,10 +1,11 @@
 # Personal calendar events: CAL-02 authority and CRUD contract
 
-Status: v2, approved with corrections. Base tree: `cc0cb8af3` (origin/main).
+Status: v3, approved with corrections. Base tree: `cc0cb8af3` (origin/main).
 Extends `docs/architecture/personal-planner-adversarial-audit-20261019.md`.
 Scope: CAL-02 only — durable PostgreSQL event authority and governed CRUD for
 single events (timed and all-day). No UI, chat, recurrence, Jobs/Planner
-projections, reminders or external sync.
+projections, reminders or external sync. v3 corrects all-day retrieval: civil
+dates in the viewer's IANA zone, never instant conversion of stored dates.
 
 ## Approved decisions
 
@@ -51,9 +52,14 @@ Exactly one representation per row, enforced by a table CHECK constraint:
   stored dates; changing the viewer's timezone does not shift a birthday or
   holiday. The stored IANA timezone is provenance for display ordering and
   future recurrence, never taken from the viewer's current zone.
-- For window overlap and ordering, all-day events map to instants using their
-  own stored zone: `start_date::timestamp AT TIME ZONE timezone`. A viewer's
-  timezone never changes which events are in a window.
+- For window retrieval, all-day events use **civil-date overlap in the viewer's
+  IANA zone** (`timezone` query parameter): `start_date < to_date AND end_date > from_date`.
+  They are never converted to absolute instants for membership, so a birthday
+  saved on January 1 in `Pacific/Honolulu` still appears on January 1 viewed
+  from `Pacific/Kiritimati`. Ordering and cursors use the event's effective
+  start expressed in that same viewer zone. The event's stored IANA timezone
+  remains provenance and is never overwritten by the viewer's zone.
+- Timed events keep instant overlap (`starts_at < to AND ends_at > from`).
 - `ends_at > starts_at`; `end_date > start_date`; all timestamps tz-aware.
 
 ## Persistence
@@ -123,14 +129,15 @@ Frozen pydantic models, `extra="forbid"`, no client-supplied tenant/owner.
 
 Read router (flag `KAREN_ENABLE_PERSONAL_CALENDAR_READ_API`):
 
-- `GET /api/calendar/events?from=<iso>&to=<iso>&include_cancelled=false&limit=50&cursor=<opaque>`
+- `GET /api/calendar/events?from=<iso>&to=<iso>&timezone=<IANA>&include_cancelled=false&limit=50&cursor=<opaque>`
   → `CalendarEventPage`. `from`/`to` required tz-aware instants, `from < to`,
-  span ≤ 366 days; `limit` 1..200 (default 50). Overlap: timed
-  `starts_at < to AND ends_at > from`; all-day
-  `start_date::timestamp AT TIME ZONE timezone < to AND end_date::timestamp AT TIME ZONE timezone > from`.
-  Ordering: effective start instant, then id. A `limit+1` fetch decides
-  `has_more`; when more remain, `next_cursor` is returned — a full page never
-  silently hides events. Invalid/unknown cursor → `422`.
+  span ≤ 366 days; `timezone` required and validated (viewer zone for civil-date
+  all-day retrieval); `limit` 1..200 (default 50). Overlap: timed
+  `starts_at < to AND ends_at > from`; all-day **civil date** overlap
+  `start_date < (to AT TIME ZONE timezone)::date AND end_date > (from AT TIME ZONE timezone)::date`.
+  Ordering: effective start in the viewer zone, then id. A `limit+1` fetch
+  decides `has_more`; when more remain, `next_cursor` is returned — a full page
+  never silently hides events. Invalid/unknown cursor or timezone → `422`.
 - `GET /api/calendar/events/{event_id}` → `CalendarEvent` including cancelled;
   `404` outside scope.
 
@@ -186,7 +193,7 @@ Isolation proofs run against a non-superuser `NOBYPASSRLS` role
 | Concurrency | Two racing updates on one revision → exactly one success; duplicate submissions → one row/receipt |
 | Security | Unauthenticated, cross-owner, cross-tenant (restricted role), read-only write denial, revoked-permission replay → 403 |
 | Feature flags | Both off → 404; read-only → GET works, POST on the read path is 405 and calendar-only routes are 404; full → 401/403 enforced |
-| Retrieval | Overlapping window membership, cancelled filtering, limit/cursor continuation, no silent truncation, invalid cursor 422 |
+| Retrieval | Overlapping window membership (instant for timed, civil-date for all-day, including a Honolulu↔Kiritimati dateline case), cancelled filtering, limit/cursor continuation, no silent truncation, invalid cursor/timezone 422 |
 | Contracts | Status codes 401/403/404/409/422 and committed receipts with correlation ids |
 
 Live browser/signed-in acceptance is deferred to CAL-03/CAL-07. `PRODUCTION_HOLD`

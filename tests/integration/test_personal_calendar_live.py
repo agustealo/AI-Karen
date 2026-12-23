@@ -205,7 +205,7 @@ async def test_all_day_cross_midnight_and_window_membership():
         tenant_id=TENANT_A, owner_id=OWNER_A,
         window_start=datetime(2027, 3, 2, 0, 0, tzinfo=timezone.utc),
         window_end=datetime(2027, 3, 3, 0, 0, tzinfo=timezone.utc),
-        include_cancelled=False, limit=10, cursor=None,
+        viewer_timezone="UTC", include_cancelled=False, limit=10, cursor=None,
     )
     assert {item.id for item in inside} == {all_day.id}
     assert has_more is False and cursor is None
@@ -213,16 +213,50 @@ async def test_all_day_cross_midnight_and_window_membership():
         tenant_id=TENANT_A, owner_id=OWNER_A,
         window_start=datetime(2027, 3, 11, 0, 30, tzinfo=timezone.utc),
         window_end=datetime(2027, 3, 11, 0, 45, tzinfo=timezone.utc),
-        include_cancelled=False, limit=10, cursor=None,
+        viewer_timezone="UTC", include_cancelled=False, limit=10, cursor=None,
     )
     assert [item.id for item in overnight_window] == [overnight.id]
     outside, _, _ = await repo.list_owned(
         tenant_id=TENANT_A, owner_id=OWNER_A,
         window_start=datetime(2027, 3, 5, 0, 0, tzinfo=timezone.utc),
         window_end=datetime(2027, 3, 6, 0, 0, tzinfo=timezone.utc),
-        include_cancelled=False, limit=10, cursor=None,
+        viewer_timezone="UTC", include_cancelled=False, limit=10, cursor=None,
     )
     assert all_day.id not in {item.id for item in outside}
+
+
+@pytest.mark.asyncio
+async def test_all_day_event_visible_across_dateline_in_viewers_civil_day():
+    """A Jan 1 Honolulu birthday must appear on Jan 1 as seen from Kiritimati."""
+    repo = CalendarEventRepository()
+    birthday, _ = await repo.create(
+        tenant_id=TENANT_A, owner_id=OWNER_A,
+        payload=CalendarEventCreate(
+            idempotency_key=uuid4(), title="Birthday",
+            timezone="Pacific/Honolulu",
+            start_date=date(2027, 1, 1), end_date=date(2027, 1, 2),
+        ),
+        correlation_id="it-dateline",
+    )
+    # Jan 1 in Kiritimati (UTC+14) spans 2026-12-31T10:00Z..2027-01-01T10:00Z.
+    window_start = datetime(2026, 12, 31, 10, 0, tzinfo=timezone.utc)
+    window_end = datetime(2027, 1, 1, 10, 0, tzinfo=timezone.utc)
+    visible, _, _ = await repo.list_owned(
+        tenant_id=TENANT_A, owner_id=OWNER_A,
+        window_start=window_start, window_end=window_end,
+        viewer_timezone="Pacific/Kiritimati",
+        include_cancelled=False, limit=10, cursor=None,
+    )
+    assert birthday.id in {item.id for item in visible}
+    # The same instants are Dec 31 in Honolulu: a Jan 1 civil-day event is not
+    # part of that window when the viewer's zone differs.
+    honolulu_view, _, _ = await repo.list_owned(
+        tenant_id=TENANT_A, owner_id=OWNER_A,
+        window_start=window_start, window_end=window_end,
+        viewer_timezone="Pacific/Honolulu",
+        include_cancelled=False, limit=10, cursor=None,
+    )
+    assert birthday.id not in {item.id for item in honolulu_view}
 
 
 @pytest.mark.asyncio
@@ -239,14 +273,14 @@ async def test_cursor_pagination_never_silently_truncates():
         tenant_id=TENANT_B, owner_id=OWNER_A,
         window_start=datetime(2027, 2, 10, 0, 0, tzinfo=timezone.utc),
         window_end=datetime(2027, 2, 11, 0, 0, tzinfo=timezone.utc),
-        include_cancelled=False, limit=2, cursor=None,
+        viewer_timezone="UTC", include_cancelled=False, limit=2, cursor=None,
     )
     assert len(first) == 2 and has_more is True and cursor
     second, cursor2, has_more2 = await repo.list_owned(
         tenant_id=TENANT_B, owner_id=OWNER_A,
         window_start=datetime(2027, 2, 10, 0, 0, tzinfo=timezone.utc),
         window_end=datetime(2027, 2, 11, 0, 0, tzinfo=timezone.utc),
-        include_cancelled=False, limit=2, cursor=cursor,
+        viewer_timezone="UTC", include_cancelled=False, limit=2, cursor=cursor,
     )
     assert len(second) == 1 and has_more2 is False and cursor2 is None
     assert [item.id for item in first + second] == created
@@ -278,14 +312,14 @@ async def test_all_day_pagination_cursor_matches_sql_ordering():
         tenant_id=TENANT_B, owner_id=OWNER_B,
         window_start=datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc),
         window_end=datetime(2026, 11, 2, 0, 0, tzinfo=timezone.utc),
-        include_cancelled=False, limit=1, cursor=None,
+        viewer_timezone="UTC", include_cancelled=False, limit=1, cursor=None,
     )
     assert len(first) == 1 and has_more is True and cursor
     second, cursor2, has_more2 = await repo.list_owned(
         tenant_id=TENANT_B, owner_id=OWNER_B,
         window_start=datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc),
         window_end=datetime(2026, 11, 2, 0, 0, tzinfo=timezone.utc),
-        include_cancelled=False, limit=1, cursor=cursor,
+        viewer_timezone="UTC", include_cancelled=False, limit=1, cursor=cursor,
     )
     assert len(second) == 1 and has_more2 is False and cursor2 is None
     assert [item.id for item in first + second] == [all_day.id, meeting.id]
@@ -344,7 +378,7 @@ async def test_cross_owner_and_cross_tenant_are_not_found():
         tenant_id=TENANT_A, owner_id=OWNER_B,
         window_start=datetime(2027, 2, 10, 0, 0, tzinfo=timezone.utc),
         window_end=datetime(2027, 2, 11, 0, 0, tzinfo=timezone.utc),
-        include_cancelled=True, limit=10, cursor=None,
+        viewer_timezone="UTC", include_cancelled=True, limit=10, cursor=None,
     )
     assert scoped == []
 

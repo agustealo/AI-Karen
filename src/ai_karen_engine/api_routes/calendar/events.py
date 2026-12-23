@@ -61,6 +61,7 @@ def _calendar_http_error(exc: Exception) -> HTTPException:
 async def list_calendar_events(
     from_: datetime = Query(alias="from", description="Window start, tz-aware ISO"),
     to: datetime = Query(description="Window end, tz-aware ISO"),
+    timezone: str = Query(description="Viewer IANA zone for civil-date all-day retrieval"),
     include_cancelled: bool = False,
     limit: int = Query(default=50, ge=1, le=200),
     cursor: str | None = Query(default=None),
@@ -69,7 +70,7 @@ async def list_calendar_events(
     """List owned events overlapping the requested window, in effective order."""
     try:
         return await CalendarEventService().list_owned(
-            user=user, window_start=from_, window_end=to,
+            user=user, window_start=from_, window_end=to, timezone=timezone,
             include_cancelled=include_cancelled, limit=limit, cursor=cursor,
         )
     except (CalendarAuthorizationError, ValueError) as exc:

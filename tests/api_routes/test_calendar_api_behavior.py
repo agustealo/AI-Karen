@@ -125,5 +125,6 @@ def test_invalid_window_and_cursor_surface_as_422(monkeypatch):
     monkeypatch.setattr(CalendarEventService, "list_owned", invalid)
     response = _client().get("/api/calendar/events", params={
         "from": "2026-12-01T00:00:00Z", "to": "2027-12-02T00:00:00Z",
+        "timezone": "UTC",
     })
     assert response.status_code == 422

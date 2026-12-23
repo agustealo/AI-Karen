@@ -38,8 +38,10 @@ class CalendarNotFoundError(LookupError):
 _COLUMNS = """id, tenant_id, owner_id, title, description, location, status,
 starts_at, ends_at, start_date, end_date, timezone, revision, created_at, updated_at"""
 
-_EFFECTIVE_START = "COALESCE(starts_at, (start_date::timestamp AT TIME ZONE timezone))"
-_ALL_DAY_END = "(end_date::timestamp AT TIME ZONE timezone)"
+_EFFECTIVE_START = (
+    "COALESCE(starts_at, (start_date::timestamp"
+    " AT TIME ZONE CAST(:viewer_tz AS text)))"
+)
 
 
 def _canonical(value: Any) -> Any:
@@ -297,20 +299,26 @@ class CalendarEventRepository:
     async def list_owned(
         self, *, tenant_id: UUID, owner_id: UUID,
         window_start: datetime, window_end: datetime,
+        viewer_timezone: str,
         include_cancelled: bool, limit: int, cursor: str | None,
     ) -> tuple[list[CalendarEvent], str | None, bool]:
         params: dict[str, Any] = {
             "tenant": tenant_id, "owner": owner_id,
             "window_start": window_start, "window_end": window_end,
+            "viewer_tz": viewer_timezone,
             "include_cancelled": include_cancelled,
         }
+        # All-day events are civil dates: inclusion is a date-range overlap in
+        # the viewer's zone, never an instant conversion of the stored dates.
         overlap = (
             "((starts_at IS NOT NULL"
             " AND starts_at < CAST(:window_end AS timestamptz)"
             " AND ends_at > CAST(:window_start AS timestamptz))"
-            f" OR (starts_at IS NULL AND {_EFFECTIVE_START}"
-            " < CAST(:window_end AS timestamptz)"
-            f" AND {_ALL_DAY_END} > CAST(:window_start AS timestamptz)))"
+            " OR (starts_at IS NULL"
+            " AND start_date < ((CAST(:window_end AS timestamptz)"
+            " AT TIME ZONE CAST(:viewer_tz AS text))::date)"
+            " AND end_date > ((CAST(:window_start AS timestamptz)"
+            " AT TIME ZONE CAST(:viewer_tz AS text))::date)))"
         )
         cursor_predicate = ""
         if cursor is not None:

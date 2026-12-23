@@ -7,11 +7,12 @@ No UI, chat, recurrence, Jobs/Planner projections, reminders or external sync.
 
 ## Contract
 
-`docs/architecture/personal-calendar-events-authority.md` (v2) records the
+`docs/architecture/personal-calendar-events-authority.md` (v3) records the
 approved decisions and the corrections: all-day representation from the first
-migration, cursor pagination, PATCH null semantics, fingerprint scope, receipt
-authorization recheck, lifecycle statement, and the reconciliation note that
-`1843ac196` / `5ca391ea2` are absent from this repository and origin.
+migration, civil-date retrieval for all-day events in the viewer's zone, cursor
+pagination, PATCH null semantics, fingerprint scope, receipt authorization
+recheck, lifecycle statement, and the reconciliation note that `1843ac196` /
+`5ca391ea2` are absent from this repository and origin.
 
 ## Implementation
 
@@ -52,12 +53,15 @@ Focused suites inside `ai-karen-api:latest` with the worktree mounted and real
 python -m pytest tests/core/calendar tests/api_routes/test_calendar_api_behavior.py \
   tests/integration/test_personal_calendar_live.py tests/core/planner \
   tests/core/runtime/test_planner_policy_authorization.py -q
-105 passed
+106 passed
 ```
 
 The live module covers, on real PostgreSQL: create/replay/receipt, changed
 payload conflict, PATCH merge and stale revision, terminal cancellation,
-all-day and cross-midnight window membership, cursor continuation without
+all-day and cross-midnight window membership, civil-date all-day retrieval
+across the dateline (a Honolulu January 1 birthday found from Kiritimati and
+absent from the same instants interpreted as a Honolulu civil day), cursor
+continuation without
 silent truncation (including an ambiguous-midnight Havana all-day case whose
 cursor comes from the SQL effective-start column), concurrent updates with
 exactly one winner, restart read-back, cross-owner/cross-tenant not-found, and

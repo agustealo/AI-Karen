@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ai_karen_engine.auth.models import UserData
 from ai_karen_engine.auth.rbac_middleware import Permission, get_rbac_manager
@@ -123,8 +124,8 @@ class CalendarEventService:
 
     async def list_owned(
         self, *, user: UserData, window_start: datetime, window_end: datetime,
-        include_cancelled: bool = False, limit: int = DEFAULT_LIMIT,
-        cursor: str | None = None,
+        timezone: str, include_cancelled: bool = False,
+        limit: int = DEFAULT_LIMIT, cursor: str | None = None,
     ) -> CalendarEventPage:
         identity = CalendarPrincipal.from_authenticated_user(user)
         _authorize(user, Permission.CALENDAR_READ)
@@ -136,12 +137,17 @@ class CalendarEventService:
             raise ValueError("Calendar window must end after it starts")
         if window_end - window_start > MAX_WINDOW:
             raise ValueError("Calendar window exceeds 366 days")
+        try:
+            ZoneInfo(timezone)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError("Unknown calendar viewer timezone") from exc
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_LIMIT:
             raise ValueError("Calendar limit must be between 1 and 200")
         events, next_cursor, has_more = await self._repository.list_owned(
             tenant_id=identity.tenant_id, owner_id=identity.owner_id,
             window_start=window_start, window_end=window_end,
-            include_cancelled=include_cancelled, limit=limit, cursor=cursor,
+            viewer_timezone=timezone, include_cancelled=include_cancelled,
+            limit=limit, cursor=cursor,
         )
         return CalendarEventPage(
             items=events, next_cursor=next_cursor, has_more=has_more,

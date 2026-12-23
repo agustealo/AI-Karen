@@ -109,20 +109,26 @@ def test_window_and_limit_bounds_are_enforced(monkeypatch):
     with pytest.raises(ValueError):
         asyncio.run(service.list_owned(
             user=_user(), window_start=start, window_end=start + timedelta(days=367),
+            timezone="UTC",
         ))
     with pytest.raises(ValueError):
         asyncio.run(service.list_owned(
             user=_user(), window_start=start, window_end=start + timedelta(days=1),
-            limit=0,
+            timezone="UTC", limit=0,
         ))
     with pytest.raises(ValueError):
         asyncio.run(service.list_owned(
             user=_user(), window_start=start.replace(tzinfo=None),
-            window_end=start + timedelta(days=1),
+            window_end=start + timedelta(days=1), timezone="UTC",
+        ))
+    with pytest.raises(ValueError):
+        asyncio.run(service.list_owned(
+            user=_user(), window_start=start, window_end=start + timedelta(days=1),
+            timezone="Mars/Olympus_Mons",
         ))
     page = asyncio.run(service.list_owned(
         user=_user(), window_start=start, window_end=start + timedelta(days=1),
-        limit=2,
+        timezone="UTC", limit=2,
     ))
     assert isinstance(page, CalendarEventPage)
     assert page.items == [] and page.has_more is False and page.next_cursor is None
