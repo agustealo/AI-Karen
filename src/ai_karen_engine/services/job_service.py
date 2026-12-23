@@ -359,6 +359,8 @@ class JobService:
         if not raw_steps:
             raise JobTemplateExportUnavailable("Job has no steps to export")
 
+        resolved_name_ids: Dict[str, str] = {}
+
         async def _library_name(task_id: Any, index: int, role: str) -> str:
             clean_id = str(task_id or "").strip()
             task = (
@@ -372,6 +374,12 @@ class JobService:
                 raise JobTemplateExportUnavailable(
                     f"Job step {index + 1} {role} task is unavailable; "
                     "the template would carry an unresolvable reference"
+                )
+            known_id = resolved_name_ids.setdefault(name, clean_id)
+            if known_id != clean_id:
+                raise JobTemplateExportUnavailable(
+                    f"Distinct saved tasks share the name {name!r}; "
+                    "the template reference would be ambiguous"
                 )
             return name
 

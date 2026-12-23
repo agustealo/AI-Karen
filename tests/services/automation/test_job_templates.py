@@ -235,6 +235,20 @@ async def test_import_renders_template_through_canonical_create_job(workspace, m
 
 
 @pytest.mark.asyncio
+async def test_import_never_inherits_scheduling_trigger(workspace, monkeypatch):
+    service, repo, user = workspace
+    monkeypatch.setattr(job_service, "task_structured_output_qualified", lambda: True)
+    document = _template_document()
+    document["trigger"] = "0 * * * *"
+
+    await service.import_job_template(
+        document, task_map=dict(_FULL_TASK_MAP), user_context=user,
+    )
+
+    assert repo.created_job["trigger"] == "Manual Run"
+
+
+@pytest.mark.asyncio
 async def test_import_fails_before_creation_on_unmapped_reference(workspace):
     service, repo, user = workspace
 

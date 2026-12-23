@@ -267,10 +267,13 @@ def render_template_to_job_request(
 
     override_name = str(name or "").strip()
     override_description = str(description or "").strip()
+    # A template never carries scheduling authority. Its trigger text is
+    # informational only; imported jobs always start as manual definitions so
+    # an imported document cannot silently schedule itself.
     return {
         "name": override_name or document.name,
         "description": override_description or document.description,
-        "trigger": document.trigger,
+        "trigger": "Manual Run",
         "tasks": tasks,
     }
 
