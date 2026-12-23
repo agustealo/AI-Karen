@@ -29,6 +29,7 @@ from ai_karen_engine.core.calendar.contracts import (
     PersistedCalendarEventReceipt,
     SeriesSplit,
 )
+from ai_karen_engine.core.calendar.agenda import AgendaPage, AgendaSourceType, TemporalAgendaService
 from ai_karen_engine.middleware.correlation_middleware import get_request_correlation_id
 from ai_karen_engine.persistence.repositories.calendar_event_repository import (
     CalendarConflictError,
@@ -77,6 +78,31 @@ async def calendar_capabilities(
         and manager.has_permission(user, Permission.CALENDAR_WRITE)
     )
     return {"read": can_read, "write": can_write}
+
+
+@router.get("/agenda", response_model=AgendaPage)
+async def unified_agenda(
+    from_: datetime = Query(alias="from", description="Window start, tz-aware ISO"),
+    to: datetime = Query(description="Window end, tz-aware ISO"),
+    timezone: str = Query(description="Viewer IANA zone"),
+    sources: list[str] | None = Query(
+        default=None, description="calendar, planner, scheduler",
+    ),
+    limit: int = Query(default=200, ge=1, le=500),
+    user: UserData = Depends(get_current_user),
+) -> AgendaPage:
+    """Read-only unified projection; mutations route back to each authority."""
+    try:
+        requested = (
+            [AgendaSourceType(value) for value in sources]
+            if sources is not None else None
+        )
+        return await TemporalAgendaService().agenda(
+            user=user, window_start=from_, window_end=to, timezone=timezone,
+            sources=requested, limit=limit,
+        )
+    except (CalendarAuthorizationError, ValueError) as exc:
+        raise _calendar_http_error(exc) from exc
 
 
 @router.get("/events", response_model=CalendarEventPage)
