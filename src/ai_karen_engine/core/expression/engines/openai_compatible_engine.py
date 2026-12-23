@@ -267,7 +267,8 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
                 else "provider_execution_failed"
             )
             logger.warning(
-                "expression_provider_execution_failed",
+                "expression_provider_execution_failed reason=%s",
+                safe_reason,
                 extra={
                     "engine_id": self.engine_id,
                     "provider_id": provider_id,

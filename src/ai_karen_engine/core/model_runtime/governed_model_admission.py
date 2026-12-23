@@ -368,6 +368,7 @@ class GovernedToolModelAdmission:
                 context=self.authenticated_context,
                 plan=self.plan,
                 expression_policies=get_expression_settings().policies,
+                provider_id=endpoint.provider_id,
             ):
                 raise PermissionError("governed_external_model_execution_denied")
         if not await self.meter.reserve_model_execution(
