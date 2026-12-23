@@ -28,6 +28,10 @@ type KarenOwnedThreadResponse = {
   omitted_rich_message_count?: unknown;
   history_window_has_older?: unknown;
   history_window_message_limit?: unknown;
+  // KUX-03: set when the conversation restored but at least one execution
+  // receipt could not be verified and was withheld.
+  history_degraded?: unknown;
+  unattested_message_count?: unknown;
 };
 
 type KarenRecoveredTranscript = {
@@ -277,6 +281,7 @@ export function KarenCopilotHistoryGate({
   const [textContinuationActive, setTextContinuationActive] = useState(false);
   const [continuationWindowHasOlder, setContinuationWindowHasOlder] = useState(false);
   const [textContinuationStatus, setTextContinuationStatus] = useState<string | null>(null);
+  const [historyDegradedNotice, setHistoryDegradedNotice] = useState<string | null>(null);
   // Explicit click is required per mount. A normal history GET cannot enter
   // this mode or trigger a provider run.
   const textContinuationRequested = useRef(false);
@@ -393,6 +398,18 @@ export function KarenCopilotHistoryGate({
             setTextContinuationStatus(null);
             setTranscript(null);
             setError(null);
+            setHistoryDegradedNotice(
+              snapshot.history_degraded === true
+                ? "Restored from durable history. " +
+                  (typeof snapshot.unattested_message_count === "number" &&
+                   Number.isInteger(snapshot.unattested_message_count) &&
+                   snapshot.unattested_message_count > 0
+                    ? String(snapshot.unattested_message_count) + " "
+                    : "Some ") +
+                  "execution receipt(s) could not be verified and were withheld. " +
+                  "Saved text is shown without cards, citations, attachments or tool activity."
+                : null,
+            );
             setLoaded(conversationId);
             restored = true;
           } catch (error: unknown) {
@@ -453,6 +470,7 @@ export function KarenCopilotHistoryGate({
             } else {
               setTranscript(null);
             }
+            setHistoryDegradedNotice(null);
             if (!cancelled && !restoreQueued) {
               if (continuationDenied) {
                 setTextContinuationStatus(
@@ -680,6 +698,12 @@ export function KarenCopilotHistoryGate({
               {checkingRecovery ? "Checking saved run…" : "Refresh saved run and history"}
             </button>
           </section>
+        )}
+        {historyDegradedNotice && (
+          <p role="status" data-testid="karen-history-degraded-banner"
+            className="border-b border-border/60 px-4 py-2 text-xs text-muted-foreground">
+            {historyDegradedNotice}
+          </p>
         )}
         {textContinuationActive && (
           <p role="status" data-testid="karen-text-continuation-banner"

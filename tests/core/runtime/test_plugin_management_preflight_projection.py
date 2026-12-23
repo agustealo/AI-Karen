@@ -197,8 +197,12 @@ def test_completed_and_attested_management_status_roundtrips_without_secret_leak
 
 
 def test_missing_completed_run_attestation_never_replays_management_preview():
-    with pytest.raises(UnreplayableHistory, match="unattested_runtime_metadata"):
-        project_owned_history(saved(metadata()), attestations={})
+    snapshot = saved(metadata())
+    restored = project_owned_history(snapshot, attestations={})
+    assert restored["history_degraded"] is True
+    assert restored["replayEvents"] == []
+    assert restored["messages"][0]["content"] == snapshot.messages[0].content
+    assert "vault://" not in str(restored)
 
 
 def test_explicit_text_only_continuation_omits_but_does_not_invent_rich_status():

@@ -278,8 +278,13 @@ def test_generated_document_receipt_rejects_unmatched_or_unsafe_metadata(change)
 def test_document_creation_receipt_cannot_bypass_exact_run_attestation():
     message = assistant(generated_document_metadata())
     transcript = saved([message])
-    with pytest.raises(UnreplayableHistory, match="unattested_runtime_metadata"):
-        project_owned_history(transcript, attestations={})
+    restored = project_owned_history(transcript, attestations={})
+    assert restored["history_degraded"] is True
+    assert restored["unattested_message_count"] == 1
+    assert restored["messages"][0]["content"] == message.content
+    assert restored["replayEvents"] == []
+    assert "generated.txt" not in str(restored)
+    assert "55555555-5555-4555-8555-555555555555" not in str(restored)
     proof = attested(transcript)
     message.content = "Changed answer after commit"
     with pytest.raises(UnreplayableHistory, match="modified_attested_message"):
@@ -465,8 +470,10 @@ def test_source_composition_cannot_expand_saved_evidence(mutation):
 
 def test_source_composition_requires_completed_run_attestation():
     snapshot = saved([assistant(composed_source_metadata())])
-    with pytest.raises(UnreplayableHistory, match="unattested_runtime_metadata"):
-        project_owned_history(snapshot, attestations={})
+    restored = project_owned_history(snapshot, attestations={})
+    assert restored["history_degraded"] is True
+    assert restored["replayEvents"] == []
+    assert restored["messages"][0]["content"] == snapshot.messages[0].content
 
 
 def test_unattested_source_rich_search_remains_closed():
@@ -475,8 +482,11 @@ def test_unattested_source_rich_search_remains_closed():
         **receipt(), "structured_content": {"presentation": part},
         "verified_presentations_v1": [part], "sources": [_search_source()],
     })])
-    with pytest.raises(UnreplayableHistory, match="unattested_runtime_metadata"):
-        project_owned_history(snap, attestations={})
+    restored = project_owned_history(snap, attestations={})
+    assert restored["history_degraded"] is True
+    assert restored["replayEvents"] == []
+    assert "example.org" not in str(restored)
+    assert "CANONICAL-PRIVATE-CONTENT" not in str(restored)
 
 
 def test_weather_with_bounded_provider_sources_does_not_trigger_409():
@@ -524,18 +534,22 @@ def test_identical_presentation_does_not_bypass_completed_run_attestation():
         "structured_content": {"presentation": surface},
         "verified_presentations_v1": [surface],
     })])
-    with pytest.raises(UnreplayableHistory, match="unattested_runtime_metadata"):
-        project_owned_history(transcript, attestations={})
+    restored = project_owned_history(transcript, attestations={})
+    assert restored["history_degraded"] is True
+    assert restored["replayEvents"] == []
+    assert restored["messages"][0]["content"] == transcript.messages[0].content
 
 
-@pytest.mark.parametrize("proof", [
-    {}, {"wrong": (REQUEST_ID, "0" * 64)},
-    {ASSISTANT_ID: ("different-request", "0" * 64)},
-])
-def test_fake_runtime_metadata_is_not_a_replay_capability(proof):
+def test_fake_runtime_metadata_is_not_a_replay_capability():
+    transcript = saved([assistant(receipt())])
+    for proof in ({}, {"wrong": (REQUEST_ID, "0" * 64)}):
+        restored = project_owned_history(transcript, attestations=proof)
+        assert restored["history_degraded"] is True
+        assert restored["replayEvents"] == []
+        assert restored["messages"][0]["content"] == transcript.messages[0].content
     with pytest.raises(UnreplayableHistory, match="unattested_runtime_metadata"):
         project_owned_history(
-            saved([assistant(receipt())]), attestations=proof,
+            transcript, attestations={ASSISTANT_ID: ("different-request", "0" * 64)},
         )
 
 
@@ -593,8 +607,12 @@ def test_explicit_text_continuation_requires_exact_attestation_for_unsupported_r
 def test_text_continuation_rejects_missing_or_modified_completed_run_attestation():
     original = assistant({**receipt(), "attachments": [{"private": "hidden"}]})
     snapshot = saved([original])
-    with pytest.raises(UnreplayableHistory, match="unattested_runtime_metadata"):
-        project_owned_history(snapshot, attestations={}, text_continuation=True)
+    restored = project_owned_history(
+        snapshot, attestations={}, text_continuation=True,
+    )
+    assert restored["history_degraded"] is True
+    assert restored["replayEvents"] == []
+    assert "hidden" not in str(restored)
 
     proof = attested(snapshot)
     original.content = "Edited original answer"
@@ -786,9 +804,13 @@ def test_attested_degraded_direct_search_restores_without_409_and_withholds_raw_
     assert projected["messages"][0]["content"] == assistant.content
     assert not any(ev.get("name") == "karen.presentation.v1" for ev in projected["replayEvents"])
 
-    # Without completed-run attestation, degraded search metadata still fails closed.
-    with pytest.raises(UnreplayableHistory, match="unattested_runtime_metadata"):
-        project_owned_history(saved([assistant]), attestations={})
+    # Without completed-run attestation, degraded search metadata is withheld
+    # but the canonical text still restores (KUX-03).
+    without_proof = project_owned_history(saved([assistant]), attestations={})
+    assert without_proof["history_degraded"] is True
+    assert without_proof["replayEvents"] == []
+    assert without_proof["messages"][0]["content"] == assistant.content
+    assert "en.wikipedia.org" not in str(without_proof)
 
 
 def _citation_message():
@@ -870,8 +892,11 @@ def test_verified_citations_cannot_expand_committed_evidence(mutation):
 def test_verified_citation_receipt_requires_completed_digest():
     message = _citation_message()
     snapshot = saved([message])
-    with pytest.raises(UnreplayableHistory, match="unattested_runtime_metadata"):
-        project_owned_history(snapshot, attestations={})
+    without_proof = project_owned_history(snapshot, attestations={})
+    assert without_proof["history_degraded"] is True
+    assert without_proof["replayEvents"] == []
+    assert without_proof["messages"][0]["content"] == message.content
+    assert "private source excerpt" not in str(without_proof)
     proof = attested(snapshot)
     message.metadata["private_mutation"] = "changed after commit"
     with pytest.raises(UnreplayableHistory, match="modified_attested_message"):
@@ -898,8 +923,11 @@ def test_attachment_receipt_cannot_restore_until_governed_projection_exists():
     text_only = project_owned_history(snapshot, attestations=proof, text_continuation=True)
     assert text_only["replayEvents"] == []
     assert "private-reference" not in str(text_only)
-    with pytest.raises(UnreplayableHistory):
-        project_owned_history(snapshot, attestations={}, text_continuation=True)
+    without_proof = project_owned_history(snapshot, attestations={}, text_continuation=True)
+    assert without_proof["history_degraded"] is True
+    assert without_proof["replayEvents"] == []
+    assert without_proof["messages"][0]["content"] == snapshot.messages[0].content
+    assert "private-reference" not in str(without_proof)
 
 
 def test_attested_attachment_history_projects_count_without_private_reference():
@@ -1059,9 +1087,12 @@ def test_attested_bounded_direct_capability_status_restores_without_forging_pres
         ev.get("name") == "karen.presentation.v1" for ev in projected["replayEvents"]
     )
 
-    # Without completed-run attestation, it must still fail closed.
-    with pytest.raises(UnreplayableHistory, match="unattested_runtime_metadata"):
-        project_owned_history(snapshot, attestations={})
+    # Without completed-run attestation, the text restores with the bounded
+    # status withheld (KUX-03).
+    without_proof = project_owned_history(snapshot, attestations={})
+    assert without_proof["history_degraded"] is True
+    assert without_proof["replayEvents"] == []
+    assert without_proof["messages"][0]["content"] == "Verified original answer"
 
 
 def test_attested_unverified_standalone_save_restores_only_bounded_text():
@@ -1088,8 +1119,10 @@ def test_attested_unverified_standalone_save_restores_only_bounded_text():
         "karen.standalone_task_save_receipt.v1", "karen.standalone_task_proposal.v1",
         "karen.automation_receipt.v1", "karen.presentation.v1",
     } for event in projected["replayEvents"])
-    with pytest.raises(UnreplayableHistory, match="unattested_runtime_metadata"):
-        project_owned_history(snapshot, attestations={})
+    without_proof = project_owned_history(snapshot, attestations={})
+    assert without_proof["history_degraded"] is True
+    assert without_proof["replayEvents"] == []
+    assert without_proof["messages"][0]["content"] == answer
     msg.content = "Task saved"
     with pytest.raises(UnreplayableHistory, match="modified_attested_message"):
         project_owned_history(snapshot, attestations=proof)
