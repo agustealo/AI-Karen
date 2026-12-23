@@ -8,6 +8,9 @@ import pytest
 
 from ai_karen_engine.auth.models import UserData
 from ai_karen_engine.core.calendar.contracts import CalendarEvent, CalendarEventPage
+from ai_karen_engine.core.calendar.agenda import (
+    AgendaItem, AgendaPage, AgendaSourceStatus, AgendaSourceType, AgendaTemporalKind,
+)
 from ai_karen_engine.core.cortex.routing_intents import resolve_capability_decision
 from ai_karen_engine.core.runtime import personal_calendar_capability as cap
 from ai_karen_engine.server.config import settings
@@ -107,6 +110,8 @@ def test_routing_covers_calendar_intents_without_model_only_success():
         "What am I doing today?": "calendar.read",
         "What is on my calendar tomorrow?": "calendar.read",
         "Show my agenda for Friday": "calendar.read",
+        "What is Karen doing today?": "calendar.read",
+        "What did Karen complete yesterday?": "calendar.read",
         "Schedule a meeting tomorrow at 10.": "calendar.create",
         "Move my dentist appointment to Monday at 3pm": "calendar.update",
         "Cancel my dentist appointment on Friday": "calendar.cancel",
@@ -196,6 +201,89 @@ async def test_timezone_is_required_before_any_calendar_call():
     )
     assert out.error == "calendar_timezone_required"
     assert service.calls == []
+
+
+@pytest.mark.asyncio
+async def test_unified_agenda_read_reports_every_authorized_source():
+    page = AgendaPage(
+        window_start=datetime.now(timezone.utc),
+        window_end=datetime.now(timezone.utc) + timedelta(days=1),
+        timezone="America/New_York",
+        items=[
+            AgendaItem(
+                source_type=AgendaSourceType.SCHEDULER, source_id="cron-1",
+                occurrence_id="2026-12-24T12:00:00Z", title="Jamaica news",
+                temporal_kind=AgendaTemporalKind.SCHEDULE,
+                starts_at=datetime.now(timezone.utc), timezone="America/New_York",
+                status="scheduled", allowed_actions=["pause"], revision=1,
+            ),
+            AgendaItem(
+                source_type=AgendaSourceType.PLANNER, source_id="commitment-1",
+                title="Submit report", temporal_kind=AgendaTemporalKind.DEADLINE,
+                starts_at=datetime.now(timezone.utc) + timedelta(hours=2),
+                timezone="America/New_York", status="todo",
+                allowed_actions=["complete"], revision=1,
+            ),
+        ],
+        sources=[
+            AgendaSourceStatus(source_type=AgendaSourceType.CALENDAR, status="ok"),
+            AgendaSourceStatus(source_type=AgendaSourceType.PLANNER, status="ok"),
+            AgendaSourceStatus(source_type=AgendaSourceType.SCHEDULER, status="ok"),
+            AgendaSourceStatus(source_type=AgendaSourceType.EXECUTION, status="ok"),
+        ],
+        partial=False,
+    )
+
+    class _Agenda:
+        def __init__(self):
+            self.calls = []
+
+        async def agenda(self, **kwargs):
+            self.calls.append(kwargs)
+            return page
+
+    agenda = _Agenda()
+    out = await cap.execute_calendar_capability(
+        request=_request("What am I doing today?", _user()),
+        decision=SimpleNamespace(intent="calendar.read"),
+        plan=_plan("calendar.read"), meter=_Meter(), agenda_service=agenda,
+    )
+    assert out.success is True
+    assert "[Automation]" in out.text and "[Due]" in out.text
+    assert out.payload["agenda_partial"] is False
+    assert len(out.payload["agenda_sources"]) == 4
+    assert len(agenda.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_unified_agenda_read_discloses_a_failed_source():
+    page = AgendaPage(
+        window_start=datetime.now(timezone.utc),
+        window_end=datetime.now(timezone.utc) + timedelta(days=1),
+        timezone="America/New_York",
+        items=[],
+        sources=[
+            AgendaSourceStatus(source_type=AgendaSourceType.CALENDAR, status="ok"),
+            AgendaSourceStatus(
+                source_type=AgendaSourceType.PLANNER, status="unavailable",
+                error="planner_projection_failed",
+            ),
+        ],
+        partial=True,
+    )
+
+    class _Agenda:
+        async def agenda(self, **kwargs):
+            return page
+
+    out = await cap.execute_calendar_capability(
+        request=_request("What am I doing today?", _user()),
+        decision=SimpleNamespace(intent="calendar.read"),
+        plan=_plan("calendar.read"), meter=_Meter(), agenda_service=_Agenda(),
+    )
+    assert out.success is True
+    assert "Some sources were unavailable: planner" in out.text
+    assert out.payload["agenda_partial"] is True
 
 
 @pytest.mark.asyncio

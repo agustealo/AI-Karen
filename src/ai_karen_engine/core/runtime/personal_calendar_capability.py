@@ -90,6 +90,8 @@ def parse_day(text: str, today: date) -> Optional[date]:
         except ValueError:
             return None
     lowered = text.casefold()
+    if re.search(r"\byesterday\b", lowered):
+        return today - timedelta(days=1)
     if re.search(r"\btoday\b", lowered):
         return today
     if re.search(r"\btomorrow\b", lowered):
@@ -250,6 +252,7 @@ async def execute_calendar_capability(
     *, request: Any, decision: Any, plan: Any, meter: Any,
     resolved_context: Optional[dict] = None,
     service: Any = None,
+    agenda_service: Any = None,
 ) -> Any:
     from ai_karen_engine.core.runtime.direct_capability_executor import (
         DirectCapabilityResult,
@@ -307,6 +310,47 @@ async def execute_calendar_capability(
             day = parse_day(text, now_local.date()) or now_local.date()
             start = datetime.combine(day, time.min, tzinfo=zone)
             end = start + timedelta(days=7 if re.search(r"\bweek\b", text, re.I) else 1)
+            if agenda_service is not None or service is None:
+                # One authorized unified projection over calendar, planner,
+                # scheduler and execution owners. The calendar never executes
+                # a scheduled entry just because it appears in the window.
+                from ai_karen_engine.core.calendar.agenda import TemporalAgendaService
+
+                agenda = agenda_service or TemporalAgendaService()
+                page = await agenda.agenda(
+                    user=principal,
+                    window_start=start.astimezone(dt_timezone.utc),
+                    window_end=end.astimezone(dt_timezone.utc),
+                    timezone=zone_name,
+                )
+                if not page.items:
+                    summary = f"You have nothing scheduled for {day.isoformat()}."
+                else:
+                    labels = {
+                        "calendar": "Event", "planner": "Due",
+                        "scheduler": "Automation", "execution": "Run",
+                    }
+                    lines = []
+                    for item in page.items[:20]:
+                        if item.starts_at is not None:
+                            when = item.starts_at.astimezone(zone).strftime("%a %H:%M")
+                        elif item.start_date is not None:
+                            when = f"all day {item.start_date.isoformat()}"
+                        else:
+                            when = "no time"
+                        lines.append(f"- {when}: [{labels.get(item.source_type.value, item.source_type.value)}] {item.title}")
+                    summary = "Agenda for " + day.isoformat() + ":\n" + "\n".join(lines)
+                failed = [s.source_type.value for s in page.sources if s.status != "ok"]
+                if failed:
+                    summary += "\nSome sources were unavailable: " + ", ".join(failed) + "."
+                return result(
+                    success=True, text=summary, payload={
+                        "agenda_items": [item.model_dump(mode="json") for item in page.items],
+                        "agenda_sources": [s.model_dump(mode="json") for s in page.sources],
+                        "agenda_partial": page.partial,
+                        "calendar_status": "read",
+                    },
+                )
             page = await calendar.list_owned(
                 user=principal, window_start=start.astimezone(dt_timezone.utc),
                 window_end=end.astimezone(dt_timezone.utc), timezone=zone_name,
