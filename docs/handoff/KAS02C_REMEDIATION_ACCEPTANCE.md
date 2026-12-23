@@ -73,10 +73,34 @@ Follow-ups required for KAS-02C:
   real synthesized briefing and citation preservation;
 - then run the authenticated consumer acceptance and record PASS/FAIL per case.
 
+## Attempt 2 — fallback budget and job acceptance (PR #1654 + this slice)
+
+After the provider budget fix (#1654) and the job eligible-fallback policy in
+this slice:
+
+| Check | Observed |
+|---|---|
+| Provider fallback | a hung primary attempt is cancelled at the reserved cap; later engines run; explicit and automatic fallback both produced model output |
+| Job step 1 (research) | real retrieved search evidence (`Retrieved evidence`, headlines/URLs), `status=ok`, `accepted=true` |
+| Job step 2 (synthesis) | binding receipts persisted (research 1050 B, citations 513 B, SHA-256); step completed mechanically |
+| Job record | `status=Success` on the run whose synthesis produced `"I apologize, but I cannot assist with that request."` |
+| Degraded fallback acceptance | a DEGRADED result with `model_engine_fallback`/`provider_fallback` provenance and usable text is accepted as degraded evidence; bare degraded results still fail closed |
+
+**KAS-02C consumer acceptance remains NOT_RUN.** A green job record is not a
+qualified briefing: the only locally available synthesis models are
+`qwen2.5-coder:1.5b` (refuses this content), `qwen3.5:0.8b` (timed out after
+349 s through the gateway) and other sub-2 GB models. The Hermes path is still
+not qualified on this host. Local generation was raised from 512 to 1024 tokens
+in the untracked stack `.env` to remove truncation; that is environment
+provisioning, not a shipped default.
+
+To close KAS-02C: qualify one capable synthesis provider (Hermes restored or a
+larger local model), give the synthesis task a machine-checkable deliverable
+contract, and rerun create → save → execute → inspect with citation
+preservation. Fixture and binding tests must not be promoted to this result.
+
 ## Repository evidence
 
-- Branch `feat/workflow-data-binding-kas02`, commits `27d2910da` and `533608409`.
-- Targeted suites: agent authority + direct live-read routing. Job/binding
-  suites were run on the same branch before the final routing correction
-  (68 passed); the routing correction is covered by
-  `tests/core/cortex/test_direct_live_read_routing.py`.
+- Branches: `feat/job-fallback-acceptance-kas02c` (this slice); `fix/provider-fallback-budget` (#1654, merged `47c524048`); `feat/workflow-data-binding-kas02` (#1653, merged `15e02b5fc`).
+- Targeted suites: `test_job_execution.py` + `test_job_bindings.py` 36 passed;
+  expression fallback suite 58 passed (#1654).
