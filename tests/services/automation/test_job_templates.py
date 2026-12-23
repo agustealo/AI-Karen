@@ -175,6 +175,20 @@ async def test_export_builds_allowlisted_portable_document(workspace):
 
 
 @pytest.mark.asyncio
+async def test_export_fails_closed_when_a_step_has_data_bindings(workspace):
+    service, repo, user = workspace
+    job = _stored_job()
+    job["tasks"][1]["inputs"] = [{
+        "name": "evidence", "type": "string",
+        "source": {"step": 0, "field": "answer"}, "required": True,
+    }]
+    repo.jobs["job-bound"] = job
+
+    with pytest.raises(JobTemplateExportUnavailable, match="template v1"):
+        await service.export_job_template("job-bound", user_context=user)
+
+
+@pytest.mark.asyncio
 async def test_export_fails_closed_on_unresolved_task_reference(workspace):
     service, repo, user = workspace
     stored = _stored_job()

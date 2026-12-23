@@ -38,6 +38,11 @@ from ai_karen_engine.persistence.repositories.automation_repository import (
     get_automation_repository,
     job_machine_verification_receipt,
 )
+from ai_karen_engine.services.automation.job_bindings import (
+    JobBindingError,
+    normalize_step_inputs,
+    resolve_step_inputs,
+)
 from ai_karen_engine.services.automation.legacy_job_migration import (
     LegacyAutomationMigrationRequired,
     assert_legacy_job_cutover_complete,
@@ -171,6 +176,7 @@ class JobService:
                     {"when": step.get("when"), "else_task_id": step.get("else_task_id")}
                     if step.get("when") is not None else {}
                 ),
+                **({"inputs": step.get("inputs")} if step.get("inputs") else {}),
                 **({"review_required": True} if str(task.get("acceptanceCriteria") or "").strip() else {}),
             })
         acceptance_error = record.get("last_error")
@@ -307,9 +313,24 @@ class JobService:
                 raise ValueError(
                     f"Job step {index + 1} instructions exceed 4000 characters"
                 )
+            try:
+                step_inputs = normalize_step_inputs(
+                    raw_step.get("inputs"), step_index=index,
+                    step_contracts=contracts,
+                )
+            except JobBindingError as exc:
+                raise ValueError(str(exc)) from exc
+            for binding in step_inputs:
+                source_step = int(binding["source"]["step"])
+                if raw_tasks[source_step].get("when") is not None:
+                    raise ValueError(
+                        f"Job step {index + 1} input {binding['name']!r} cannot bind "
+                        "from a conditional step; its output contract depends on the branch"
+                    )
             normalized_tasks.append({
                 "task_id": task_id,
                 "instructions": instructions,
+                **({"inputs": step_inputs} if step_inputs else {}),
                 **({"when": condition, "else_task_id": alternate} if condition is not None else {}),
             })
 
@@ -385,6 +406,11 @@ class JobService:
 
         steps: List[JobTemplateStep] = []
         for index, raw_step in enumerate(raw_steps):
+            if raw_step.get("inputs"):
+                raise JobTemplateExportUnavailable(
+                    f"Job step {index + 1} has input bindings; template v1 cannot "
+                    "represent them and would lose the data flow"
+                )
             primary_name = await _library_name(raw_step.get("task_id"), index, "primary")
             condition = raw_step.get("when")
             alternate_name: Optional[str] = None
@@ -521,6 +547,8 @@ class JobService:
                 elif alternate:
                     raise JobExecutionError("Alternate task requires a condition")
             observed_outputs: Dict[int, Dict[str, Any]] = {}
+            observed_results: Dict[int, Any] = {}
+            accepted_steps: set[int] = set()
             for index, step in enumerate(steps):
                 # Check authority again before each AI-bearing step. This is
                 # not a grant of tool permissions or a new session witness.
@@ -538,6 +566,15 @@ class JobService:
                 task_id, saved_task, contract = await resolve_step(index, chosen)
                 contracts[index] = contract
                 step_name = str(saved_task.get("name") or f"Step {index + 1}")
+                try:
+                    bound_inputs, binding_receipts = resolve_step_inputs(
+                        step.get("inputs") or [], results=observed_results,
+                        accepted_steps=accepted_steps,
+                    )
+                except JobBindingError as exc:
+                    raise JobExecutionError(
+                        f"Job step {index + 1} input binding failed: {exc}"
+                    ) from exc
                 # Preserve the saved Task Definition as the source of truth while
                 # giving this job step a distinct runtime identity.
                 inline_task = dict(saved_task)
@@ -572,9 +609,14 @@ class JobService:
                     raise JobClaimLost("Job step dispatch evidence unavailable") from exc
                 if not dispatched:
                     raise JobClaimLost("Job step dispatch lost its durable ownership")
+                runtime_kwargs = {
+                    "user": user, "request_id": correlation_id,
+                    "correlation_id": correlation_id,
+                }
+                if bound_inputs:
+                    runtime_kwargs["bound_inputs"] = bound_inputs
                 runtime_result = await execute_task_definition(
-                    inline_task, user=user,
-                    request_id=correlation_id, correlation_id=correlation_id,
+                    inline_task, **runtime_kwargs,
                 )
                 if runtime_result.metadata.correlation_id != correlation_id:
                     raise JobClaimLost("Job step runtime identity could not be established")
@@ -595,6 +637,7 @@ class JobService:
                         step_index=index, phase="observed", task_definition_id=task_id,
                         runtime_status=runtime_result.status.value, runtime_completed=success,
                         machine_verification=verification,
+                        input_bindings=binding_receipts,
                     )
                 except Exception as exc:
                     raise JobClaimLost("Job step result evidence unavailable") from exc
@@ -610,9 +653,13 @@ class JobService:
                     "runtime_task_id": runtime_result.metadata.correlation_id,
                     "status": runtime_result.status.value,
                     "response": runtime_result.answer if success else None,
+                    "input_bindings": binding_receipts,
                 })
                 if not success:
                     raise JobExecutionError(f"Job step {index + 1} did not complete")
+                observed_results[index] = runtime_result
+                if accepted:
+                    accepted_steps.add(index)
                 if accepted and verification["status"] == "passed" and isinstance(runtime_result.structured_content, dict):
                     observed_outputs[index] = copy.deepcopy(runtime_result.structured_content)
                 if not accepted:
