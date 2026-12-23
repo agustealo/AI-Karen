@@ -244,6 +244,45 @@ async def test_cursor_pagination_never_silently_truncates():
 
 
 @pytest.mark.asyncio
+async def test_all_day_pagination_cursor_matches_sql_ordering():
+    """Ambiguous local midnight must not repeat an event across cursor pages."""
+    repo = CalendarEventRepository()
+    all_day, _ = await repo.create(
+        tenant_id=TENANT_B, owner_id=OWNER_B,
+        payload=CalendarEventCreate(
+            idempotency_key=uuid4(), title="Havana holiday",
+            timezone="America/Havana",
+            start_date=date(2026, 11, 1), end_date=date(2026, 11, 2),
+        ),
+        correlation_id="it-ambig",
+    )
+    later = CalendarEventCreate(
+        idempotency_key=uuid4(), title="Later meeting", timezone="UTC",
+        starts_at=datetime(2026, 11, 1, 12, 0, tzinfo=timezone.utc),
+        ends_at=datetime(2026, 11, 1, 13, 0, tzinfo=timezone.utc),
+    )
+    meeting, _ = await repo.create(
+        tenant_id=TENANT_B, owner_id=OWNER_B, payload=later,
+        correlation_id="it-ambig",
+    )
+    first, cursor, has_more = await repo.list_owned(
+        tenant_id=TENANT_B, owner_id=OWNER_B,
+        window_start=datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc),
+        window_end=datetime(2026, 11, 2, 0, 0, tzinfo=timezone.utc),
+        include_cancelled=False, limit=1, cursor=None,
+    )
+    assert len(first) == 1 and has_more is True and cursor
+    second, cursor2, has_more2 = await repo.list_owned(
+        tenant_id=TENANT_B, owner_id=OWNER_B,
+        window_start=datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc),
+        window_end=datetime(2026, 11, 2, 0, 0, tzinfo=timezone.utc),
+        include_cancelled=False, limit=1, cursor=cursor,
+    )
+    assert len(second) == 1 and has_more2 is False and cursor2 is None
+    assert [item.id for item in first + second] == [all_day.id, meeting.id]
+
+
+@pytest.mark.asyncio
 async def test_concurrent_updates_produce_exactly_one_winner():
     repo = CalendarEventRepository()
     event, _ = await repo.create(

@@ -12,7 +12,13 @@ from typing import Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+def _require_nonblank(value: str) -> str:
+    if not value or not value.strip():
+        raise ValueError("Calendar title must contain non-whitespace characters")
+    return value
 
 EventStatus = Literal["scheduled", "cancelled"]
 
@@ -76,6 +82,11 @@ class CalendarEvent(BaseModel):
     created_at: datetime
     updated_at: datetime
 
+    @field_validator("title")
+    @classmethod
+    def _title_must_be_nonblank(cls, value: str) -> str:
+        return _require_nonblank(value)
+
     @model_validator(mode="after")
     def validate_record(self) -> "CalendarEvent":
         _validate_temporal(
@@ -103,6 +114,11 @@ class CalendarEventCreate(BaseModel):
     start_date: date | None = None
     end_date: date | None = None
 
+    @field_validator("title")
+    @classmethod
+    def _title_must_be_nonblank(cls, value: str) -> str:
+        return _require_nonblank(value)
+
     @model_validator(mode="after")
     def validate_create(self) -> "CalendarEventCreate":
         _validate_temporal(
@@ -128,6 +144,13 @@ class CalendarEventUpdate(BaseModel):
     ends_at: datetime | None = None
     start_date: date | None = None
     end_date: date | None = None
+
+    @field_validator("title")
+    @classmethod
+    def _title_must_be_nonblank(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _require_nonblank(value)
 
     @model_validator(mode="after")
     def validate_patch_values(self) -> "CalendarEventUpdate":

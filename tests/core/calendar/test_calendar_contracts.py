@@ -140,6 +140,19 @@ def test_patch_without_effective_change_is_rejected():
         apply_event_patch(current, {"title": "Standup"}, now=NOW)
 
 
+@pytest.mark.parametrize("title", [" ", "   ", "\t\n"])
+def test_space_only_titles_are_rejected(title):
+    with pytest.raises(ValidationError):
+        CalendarEventCreate(
+            idempotency_key=uuid4(), title=title, timezone="UTC",
+            start_date=date(2027, 1, 1), end_date=date(2027, 1, 2),
+        )
+    with pytest.raises(ValidationError):
+        CalendarEventUpdate(
+            idempotency_key=uuid4(), expected_revision=1, title=title,
+        )
+
+
 def test_cancel_and_receipt_contracts_validate_identity_and_time():
     cancel = CalendarEventCancel(idempotency_key=uuid4(), expected_revision=2)
     assert cancel.expected_revision == 2

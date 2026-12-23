@@ -1,13 +1,15 @@
 """Service boundary tests: principal, permission recheck, window validation."""
 
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
+from ai_karen_engine.auth.models import UserData
 from ai_karen_engine.core.calendar.contracts import (
+    CalendarEventCreate,
     CalendarEventPage,
     CalendarEventUpdate,
 )
@@ -27,6 +29,10 @@ def _user(**overrides):
 class _RecordingRepository:
     def __init__(self):
         self.calls = []
+
+    async def create(self, **kwargs):
+        self.calls.append(("create", kwargs))
+        return None, None
 
     async def update(self, **kwargs):
         self.calls.append(("update", kwargs))
@@ -72,6 +78,24 @@ def test_revoked_write_permission_blocks_receipt_replay(monkeypatch):
             user=_user(), event_id=uuid4(), payload=payload, correlation_id="test",
         ))
     assert repository.calls == [], "a denied principal must never reach storage"
+
+
+def test_authorized_user_reaches_storage_through_shipped_rbac_config():
+    """No RBAC mock: the canonical config file is what authorizes this write."""
+    repository = _RecordingRepository()
+    service = CalendarEventService(repository=repository)
+    user = UserData(
+        user_id=str(uuid4()), tenant_id=str(uuid4()),
+        roles=["user"], is_active=True,
+    )
+    payload = CalendarEventCreate(
+        idempotency_key=uuid4(), title="Standup", timezone="UTC",
+        start_date=date(2027, 1, 1), end_date=date(2027, 1, 2),
+    )
+    asyncio.run(service.create(
+        user=user, payload=payload, correlation_id="real-config",
+    ))
+    assert [call[0] for call in repository.calls] == ["create"]
 
 
 def test_window_and_limit_bounds_are_enforced(monkeypatch):

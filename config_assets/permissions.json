@@ -54,6 +54,8 @@
         "memory:write",
         "planner:read",
         "planner:write",
+        "calendar:read",
+        "calendar:write",
         "task_definition:create_own",
         "task_definition:execute_own",
         "plugins:manage",
@@ -92,6 +94,8 @@
         "memory:write",
         "planner:read",
         "planner:write",
+        "calendar:read",
+        "calendar:write",
         "task_definition:create_own",
         "task_definition:execute_own",
         "profile:manage_own"

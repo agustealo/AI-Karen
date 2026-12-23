@@ -10,10 +10,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-from datetime import date, datetime, time, timezone as dt_timezone
+from datetime import date, datetime, timezone as dt_timezone
 from typing import Any
 from uuid import UUID, uuid4
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
 
@@ -76,8 +75,9 @@ def _fingerprint(operation: str, event_id: UUID | None, revision: int | None,
 
 
 def _event_from_row(row: Any) -> CalendarEvent:
-    data = row._mapping if hasattr(row, "_mapping") else row
-    return CalendarEvent.model_validate(dict(data))
+    data = dict(row._mapping if hasattr(row, "_mapping") else row)
+    data.pop("effective_start", None)
+    return CalendarEvent.model_validate(data)
 
 
 def _receipt_from_row(row: Any) -> PersistedCalendarEventReceipt:
@@ -116,13 +116,6 @@ def decode_cursor(cursor: str) -> tuple[datetime, UUID]:
     if instant.tzinfo is None or instant.utcoffset() is None:
         raise ValueError("Invalid calendar cursor")
     return instant, event_id
-
-
-def _effective_start(event: CalendarEvent) -> datetime:
-    if event.starts_at is not None:
-        return event.starts_at
-    assert event.start_date is not None
-    return datetime.combine(event.start_date, time.min, tzinfo=ZoneInfo(event.timezone))
 
 
 class CalendarEventRepository:
@@ -325,7 +318,7 @@ class CalendarEventRepository:
             )
         async with async_transaction_scope(str(tenant_id)) as session:
             rows = (await session.execute(text(f"""
-                SELECT {_COLUMNS}
+                SELECT {_COLUMNS}, {_EFFECTIVE_START} AS effective_start
                 FROM public.personal_calendar_events
                 WHERE tenant_id = :tenant AND owner_id = :owner
                   AND (CAST(:include_cancelled AS boolean) OR status = 'scheduled')
@@ -339,8 +332,9 @@ class CalendarEventRepository:
             events = events[:limit]
         next_cursor = None
         if has_more and events:
-            last = events[-1]
-            next_cursor = encode_cursor(_effective_start(last), last.id)
+            # Use PostgreSQL's own effective-start value for the cursor so an
+            # ambiguous local midnight sorts exactly as the next page filters.
+            next_cursor = encode_cursor(rows[limit - 1]["effective_start"], events[-1].id)
         return events, next_cursor, has_more
 
     @staticmethod
