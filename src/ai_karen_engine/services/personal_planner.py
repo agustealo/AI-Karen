@@ -98,6 +98,23 @@ class PersonalPlannerService:
             due_range=(start, end),
         )
 
+    async def list_due_between(
+        self, *, user: UserData, start: datetime, end: datetime,
+        limit: int = 20,
+    ) -> list[PersonalCommitment]:
+        """Bounded due-range read for agenda composition; never cross-owner."""
+        identity = PlannerPrincipal.from_authenticated_user(user)
+        _authorize(user, Permission.PLANNER_READ)
+        for label, value in (("start", start), ("end", end)):
+            if value.tzinfo is None or value.utcoffset() is None:
+                raise ValueError(f"Planner due-range {label} must be timezone-aware")
+        if start >= end:
+            raise ValueError("Planner due-range must end after it starts")
+        return await self._repository.list_owned(
+            tenant_id=identity.tenant_id, owner_id=identity.owner_id,
+            due_range=(start, end), limit=limit,
+        )
+
     _OPEN_STATUSES = ["todo", "in_progress"]
 
     async def list_overdue(self, *, user: UserData, timezone: str,
