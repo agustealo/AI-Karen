@@ -164,6 +164,8 @@ def expand_series(
     for value in parsed.xafter(window_start, count=cap + 2, inc=True):
         if value >= window_end:
             break
+        if previous is not None and value == previous:
+            continue
         candidates.append(value)
     for value in candidates:
         occ_start = value

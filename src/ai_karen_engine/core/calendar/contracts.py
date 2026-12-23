@@ -161,6 +161,7 @@ class CalendarEventUpdate(BaseModel):
     description: str | None = Field(default=None, max_length=10_000)
     location: str | None = Field(default=None, max_length=512)
     timezone: str | None = Field(default=None, min_length=1, max_length=128)
+    recurrence_rule: str | None = Field(default=None, max_length=1024)
     starts_at: datetime | None = None
     ends_at: datetime | None = None
     start_date: date | None = None
@@ -222,6 +223,33 @@ class SeriesSplit(BaseModel):
     location: str | None = Field(default=None, max_length=512)
 
 
+class PersistedCalendarOccurrenceReceipt(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    series_id: UUID
+    occurrence_key: str
+    operation: Literal["cancel", "override", "split"]
+    revision: int = Field(ge=1)
+    idempotency_key: UUID
+    persisted_at: datetime
+    correlation_id: str
+
+
+class CalendarOccurrenceMutation(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    occurrence: CalendarEvent
+    receipt: PersistedCalendarOccurrenceReceipt
+
+
+class CalendarSeriesSplitMutation(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    original: CalendarEvent
+    new_event: CalendarEvent
+    receipt: PersistedCalendarOccurrenceReceipt
+
+
 class PersistedCalendarEventReceipt(BaseModel):
     """Only the authorized repository issues this after commit."""
 
@@ -249,7 +277,7 @@ class CalendarEventPage(BaseModel):
 
 
 MUTABLE_EVENT_FIELDS = (
-    "title", "description", "location", "timezone",
+    "title", "description", "location", "timezone", "recurrence_rule",
     "starts_at", "ends_at", "start_date", "end_date",
 )
 
