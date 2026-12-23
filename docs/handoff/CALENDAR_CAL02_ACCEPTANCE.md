@@ -29,8 +29,10 @@ authorization recheck, lifecycle statement, and the reconciliation note that
   before any storage or receipt replay.
 - `api_routes/calendar/events.py`: gated read/write routers, dependency-free
   errors mapped to 401/403/404/409/422.
-- Wiring: `server/config.py` flags (default false), `server/routers.py`
-  conditional includes, RBAC permission grants for `Role.USER`.
+- Wiring: `config_assets/permissions.json` grants `calendar:read` /
+  `calendar:write` to the admin and user entries; `server/config.py` flags
+  (default false); `server/routers.py` conditional includes; RBAC permission
+  grants for `Role.USER`.
 
 ## Verification receipts
 
@@ -50,15 +52,18 @@ Focused suites inside `ai-karen-api:latest` with the worktree mounted and real
 python -m pytest tests/core/calendar tests/api_routes/test_calendar_api_behavior.py \
   tests/integration/test_personal_calendar_live.py tests/core/planner \
   tests/core/runtime/test_planner_policy_authorization.py -q
-98 passed
+105 passed
 ```
 
 The live module covers, on real PostgreSQL: create/replay/receipt, changed
 payload conflict, PATCH merge and stale revision, terminal cancellation,
 all-day and cross-midnight window membership, cursor continuation without
-silent truncation, concurrent updates with exactly one winner, restart
-read-back, cross-owner/cross-tenant not-found, and RLS isolation under the
-non-superuser `karen_rls_tester` role.
+silent truncation (including an ambiguous-midnight Havana all-day case whose
+cursor comes from the SQL effective-start column), concurrent updates with
+exactly one winner, restart read-back, cross-owner/cross-tenant not-found, and
+RLS isolation under the non-superuser `karen_rls_tester` role. RBAC grants are
+also proven against the shipped `config_assets/permissions.json` through the
+real manager, without mocks.
 
 Separate-process restart proof (two container invocations, new process reads):
 
