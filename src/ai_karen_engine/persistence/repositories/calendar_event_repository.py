@@ -1,0 +1,414 @@
+"""Canonical tenant-scoped persistence for personal calendar events.
+
+Mirrors the personal planner repository: authenticated tenant/owner scope only,
+advisory-locked idempotency keys, committed mutation receipts, revision-guarded
+writes. Never executes agents or schedules jobs.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+from datetime import date, datetime, time, timezone as dt_timezone
+from typing import Any
+from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import text
+
+from ai_karen_engine.core.calendar.contracts import (
+    CalendarEvent,
+    CalendarEventCancel,
+    CalendarEventCreate,
+    CalendarEventUpdate,
+    PersistedCalendarEventReceipt,
+    apply_event_patch,
+)
+from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
+
+
+class CalendarConflictError(RuntimeError):
+    """A revision, terminal state or idempotency key conflicts."""
+
+
+class CalendarNotFoundError(LookupError):
+    """No event belongs to the authorized tenant and owner."""
+
+
+_COLUMNS = """id, tenant_id, owner_id, title, description, location, status,
+starts_at, ends_at, start_date, end_date, timezone, revision, created_at, updated_at"""
+
+_EFFECTIVE_START = "COALESCE(starts_at, (start_date::timestamp AT TIME ZONE timezone))"
+_ALL_DAY_END = "(end_date::timestamp AT TIME ZONE timezone)"
+
+
+def _canonical(value: Any) -> Any:
+    """Normalize values for stable fingerprints: UTC instants, ISO dates."""
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("Calendar datetimes must be timezone-aware")
+        return value.astimezone(dt_timezone.utc).isoformat().replace("+00:00", "Z")
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, UUID):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _canonical(item) for key, item in sorted(value.items())}
+    if isinstance(value, (list, tuple)):
+        return [_canonical(item) for item in value]
+    return value
+
+
+def _fingerprint(operation: str, event_id: UUID | None, revision: int | None,
+                 payload: dict[str, Any]) -> str:
+    encoded = json.dumps(
+        {
+            "operation": operation,
+            "event_id": str(event_id) if event_id is not None else None,
+            "revision": revision,
+            "payload": _canonical(payload),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _event_from_row(row: Any) -> CalendarEvent:
+    data = row._mapping if hasattr(row, "_mapping") else row
+    return CalendarEvent.model_validate(dict(data))
+
+
+def _receipt_from_row(row: Any) -> PersistedCalendarEventReceipt:
+    return PersistedCalendarEventReceipt(
+        event_id=UUID(str(row["event_id"])),
+        tenant_id=UUID(str(row["tenant_id"])),
+        revision=int(row["revision"]),
+        idempotency_key=UUID(str(row["idempotency_key"])),
+        persisted_at=row["persisted_at"],
+        correlation_id=row["correlation_id"],
+    )
+
+
+def encode_cursor(effective_start: datetime, event_id: UUID) -> str:
+    if effective_start.tzinfo is None or effective_start.utcoffset() is None:
+        raise ValueError("Cursor instant must be timezone-aware")
+    raw = json.dumps(
+        {
+            "s": effective_start.astimezone(dt_timezone.utc).isoformat().replace("+00:00", "Z"),
+            "id": str(event_id),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def decode_cursor(cursor: str) -> tuple[datetime, UUID]:
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+        instant = datetime.fromisoformat(str(data["s"]).replace("Z", "+00:00"))
+        event_id = UUID(str(data["id"]))
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise ValueError("Invalid calendar cursor") from exc
+    if instant.tzinfo is None or instant.utcoffset() is None:
+        raise ValueError("Invalid calendar cursor")
+    return instant, event_id
+
+
+def _effective_start(event: CalendarEvent) -> datetime:
+    if event.starts_at is not None:
+        return event.starts_at
+    assert event.start_date is not None
+    return datetime.combine(event.start_date, time.min, tzinfo=ZoneInfo(event.timezone))
+
+
+class CalendarEventRepository:
+    async def create(
+        self, *, tenant_id: UUID, owner_id: UUID, payload: CalendarEventCreate,
+        correlation_id: str,
+    ) -> tuple[CalendarEvent, PersistedCalendarEventReceipt]:
+        self._require_correlation(correlation_id)
+        now = datetime.now(dt_timezone.utc)
+        event_id = uuid4()
+        fingerprint = _fingerprint(
+            "create", None, None,
+            payload.model_dump(exclude={"idempotency_key"}),
+        )
+        async with async_transaction_scope(str(tenant_id)) as session:
+            await self._lock(session, tenant_id, owner_id, payload.idempotency_key)
+            replay = await self._replay(
+                session, tenant_id, owner_id, payload.idempotency_key,
+                fingerprint=fingerprint, event_id=None,
+            )
+            if replay is not None:
+                return replay
+            await session.execute(text("""
+                INSERT INTO public.personal_calendar_events
+                (id, tenant_id, owner_id, title, description, location, status,
+                 starts_at, ends_at, start_date, end_date, timezone,
+                 revision, created_at, updated_at)
+                VALUES (:id, :tenant, :owner, :title, :description, :location,
+                        'scheduled', :starts_at, :ends_at, :start_date, :end_date,
+                        :timezone, 1, :created, :updated)
+            """), {
+                "id": event_id, "tenant": tenant_id, "owner": owner_id,
+                "title": payload.title, "description": payload.description,
+                "location": payload.location, "starts_at": payload.starts_at,
+                "ends_at": payload.ends_at, "start_date": payload.start_date,
+                "end_date": payload.end_date, "timezone": payload.timezone,
+                "created": now, "updated": now,
+            })
+            event = CalendarEvent(
+                id=event_id, tenant_id=tenant_id, owner_id=owner_id,
+                title=payload.title, description=payload.description,
+                location=payload.location, status="scheduled",
+                starts_at=payload.starts_at, ends_at=payload.ends_at,
+                start_date=payload.start_date, end_date=payload.end_date,
+                timezone=payload.timezone, revision=1,
+                created_at=now, updated_at=now,
+            )
+            receipt = PersistedCalendarEventReceipt(
+                event_id=event_id, tenant_id=tenant_id, revision=1,
+                idempotency_key=payload.idempotency_key, persisted_at=now,
+                correlation_id=correlation_id,
+            )
+            await self._write_receipt(
+                session, tenant_id, owner_id, payload.idempotency_key,
+                "create", fingerprint, event, correlation_id, now,
+            )
+        return event, receipt
+
+    async def update(
+        self, *, tenant_id: UUID, owner_id: UUID, event_id: UUID,
+        payload: CalendarEventUpdate, correlation_id: str,
+    ) -> tuple[CalendarEvent, PersistedCalendarEventReceipt]:
+        self._require_correlation(correlation_id)
+        provided = payload.model_dump(
+            exclude_unset=True, exclude={"idempotency_key", "expected_revision"},
+        )
+        if not provided:
+            raise ValueError("At least one calendar field must change")
+        for field in ("title", "timezone"):
+            if field in provided and provided[field] is None:
+                raise ValueError(f"Calendar {field} cannot be cleared")
+        fingerprint = _fingerprint(
+            "update", event_id, payload.expected_revision, provided,
+        )
+        now = datetime.now(dt_timezone.utc)
+        async with async_transaction_scope(str(tenant_id)) as session:
+            await self._lock(session, tenant_id, owner_id, payload.idempotency_key)
+            replay = await self._replay(
+                session, tenant_id, owner_id, payload.idempotency_key,
+                fingerprint=fingerprint, event_id=event_id,
+            )
+            if replay is not None:
+                return replay
+            current = await self._fetch(session, tenant_id, owner_id, event_id)
+            if current is None:
+                raise CalendarNotFoundError("Calendar event not found")
+            if current.status != "scheduled":
+                raise CalendarConflictError("Cancelled calendar events are immutable")
+            apply_event_patch(current, provided, now=now)
+            assignments = ", ".join(f"{field} = :{field}" for field in provided)
+            params: dict[str, Any] = {
+                field: ("" if field in ("description", "location") and value is None
+                        else value)
+                for field, value in provided.items()
+            }
+            params.update(
+                id=event_id, tenant=tenant_id, owner=owner_id,
+                expected=payload.expected_revision, updated=now,
+            )
+            result = await session.execute(text(f"""
+                UPDATE public.personal_calendar_events
+                SET {assignments}, revision = revision + 1, updated_at = :updated
+                WHERE id = :id AND tenant_id = :tenant AND owner_id = :owner
+                  AND revision = :expected AND status = 'scheduled'
+                RETURNING {_COLUMNS}
+            """), params)
+            row = result.mappings().first()
+            if row is None:
+                raise CalendarConflictError("Calendar revision conflict; reload and retry")
+            event = _event_from_row(row)
+            receipt = PersistedCalendarEventReceipt(
+                event_id=event.id, tenant_id=tenant_id, revision=event.revision,
+                idempotency_key=payload.idempotency_key, persisted_at=now,
+                correlation_id=correlation_id,
+            )
+            await self._write_receipt(
+                session, tenant_id, owner_id, payload.idempotency_key,
+                "update", fingerprint, event, correlation_id, now,
+            )
+        return event, receipt
+
+    async def cancel(
+        self, *, tenant_id: UUID, owner_id: UUID, event_id: UUID,
+        payload: CalendarEventCancel, correlation_id: str,
+    ) -> tuple[CalendarEvent, PersistedCalendarEventReceipt]:
+        self._require_correlation(correlation_id)
+        fingerprint = _fingerprint("cancel", event_id, payload.expected_revision, {})
+        now = datetime.now(dt_timezone.utc)
+        async with async_transaction_scope(str(tenant_id)) as session:
+            await self._lock(session, tenant_id, owner_id, payload.idempotency_key)
+            replay = await self._replay(
+                session, tenant_id, owner_id, payload.idempotency_key,
+                fingerprint=fingerprint, event_id=event_id,
+            )
+            if replay is not None:
+                return replay
+            result = await session.execute(text(f"""
+                UPDATE public.personal_calendar_events
+                SET status = 'cancelled', revision = revision + 1, updated_at = :updated
+                WHERE id = :id AND tenant_id = :tenant AND owner_id = :owner
+                  AND revision = :expected AND status = 'scheduled'
+                RETURNING {_COLUMNS}
+            """), {
+                "id": event_id, "tenant": tenant_id, "owner": owner_id,
+                "expected": payload.expected_revision, "updated": now,
+            })
+            row = result.mappings().first()
+            if row is None:
+                current = await self._fetch(session, tenant_id, owner_id, event_id)
+                if current is None:
+                    raise CalendarNotFoundError("Calendar event not found")
+                raise CalendarConflictError("Calendar revision conflict or terminal state")
+            event = _event_from_row(row)
+            receipt = PersistedCalendarEventReceipt(
+                event_id=event.id, tenant_id=tenant_id, revision=event.revision,
+                idempotency_key=payload.idempotency_key, persisted_at=now,
+                correlation_id=correlation_id,
+            )
+            await self._write_receipt(
+                session, tenant_id, owner_id, payload.idempotency_key,
+                "cancel", fingerprint, event, correlation_id, now,
+            )
+        return event, receipt
+
+    async def get(
+        self, *, tenant_id: UUID, owner_id: UUID, event_id: UUID,
+    ) -> CalendarEvent:
+        async with async_transaction_scope(str(tenant_id)) as session:
+            event = await self._fetch(session, tenant_id, owner_id, event_id)
+        if event is None:
+            raise CalendarNotFoundError("Calendar event not found")
+        return event
+
+    async def list_owned(
+        self, *, tenant_id: UUID, owner_id: UUID,
+        window_start: datetime, window_end: datetime,
+        include_cancelled: bool, limit: int, cursor: str | None,
+    ) -> tuple[list[CalendarEvent], str | None, bool]:
+        params: dict[str, Any] = {
+            "tenant": tenant_id, "owner": owner_id,
+            "window_start": window_start, "window_end": window_end,
+            "include_cancelled": include_cancelled,
+        }
+        overlap = (
+            "((starts_at IS NOT NULL"
+            " AND starts_at < CAST(:window_end AS timestamptz)"
+            " AND ends_at > CAST(:window_start AS timestamptz))"
+            f" OR (starts_at IS NULL AND {_EFFECTIVE_START}"
+            " < CAST(:window_end AS timestamptz)"
+            f" AND {_ALL_DAY_END} > CAST(:window_start AS timestamptz)))"
+        )
+        cursor_predicate = ""
+        if cursor is not None:
+            cursor_start, cursor_id = decode_cursor(cursor)
+            params.update(cursor_start=cursor_start, cursor_id=cursor_id)
+            cursor_predicate = (
+                f" AND ({_EFFECTIVE_START} > CAST(:cursor_start AS timestamptz)"
+                f" OR ({_EFFECTIVE_START} = CAST(:cursor_start AS timestamptz)"
+                " AND id > CAST(:cursor_id AS uuid)))"
+            )
+        async with async_transaction_scope(str(tenant_id)) as session:
+            rows = (await session.execute(text(f"""
+                SELECT {_COLUMNS}
+                FROM public.personal_calendar_events
+                WHERE tenant_id = :tenant AND owner_id = :owner
+                  AND (CAST(:include_cancelled AS boolean) OR status = 'scheduled')
+                  AND {overlap}{cursor_predicate}
+                ORDER BY {_EFFECTIVE_START} ASC, id ASC
+                LIMIT :limit_plus_one
+            """), {**params, "limit_plus_one": limit + 1})).mappings().all()
+        events = [_event_from_row(row) for row in rows]
+        has_more = len(events) > limit
+        if has_more:
+            events = events[:limit]
+        next_cursor = None
+        if has_more and events:
+            last = events[-1]
+            next_cursor = encode_cursor(_effective_start(last), last.id)
+        return events, next_cursor, has_more
+
+    @staticmethod
+    def _require_correlation(correlation_id: str) -> None:
+        if not correlation_id or len(correlation_id) > 128:
+            raise ValueError("Valid correlation_id required")
+
+    @staticmethod
+    async def _lock(session: Any, tenant_id: UUID, owner_id: UUID,
+                    idempotency_key: UUID) -> None:
+        await session.execute(text("""
+            SELECT pg_advisory_xact_lock(hashtextextended(:scope, 0))
+        """), {"scope": f"calendar:{tenant_id}:{owner_id}:{idempotency_key}"})
+
+    @staticmethod
+    async def _replay(
+        session: Any, tenant_id: UUID, owner_id: UUID, idempotency_key: UUID,
+        *, fingerprint: str, event_id: UUID | None,
+    ) -> tuple[CalendarEvent, PersistedCalendarEventReceipt] | None:
+        row = (await session.execute(text("""
+            SELECT idempotency_key, tenant_id, owner_id, event_id,
+                   request_fingerprint, result_snapshot, revision,
+                   persisted_at, correlation_id
+            FROM public.personal_calendar_mutation_receipts
+            WHERE tenant_id = :tenant AND owner_id = :owner
+              AND idempotency_key = :key
+        """), {
+            "tenant": tenant_id, "owner": owner_id, "key": idempotency_key,
+        })).mappings().first()
+        if row is None:
+            return None
+        if row["request_fingerprint"] != fingerprint:
+            raise CalendarConflictError(
+                "Idempotency key reused with a different calendar mutation"
+            )
+        if event_id is not None and UUID(str(row["event_id"])) != event_id:
+            raise CalendarConflictError(
+                "Idempotency key reused for a different calendar event"
+            )
+        return CalendarEvent.model_validate(row["result_snapshot"]), _receipt_from_row(row)
+
+    @staticmethod
+    async def _fetch(session: Any, tenant_id: UUID, owner_id: UUID,
+                     event_id: UUID) -> CalendarEvent | None:
+        row = (await session.execute(text(f"""
+            SELECT {_COLUMNS} FROM public.personal_calendar_events
+            WHERE id = :id AND tenant_id = :tenant AND owner_id = :owner
+        """), {
+            "id": event_id, "tenant": tenant_id, "owner": owner_id,
+        })).mappings().first()
+        return _event_from_row(row) if row is not None else None
+
+    @staticmethod
+    async def _write_receipt(
+        session: Any, tenant_id: UUID, owner_id: UUID, idempotency_key: UUID,
+        operation: str, fingerprint: str, event: CalendarEvent,
+        correlation_id: str, persisted_at: datetime,
+    ) -> None:
+        await session.execute(text("""
+            INSERT INTO public.personal_calendar_mutation_receipts
+            (tenant_id, owner_id, idempotency_key, operation, request_fingerprint,
+             event_id, result_snapshot, revision, correlation_id, persisted_at)
+            VALUES (:tenant, :owner, :key, :operation, :fingerprint, :event_id,
+                    CAST(:snapshot AS jsonb), :revision, :correlation, :persisted_at)
+        """), {
+            "tenant": tenant_id, "owner": owner_id, "key": idempotency_key,
+            "operation": operation, "fingerprint": fingerprint,
+            "event_id": event.id, "snapshot": event.model_dump_json(),
+            "revision": event.revision, "correlation": correlation_id,
+            "persisted_at": persisted_at,
+        })
