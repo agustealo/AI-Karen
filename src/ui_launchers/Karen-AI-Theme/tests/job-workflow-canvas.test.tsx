@@ -45,7 +45,8 @@ describe("Job workflow canvas", () => {
     fireEvent.change(screen.getByLabelText("Step instructions"), { target: { value: "Second only" } });
     const tasks = JSON.parse(screen.getByTestId("payload").textContent || "[]");
     expect(tasks).toHaveLength(2);
-    expect(tasks.map((task: WorkflowTask) => task.instructions)).toEqual(["Find sources", "Second only"]);
+    expect(screen.getByText("Find sources")).toBeTruthy();
+    expect(tasks.map((task: WorkflowTask) => task.instructions)).toEqual([undefined, "Second only"]);
   });
 
   it("does not expose review-required tasks for unattended execution", () => {

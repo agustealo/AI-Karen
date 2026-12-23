@@ -67,3 +67,38 @@ describe("Jobs canvas integration", () => {
     expect(screen.getByText(/until the task runtime produces verified structured output/)).toBeTruthy();
   });
 });
+
+it("keeps each route's own instructions unless an override is explicitly saved", async () => {
+  api.get.mockImplementation((path: string) => Promise.resolve(
+    path === "/api/tasks/" ? [
+      { id: "check", name: "Check", verificationContract: { schema: {
+        required: ["ready"], properties: { ready: { type: "boolean" } },
+      } } },
+      { id: "write", name: "Write", primaryAgentInstructions: "Publish the report" },
+      { id: "hold", name: "Hold", primaryAgentInstructions: "Request revisions", primaryAgent: "Reviewer" },
+    ] : path === "/api/automation/stats/" ? { conditionContractsQualified: true } : []));
+  render(<JobsPage />);
+  fireEvent.click(await screen.findByRole("button", { name: "Add Check" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add Write" }));
+  fireEvent.change(screen.getByLabelText("Job name"), { target: { value: "Briefing" } });
+  fireEvent.change(screen.getByLabelText("Description"), { target: { value: "Prepare a report" } });
+  fireEvent.change(await screen.findByLabelText("Run condition"), { target: { value: "0" } });
+  const save = screen.getByRole("button", { name: "Save job definition" }) as HTMLButtonElement;
+  expect(save.disabled).toBe(true);
+  expect(screen.getByText(/Choose an available task/)).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("Otherwise run"), { target: { value: "hold" } });
+  expect(screen.getByText("Alternate agent · Reviewer")).toBeTruthy();
+  expect(screen.getByText("Publish the report")).toBeTruthy();
+  expect((screen.getByLabelText("Step instructions") as HTMLTextAreaElement).value).toBe("");
+  fireEvent.change(screen.getByLabelText("Step instructions"), { target: { value: "Be concise" } });
+  expect(screen.getByText("Your override applies to both tasks.")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Use task defaults" }));
+  expect(save.disabled).toBe(false);
+  fireEvent.click(save);
+  await waitFor(() => expect(api.post).toHaveBeenCalledWith("/api/automation/jobs/", expect.objectContaining({
+    tasks: [{ task_id: "check", instructions: undefined }, {
+      task_id: "write", instructions: undefined, else_task_id: "hold",
+      when: { source_step: 0, field: "ready", equals: true },
+    }],
+  })));
+});
