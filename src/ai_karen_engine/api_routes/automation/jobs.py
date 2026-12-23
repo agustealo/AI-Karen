@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime
-from typing import List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, UUID4, StrictBool, StrictInt
@@ -25,6 +25,11 @@ from ai_karen_engine.services.job_service import (
     JobVerificationFailed,
     JobVerificationContractInvalid,
     JobService,
+    JobTemplateError,
+    JobTemplateExportUnavailable,
+    JobTemplateReferenceUnresolved,
+    JobTemplateUnsupportedVersion,
+    JobTemplateUnsafeContent,
     LegacyAutomationMigrationRequired,
     get_job_service,
 )
@@ -36,6 +41,18 @@ router = APIRouter(prefix="/automation/jobs", tags=["automation-jobs"])
 
 class JobExecutionRequest(BaseModel):
     idempotency_key: UUID4
+
+
+class JobTemplateImportRequest(BaseModel):
+    template: Dict[str, Any] = Field(
+        ..., description="Portable job template document (karen.job-template.v1)",
+    )
+    task_map: Dict[str, str] = Field(
+        ..., min_length=1,
+        description="Template task name to saved task definition id resolution",
+    )
+    name: Optional[str] = Field(None, min_length=1, max_length=200, description="Optional job name override")
+    description: Optional[str] = Field(None, min_length=1, max_length=4000, description="Optional job description override")
 
 
 class JobCondition(BaseModel):
@@ -170,6 +187,83 @@ async def list_jobs(
             extra={"user_id": user.user_id, "tenant_id": user.tenant_id},
         )
         raise HTTPException(status_code=500, detail="Failed to list jobs") from exc
+
+
+@router.post("/import-template", response_model=JobDefinitionResponse)
+async def import_job_template(
+    request: JobTemplateImportRequest,
+    user: UserData = Depends(get_current_user),
+    job_service: JobService = Depends(get_job_service),
+):
+    try:
+        record = await job_service.import_job_template(
+            request.template,
+            task_map=request.task_map,
+            name=request.name,
+            description=request.description,
+            user_context=user,
+        )
+        return JobDefinitionResponse(**record)
+    except JobTemplateUnsupportedVersion as exc:
+        raise HTTPException(status_code=400, detail={
+            "code": "job_template_unsupported_version", "message": str(exc),
+        }) from exc
+    except JobTemplateUnsafeContent as exc:
+        raise HTTPException(status_code=400, detail={
+            "code": "job_template_unsafe_content", "message": str(exc),
+        }) from exc
+    except JobTemplateReferenceUnresolved as exc:
+        raise HTTPException(status_code=400, detail={
+            "code": "job_template_task_unresolved", "message": str(exc),
+        }) from exc
+    except JobTemplateError as exc:
+        raise HTTPException(status_code=400, detail={
+            "code": "job_template_invalid", "message": str(exc),
+        }) from exc
+    except LegacyAutomationMigrationRequired as exc:
+        raise _migration_required(exc) from exc
+    except (JobReviewRequired, JobConditionsNotQualified, JobVerificationContractInvalid) as exc:
+        raise _acceptance_error(exc) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Job creation not authorized") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "automation.jobs.import_template.failed",
+            extra={"user_id": user.user_id, "tenant_id": user.tenant_id},
+        )
+        raise HTTPException(status_code=500, detail="Failed to import job template") from exc
+
+
+@router.get("/{job_id}/template")
+async def export_job_template(
+    job_id: str,
+    user: UserData = Depends(get_current_user),
+    job_service: JobService = Depends(get_job_service),
+):
+    try:
+        return await job_service.export_job_template(job_id, user_context=user)
+    except LegacyAutomationMigrationRequired as exc:
+        raise _migration_required(exc) from exc
+    except JobNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Job not found") from exc
+    except JobTemplateExportUnavailable as exc:
+        raise HTTPException(status_code=409, detail={
+            "code": "job_template_export_unavailable", "message": str(exc),
+        }) from exc
+    except JobTemplateError as exc:
+        raise HTTPException(status_code=400, detail={
+            "code": "job_template_invalid", "message": str(exc),
+        }) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "automation.jobs.export_template.failed",
+            extra={"job_id": job_id, "user_id": user.user_id, "tenant_id": user.tenant_id},
+        )
+        raise HTTPException(status_code=500, detail="Failed to export job template") from exc
 
 
 @router.get("/{job_id}", response_model=JobDefinitionResponse)
