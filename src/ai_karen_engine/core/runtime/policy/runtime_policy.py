@@ -449,6 +449,7 @@ class RuntimePolicyEnforcer:
         context: "ChatExecutionContext",
         plan: AuthorizedExecutionPlan,
         expression_policies: object,
+        provider_id: str | None = None,
     ) -> bool:
         """Verify a cloud attempt against the original authenticated chat plan.
 
@@ -512,15 +513,15 @@ class RuntimePolicyEnforcer:
         # enabled and published for chat. The provider registry stays the
         # authority; this permission grants no management or health authority.
         constraints = plan.provider_constraints if isinstance(plan.provider_constraints, dict) else {}
-        provider_id = str(constraints.get("provider") or "").strip()
-        if not provider_id:
+        resolved_provider = str(provider_id or constraints.get("provider") or "").strip()
+        if not resolved_provider:
             return False
         try:
             from ai_karen_engine.config.llm_provider_config import (
                 get_provider_config_manager,
             )
 
-            provider = get_provider_config_manager().get_provider(provider_id)
+            provider = get_provider_config_manager().get_provider(resolved_provider)
         except Exception:
             return False
         return bool(

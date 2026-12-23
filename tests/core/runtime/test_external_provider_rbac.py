@@ -54,7 +54,12 @@ def _plan() -> AuthorizedExecutionPlan:
     )
 
 
-def _permitted(context: ChatExecutionContext, policies: ExpressionPolicyConfig | None = None, plan: AuthorizedExecutionPlan | None = None) -> bool:
+def _permitted(
+    context: ChatExecutionContext,
+    policies: ExpressionPolicyConfig | None = None,
+    plan: AuthorizedExecutionPlan | None = None,
+    provider_id: str | None = None,
+) -> bool:
     return RuntimePolicyEnforcer.authorize_external_provider_execution(
         context=context,
         plan=plan or _plan(),
@@ -62,6 +67,7 @@ def _permitted(context: ChatExecutionContext, policies: ExpressionPolicyConfig |
             allow_external_engines=True,
             require_admin_for_external=True,
         ),
+        provider_id=provider_id,
     )
 
 
@@ -163,6 +169,15 @@ def test_standard_user_permission_requires_a_bound_provider_constraint(monkeypat
     _publish_provider(monkeypatch)
     context = _context(principal_permissions=["chat:external_provider:use"])
     assert _permitted(context) is False
+
+
+def test_guard_bound_provider_id_authorizes_a_published_shared_provider(monkeypatch):
+    _publish_provider(monkeypatch)
+    assert _permitted(_context(), plan=_plan(), provider_id="hermes_proxy") is True
+    _publish_provider(monkeypatch, chat_enabled=False)
+    assert _permitted(_context(), plan=_plan(), provider_id="hermes_proxy") is False
+    _publish_provider(monkeypatch)
+    assert _permitted(_context(), plan=_plan(), provider_id="not-published") is False
 
 
 def test_authentication_and_scope_must_match_live_principal() -> None:

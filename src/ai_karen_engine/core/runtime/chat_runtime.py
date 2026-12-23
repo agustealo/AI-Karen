@@ -5555,6 +5555,7 @@ class ChatRuntime:
                 context=request.context,
                 plan=plan,
                 expression_policies=self._composition.expression_gateway.settings.policies,
+                provider_id=request.preferred_provider,
             )
 
         return _authorize
