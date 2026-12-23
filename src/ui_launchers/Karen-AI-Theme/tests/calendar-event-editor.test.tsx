@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 const calendarApi = vi.hoisted(() => ({
   create: vi.fn(), update: vi.fn(), cancel: vi.fn(),
@@ -154,6 +154,40 @@ describe("calendar event editor", () => {
       title: "Renamed only",
       starts_at: "2026-11-01T06:30:00Z",
       ends_at: "2026-11-01T07:30:00Z",
+    });
+  });
+
+  it("labels the timezone that actually interprets the inputs", () => {
+    render(
+      <CalendarEventEditor
+        open mode="edit" timezone="America/New_York" writable event={created}
+        onClose={vi.fn()} onCommitted={vi.fn()} onConflict={vi.fn()}
+      />,
+    );
+    expect(screen.getByText(/Times are entered in America\/New_York/)).toBeTruthy();
+    expect(screen.getByText(/Stored event timezone: UTC/)).toBeTruthy();
+  });
+
+  it("blocks dismissal while a mutation is pending", async () => {
+    let release: (value: unknown) => void = () => {};
+    calendarApi.create.mockReturnValue(new Promise((resolve) => { release = resolve; }));
+    render(
+      <CalendarEventEditor
+        open mode="create" timezone="UTC" writable
+        defaults={{ allDay: true, startDate: "2027-01-01", endDate: "2027-01-02" }}
+        onClose={vi.fn()} onCommitted={vi.fn()} onConflict={vi.fn()}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Pending" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      const closes = screen.getAllByRole("button", { name: "Close" });
+      expect(closes.some((button) => (button as HTMLButtonElement).disabled)).toBe(true);
+    });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.getByText("New calendar event")).toBeTruthy();
+    await act(async () => {
+      release({ event: created, receipt });
     });
   });
 

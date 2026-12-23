@@ -186,12 +186,20 @@ export function CalendarEventEditor({
   };
 
   return (
-    <Dialog open={open} onOpenChange={(next) => { if (!next) onClose(); }}>
-      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
+    <Dialog open={open} onOpenChange={(next) => {
+      if (!next && saving) return; // a pending mutation owns the session
+      if (!next) onClose();
+    }}>
+      <DialogContent
+        className="max-h-[90vh] overflow-y-auto sm:max-w-lg"
+        onEscapeKeyDown={(event_) => { if (saving) event_.preventDefault(); }}
+        onPointerDownOutside={(event_) => { if (saving) event_.preventDefault(); }}
+      >
         <DialogHeader>
           <DialogTitle>{mode === "edit" ? "Edit calendar event" : "New calendar event"}</DialogTitle>
           <DialogDescription>
-            Event timezone: {eventTimezone}. All-day events use calendar dates with an exclusive end date.
+            Times are entered in {timezone}. Stored event timezone: {eventTimezone}.
+            All-day events use calendar dates with an exclusive end date and are not shifted.
           </DialogDescription>
         </DialogHeader>
 
@@ -277,7 +285,7 @@ export function CalendarEventEditor({
             <Button type="button" variant="outline" disabled={saving}
               onClick={() => setConfirmCancel(true)}>Cancel event</Button>
           ) : null}
-          <Button type="button" variant="ghost" onClick={onClose}>Close</Button>
+          <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>Close</Button>
           <Button type="button" disabled={!writable || saving} onClick={() => void save()}>
             {saving ? "Saving…" : "Save"}
           </Button>
