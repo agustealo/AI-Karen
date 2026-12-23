@@ -70,6 +70,24 @@ principal, event, commitment, task and cron were removed after the run.
 
 ## Not in this slice
 
-- Execution-history source (`execution`) and its inspect action.
-- CAL-06D conversational unified agenda and CAL-06E reminders.
+- CAL-06E reminder delivery (selection foundation only; see below).
+- Scheduler mutations from chat (move/pause a briefing).
 - CAL-07 signed-in browser consumer journey.
+
+## CAL-06E — reminder selection (delivery NOT_RUN)
+
+Audit: delivery today lives in `services/scheduling/scheduler_manager.py`
+(NotificationManager: log/email/webhook/memory for autonomous cycles) and
+durable countdowns in `services/automation/timers.py` (owned timers). No
+calendar-reminder channel, durable reminder table or per-reminder delivery
+receipt exists yet, so no existing mechanism was extended and no second
+scheduler was created.
+
+Implemented only the truthful foundation in `core/calendar/reminders.py`:
+stable `reminder_id`/`cancellation_key` per source occurrence, deduplication,
+cancelled/completed exclusion, bounded ordering, and history exclusion. It
+performs **no delivery** and records no receipt. Reminder delivery remains
+**NOT_RUN** pending an owner decision on which existing channel owns it; do not
+present selection as a working reminder feature.
+
+`pytest tests/core/calendar/test_calendar_reminders.py -q` → 6 passed.
