@@ -109,15 +109,6 @@ class JobDefinitionRequest(BaseModel):
     trigger: str = Field("Manual Run", description="How this job is triggered")
 
 
-class JobDefinitionResponse(JobDefinitionRequest):
-    id: str
-    created_at: datetime
-    status: str = "Pending"
-    last_acceptance_failure: Optional[Literal[
-        "JobReviewRequired", "JobVerificationFailed", "JobVerificationContractInvalid",
-    ]] = None
-
-
 class JobMachineVerificationResponse(BaseModel):
     status: Literal["not_configured", "passed", "failed"]
     independently_verified: Literal[False]
@@ -126,6 +117,43 @@ class JobMachineVerificationResponse(BaseModel):
     contract_sha256: Optional[str] = None
     scope: Optional[Literal["runtime_structured_content_only"]] = None
     output_sha256: Optional[str] = None
+
+
+class JobStepResultResponse(BaseModel):
+    """One recorded step outcome of the most recent run (KAS-02D).
+
+    Surfaces what JobService already persisted in ``last_results``: whether the
+    step was accepted as a deliverable, its degradation provenance, and the
+    binding receipts (hashes and sizes only; raw values never persist).
+    """
+
+    step: Optional[str] = None
+    task_definition_id: Optional[str] = None
+    success: Optional[StrictBool] = None
+    accepted: Optional[StrictBool] = None
+    runtime_task_id: Optional[str] = None
+    status: Optional[str] = None
+    response: Optional[str] = None
+    degraded: Optional[StrictBool] = None
+    degradation_reason: Optional[str] = None
+    machine_verification: Optional[JobMachineVerificationResponse] = None
+    input_bindings: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="Provenance receipts for the step's resolved input bindings",
+    )
+
+
+class JobDefinitionResponse(JobDefinitionRequest):
+    id: str
+    created_at: datetime
+    status: str = "Pending"
+    last_acceptance_failure: Optional[Literal[
+        "JobReviewRequired", "JobVerificationFailed", "JobVerificationContractInvalid",
+    ]] = None
+    last_results: List[JobStepResultResponse] = Field(
+        default_factory=list,
+        description="Recorded outcomes of the most recent run, including binding receipts and verification status",
+    )
 
 
 class JobStepEvidenceResponse(BaseModel):
