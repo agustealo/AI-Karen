@@ -8,6 +8,7 @@ legacy Web UI service's memory-coupled message helpers.
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -171,6 +172,32 @@ class TranscriptHistoryResult:
         }
 
 
+_DEFAULT_CONVERSATION_TITLES = frozenset(
+    {"", "new conversation", "untitled", "untitled conversation", "new chat"}
+)
+_LEADING_TITLE_FILLER = re.compile(
+    r"^(?:(?:please|hey|hi|hello|karen)[,:\s]+)*(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?|help\s+me\s+(?:to\s+)?|i\s+(?:want|need|would\s+like)\s+(?:you\s+)?to\s+)",
+    re.IGNORECASE,
+)
+
+
+def derive_conversation_title(first_user_message: str, *, max_length: int = 64) -> str | None:
+    """Derive a bounded, descriptive conversation title from the first user message."""
+    normalized = " ".join(str(first_user_message or "").strip().split())
+    if not normalized:
+        return None
+    cleaned = _LEADING_TITLE_FILLER.sub("", normalized).strip(" \t\r\n?!.,;:\"'")
+    candidate = cleaned or normalized.strip(" \t\r\n?!.,;:\"'")
+    if not candidate:
+        return None
+    if len(candidate) > max_length:
+        clipped = candidate[:max_length].rsplit(" ", 1)[0].strip(" ,;:-")
+        candidate = clipped or candidate[:max_length].strip()
+    if candidate and candidate[0].islower():
+        candidate = candidate[0].upper() + candidate[1:]
+    return candidate or None
+
+
 class ConversationRuntimeGateway:
     """Runtime-facing adapter over the canonical ConversationRepository."""
 
@@ -234,6 +261,18 @@ class ConversationRuntimeGateway:
                     raise PermissionError("conversation_persona_scope_mismatch")
             elif enforce_scope:
                 self._check_persona_scope(existing.data, requested_scope)
+            current_title = str(existing.data.title or "").strip().casefold()
+            manual_title = bool((existing.data.metadata or {}).get("manual_title"))
+            if not manual_title and current_title in _DEFAULT_CONVERSATION_TITLES:
+                derived_title = derive_conversation_title(first_user_message)
+                if derived_title:
+                    await self._repository.update_conversation(
+                        replace(
+                            existing.data,
+                            title=derived_title,
+                            updated_at=datetime.utcnow(),
+                        )
+                    )
             return conversation_id
 
         created = await self._repository.create_conversation(
@@ -242,7 +281,7 @@ class ConversationRuntimeGateway:
                 tenant_id=context.tenant_id,
                 user_id=context.user_id,
                 session_id=context.session_id,
-                title=(first_user_message.strip()[:120] or None),
+                title=derive_conversation_title(first_user_message),
                 metadata={
                     "source": "chat_runtime",
                     "created_request_id": context.request_id,
@@ -562,15 +601,18 @@ class ConversationRuntimeGateway:
         existing = await self.require_owned_conversation(context)
 
         next_title = existing.title
+        next_metadata = dict(existing.metadata or {})
         if title is not None:
             next_title = str(title).strip()
             if not next_title:
                 raise ValueError("conversation_title_empty")
+            next_metadata["manual_title"] = True
 
         updated = replace(
             existing,
             title=next_title,
             is_active=existing.is_active if is_active is None else bool(is_active),
+            metadata=next_metadata,
             updated_at=datetime.utcnow(),
         )
         result = await self._repository.update_conversation(updated)
