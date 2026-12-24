@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ArrowUpRight, Database, Radar, Sparkles } from 'lucide-react';
+import { ArrowUpRight, Database, Radar, Sparkles, X } from 'lucide-react';
 import { IntelligentSearchState } from '../types';
 import { ModeConfigItem } from '../configs/modeConfig';
 import { LoadingState, EmptyState, ErrorState } from './UIStates';
@@ -10,25 +10,30 @@ import { ResearchFollowUp } from './ResearchFollowUp';
 import { TimelinePanel } from './TimelinePanel';
 import { ActivityPanel } from './ActivityPanel';
 import { hasEvidenceTimeline, buildObservedActivity } from '../services/researchLenses';
+import { useContainerWidth } from '../hooks/useContainerWidth';
 
 interface ResultsWorkspaceProps {
   state: IntelligentSearchState;
   modeConfig: ModeConfigItem;
 }
 
+const RAIL_MIN_WIDTH = 1024;
+const INSPECTOR_MIN_WIDTH = 1280;
+
 export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
   const [activeTab, setActiveTab] = useState<string>(modeConfig.resultTabs[0] || 'results');
-  const [showResearchTools, setShowResearchTools] = useState(false);
-  const [detailsWidth, setDetailsWidth] = useState(280);
-  const [showDetails, setShowDetails] = useState(false);
+  const [detailsWidth, setDetailsWidth] = useState(288);
+  const [showDetails, setShowDetails] = useState(true);
   const [selectedSourceUrl, setSelectedSourceUrl] = useState<string | null>(null);
+  const [containerRef, containerWidth] = useContainerWidth<HTMLDivElement>();
+  const showRail = containerWidth >= RAIL_MIN_WIDTH;
+  const showInspector = containerWidth >= INSPECTOR_MIN_WIDTH;
 
   const response = state.response;
   const selectSource = React.useCallback((url: string | null) => {
     setSelectedSourceUrl(url);
     if (url) {
       // Citations and source actions open the canonical evidence inspector.
-      setShowResearchTools(true);
       setActiveTab('sources');
     }
   }, []);
@@ -53,7 +58,7 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
   );
   const defaultTab = response?.mode === 'structured_extract' && response.extractedData &&
     Object.keys(response.extractedData).length > 0 ? 'extractedData' : 'results';
-  const currentTab = showResearchTools && validTabs.includes(activeTab) ? activeTab : defaultTab;
+  const currentTab = validTabs.includes(activeTab) ? activeTab : defaultTab;
   const sources = response?.sources ?? [];
   const selectedSourceItem = selectedSourceUrl
     ? sources.find(source => source.url === selectedSourceUrl)
@@ -92,7 +97,6 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
   const searchFailure = response?.status === 'error' || response?.can_execute === false && response?.reason;
   const failureMessage = typeof response?.reason === 'string' ? response.reason : 'The requested live information is unavailable. Please retry or refine your search.';
 
-
   // Handle states where we don't show the tabs
   if (!response) {
     if (state.isLoading) return <LoadingState state={state} />;
@@ -121,6 +125,8 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
   if (searchFailure || failedExecution) return <div role="alert" className="rounded-2xl border border-border/60 bg-card p-8 space-y-3"><h2 className="text-lg font-semibold">Search could not be completed</h2><p className="text-muted-foreground">{failureMessage}</p></div>;
   if (!hasEvidence) return <div role="status" className="rounded-2xl border border-border/60 bg-card p-8 space-y-3"><h2 className="text-lg font-semibold">No sources found</h2><p className="text-muted-foreground">The search did not return usable evidence. No search evidence retrieved. No result or citation has been verified. Search failed: no evidence. Try a broader query or a different search mode.</p></div>;
 
+  const tabLabel = (tabId: string) => tabId.replace(/([A-Z])/g, ' $1').replace(/^./, (str) => str.toUpperCase());
+
   const renderTabContent = () => {
     switch (currentTab) {
       case 'results':
@@ -144,183 +150,194 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
     }
   };
 
+  const tabs = (
+    <nav aria-label="Investigation sections" className={showRail ? 'flex flex-col gap-1' : 'flex flex-wrap gap-1 border-b border-border/60 pb-3'}>
+      {validTabs.map((tabId) => {
+        const isActive = currentTab === tabId;
+        return (
+          <button
+            key={tabId}
+            onClick={() => setActiveTab(tabId)}
+            type="button"
+            aria-current={isActive ? 'page' : undefined}
+            aria-label={`Show ${tabLabel(tabId)} search information`}
+            className={`min-h-10 rounded-lg px-3 py-2 text-left text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+              isActive
+                ? 'bg-primary/10 text-primary'
+                : 'text-muted-foreground hover:bg-muted/70 hover:text-foreground'
+            }`}
+          >
+            {tabLabel(tabId)}
+          </button>
+        );
+      })}
+    </nav>
+  );
+
   return (
-    <div className="flex min-h-0 flex-1 flex-col rounded-2xl border border-border/60 bg-card">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/60 px-4 py-3">
+    <div className="flex min-h-0 flex-1 flex-col rounded-xl border border-border/60 bg-card">
+      <div className="flex min-h-14 flex-wrap items-center justify-between gap-3 border-b border-border/60 px-4">
         <div className="flex flex-wrap items-center gap-3">
           <h2 className="text-base font-semibold">Search evidence</h2>
           <span className="text-xs text-muted-foreground">{sourceCount} sources · {distinctHosts} websites</span>
         </div>
-        <button type="button"
-          onClick={() => {
-            setShowResearchTools(value => !value);
-            setShowDetails(false);
-          }}
-          aria-expanded={showResearchTools}
-          className="min-h-10 rounded-xl border border-border/60 px-3 py-2 text-sm font-medium hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-        >
-          {showResearchTools ? 'Hide research tools' : 'Research tools'}
-        </button>
+        {showInspector && (
+          <button type="button"
+            onClick={() => setShowDetails(value => !value)}
+            aria-expanded={showDetails}
+            aria-controls="evidence-inspector"
+            className="min-h-10 rounded-lg border border-border/60 px-3 py-2 text-xs font-medium hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+          >
+            {showDetails ? 'Hide details' : 'Show details'}
+          </button>
+        )}
       </div>
       {state.error && <div role="alert" className="mx-4 mt-3 rounded-xl border border-destructive/30 p-3 text-sm text-destructive">Latest search failed: {state.error.message}. Showing the previous completed evidence.</div>}
       {state.isLoading && <p role="status" className="mx-4 mt-3 text-sm text-muted-foreground">Finding new sources. Previous evidence remains available below.</p>}
       {(response.status === 'degraded' || response.metadata?.degraded === true || response.metadata?.degraded_mode === true) && (
         <p role="status" className="mx-4 mt-3 text-sm text-muted-foreground">Search is degraded. Review the available sources; full retrieval or answer generation was not verified.</p>
       )}
-      {showResearchTools && (
-        <details className="mx-4 mt-3 rounded-xl border border-border/50 bg-background p-3">
-          <summary className="cursor-pointer text-sm font-medium text-muted-foreground">Technical search details</summary>
-          <div className="mt-3 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-            <SignalTile label="Query" value={response.query || 'live request'} icon={<Radar className="h-4 w-4" />} />
-            <SignalTile label="Provider" value={providerLabel} icon={<Database className="h-4 w-4" />} />
-            <SignalTile label="Actual mode" value={actualMode} icon={<Radar className="h-4 w-4" />} />
-            <SignalTile label="Providers used" value={searchProviders.length ? searchProviders.join(', ') : 'Not reported'} icon={<Database className="h-4 w-4" />} />
-            <SignalTile label="Correlation ID" value={correlationId || 'Not reported'} icon={<Radar className="h-4 w-4" />} />
-            <SignalTile label="URLs" value={response.diagnostics?.urlsFound ?? sourceCount} icon={<ArrowUpRight className="h-4 w-4" />} />
-            <SignalTile label="Retrieved chunks" value={response.diagnostics?.chunksProduced ?? resultCount} icon={<Sparkles className="h-4 w-4" />} />
-          </div>
-        </details>
-      )}
 
-      {!response.runtimeAnswer && hasEvidence && !hasWeatherObservation && (
-        <p className="mx-4 mt-3 text-sm text-muted-foreground">Retrieved evidence is available. No grounded model answer was returned for this search.</p>
-      )}
-      {response.runtimeAnswer && (
-        <section aria-label="Grounded search answer" className="mx-4 mt-4 space-y-3 rounded-2xl border border-border/60 bg-card p-5 lg:mx-6">
-          <h3 className="text-lg font-semibold">Answer</h3>
-          <p className="whitespace-pre-wrap break-words text-sm leading-7">{response.runtimeAnswer.text}</p>
-          <p className="break-words text-xs text-muted-foreground">
-            Generated by {response.runtimeAnswer.provider} / {response.runtimeAnswer.model}
-          </p>
-          <p className="text-xs text-muted-foreground">Supporting sources appear below.</p>
-          {Boolean(response.citations?.length) && (
-            <nav aria-label="Supporting citations" className="space-y-2">
-              <h4 className="text-sm font-medium">Supporting citations</h4>
-              <p className="text-xs text-muted-foreground">Retrieved evidence references, not individually verified answer claims.</p>
-              <ol className="list-decimal space-y-2 pl-5 text-sm">
-                {response.citations?.map(citation => (
-                  <li key={citation.url} className="break-words">
-                    <button
-                      type="button"
-                      onClick={() => selectSource(citation.url)}
-                      aria-label={`Show cited source: ${citation.title}`}
-                      className="text-left font-medium text-primary underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-                    >
-                      {citation.title}
-                    </button>
-                    <a
-                      href={citation.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      aria-label="Open cited source in a new tab"
-                      className="ml-2 text-xs text-muted-foreground underline underline-offset-2"
-                    >
-                      Open
-                    </a>
-                  </li>
-                ))}
-              </ol>
-              <p className="text-xs text-muted-foreground">
-                Selecting a citation opens that authorized source in the evidence inspector.
-              </p>
-            </nav>
-          )}
-        </section>
-      )}
-      {hasWeatherObservation && weatherData && (
-        <section aria-label="Weather observation" className="relative mx-4 mt-4 rounded-2xl border border-border/60 bg-card p-5 lg:mx-6">
-          <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Live provider observation</p>
-          <h3 className="mt-2 text-lg font-semibold text-foreground">{String(weatherData.location)}</h3>
-          <p className="mt-2 text-3xl font-semibold text-foreground">{String(measuredTemperature)} °F</p>
-          <p className="mt-2 text-sm text-muted-foreground">Provider timestamp: {String(weatherData.observed_at)} {typeof weatherData.timezone === 'string' ? weatherData.timezone : ''}</p>
-          <WeatherObservationDetails observation={weatherData as Record<string, unknown>} />
-          <p className="mt-1 text-xs text-muted-foreground">Structured weather data, not an AI-generated forecast explanation.</p>
-          {response.sources?.[0]?.url?.startsWith('https://') && (
-            <a href={response.sources[0].url} target="_blank" rel="noopener noreferrer" className="mt-3 inline-block text-sm text-primary underline">
-              View weather data provider
-            </a>
-          )}
-        </section>
-      )}
-      <CapabilityPresentation response={response} onSelectSource={selectSource} />
-      {hasEvidence && <ResearchFollowUp response={response} />}
-
-      <div className={`relative grid min-h-[65vh] flex-1 grid-cols-1 gap-4 px-4 py-4 lg:px-6 lg:py-6 ${showResearchTools && showDetails ? 'lg:grid-cols-[minmax(0,1fr)_var(--detail-width)]' : ''}`}
-        style={{ '--detail-width': `${detailsWidth}px` } as React.CSSProperties}>
-        <section className="flex min-h-[55vh] min-w-0 flex-col gap-4">
-          {showResearchTools && <div className="rounded-xl border border-border/60 bg-background/70 p-2">
-            <div className="flex items-center justify-between gap-2 px-2 pb-2"><span className="text-xs text-muted-foreground">Research workspace</span><button type="button" onClick={() => setShowDetails(value => !value)} className="min-h-10 rounded-lg border border-border/60 px-3 py-1 text-xs" aria-expanded={showDetails}>{showDetails ? 'Hide details' : 'Show details'}</button></div>
-            <nav aria-label="Search result sections" className="flex flex-wrap gap-2">
-              {validTabs.map((tabId) => {
-                const label = tabId.replace(/([A-Z])/g, ' $1').replace(/^./, (str) => str.toUpperCase());
-                const isActive = currentTab === tabId;
-
-                return (
-                  <button
-                    key={tabId}
-                    onClick={() => setActiveTab(tabId)}
-                    type="button"
-                    aria-current={isActive ? "page" : undefined}
-                    aria-label={`Show ${label} search information`}
-                    className={`min-h-11 rounded-2xl px-4 py-2.5 text-sm font-medium transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
-                      isActive
-                        ? 'bg-primary text-primary-foreground shadow-[0_10px_24px_rgba(0,0,0,0.2)]'
-                        : 'text-muted-foreground hover:bg-muted/70 hover:text-foreground'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
-            </nav>
-          </div>}
-
-          <div className="min-h-[50vh] min-w-0 flex-1 overflow-y-auto rounded-3xl border border-border/60 bg-card/80 p-4 shadow-[0_24px_60px_rgba(0,0,0,0.18)] lg:p-6">
-            {renderTabContent()}
-          </div>
-        </section>
-
-        {showResearchTools && showDetails && <aside className="min-h-[50vh] min-w-0 overflow-y-auto rounded-3xl border border-border/60 bg-card/75 p-4 shadow-[0_24px_60px_rgba(0,0,0,0.18)] lg:p-5">
-          <div className="space-y-4">
-            <label className="flex items-center gap-2 text-xs text-muted-foreground">Details width<input aria-label="Details width" type="range" min={240} max={600} step={20} value={detailsWidth} onChange={event => setDetailsWidth(Number(event.target.value))} className="min-w-0 flex-1" /></label>
-            <div className="rounded-3xl border border-border/60 bg-background/70 p-4">
-              <p className="text-[11px] font-semibold uppercase tracking-[0.28em] text-muted-foreground">
-                Featured preview
-              </p>
-              <div className="mt-3 space-y-3">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="space-y-1">
-                    <p className="text-[11px] uppercase tracking-[0.24em] text-muted-foreground">
-                      {featuredItem?.domain || featuredItem?.url ? 'Live source' : 'Summary'}
-                    </p>
-                    <h3 className="text-base font-semibold leading-6 text-foreground">
-                      {featuredItem?.title || 'Latest crawl excerpt'}
-                    </h3>
-                  </div>
-                  {featuredHref && (
-                    <a
-                      href={featuredHref}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-border/60 bg-card/80 text-muted-foreground transition-colors hover:border-primary/30 hover:text-primary"
-                      aria-label="Open featured source"
-                    >
-                      <ArrowUpRight className="h-4 w-4" />
-                    </a>
-                  )}
+      <div ref={containerRef} className="flex min-h-0 flex-1">
+        {showRail && (
+          <div className="w-56 shrink-0 border-r border-border/60 p-3">
+            {tabs}
+            <div className="mt-4 border-t border-border/60 pt-3">
+              <details className="rounded-lg border border-border/50 bg-background/60 p-2">
+                <summary className="cursor-pointer text-xs font-medium text-muted-foreground">Technical details</summary>
+                <div className="mt-2 space-y-2">
+                  <SignalTile label="Query" value={response.query || 'live request'} icon={<Radar className="h-3.5 w-3.5" />} />
+                  <SignalTile label="Provider" value={providerLabel} icon={<Database className="h-3.5 w-3.5" />} />
+                  <SignalTile label="Actual mode" value={actualMode} icon={<Radar className="h-3.5 w-3.5" />} />
+                  <SignalTile label="Providers used" value={searchProviders.length ? searchProviders.join(', ') : 'Not reported'} icon={<Database className="h-3.5 w-3.5" />} />
+                  <SignalTile label="Correlation ID" value={correlationId || 'Not reported'} icon={<Radar className="h-3.5 w-3.5" />} />
+                  <SignalTile label="URLs" value={response.diagnostics?.urlsFound ?? sourceCount} icon={<ArrowUpRight className="h-3.5 w-3.5" />} />
+                  <SignalTile label="Retrieved chunks" value={response.diagnostics?.chunksProduced ?? resultCount} icon={<Sparkles className="h-3.5 w-3.5" />} />
                 </div>
+              </details>
+            </div>
+          </div>
+        )}
 
-                <div className="max-h-56 overflow-auto rounded-2xl border border-border/60 bg-card/80 px-4 py-3">
-                  <p className="whitespace-pre-wrap break-words text-sm leading-6 text-muted-foreground">
-                    {featuredPreview}
-                  </p>
+        <div className="min-w-0 flex-1 overflow-y-auto">
+          <div className="mx-auto w-full max-w-3xl px-6 py-6">
+            {!showRail && tabs}
+            {!response.runtimeAnswer && hasEvidence && !hasWeatherObservation && (
+              <p className="mt-4 text-sm text-muted-foreground">Retrieved evidence is available. No grounded model answer was returned for this search.</p>
+            )}
+            {response.runtimeAnswer && (
+              <section aria-label="Grounded search answer" className="mt-4 space-y-3">
+                <h3 className="text-2xl font-semibold">Answer</h3>
+                <p className="whitespace-pre-wrap break-words text-base leading-[26px]">{response.runtimeAnswer.text}</p>
+                <p className="break-words text-xs text-muted-foreground">
+                  Generated by {response.runtimeAnswer.provider} / {response.runtimeAnswer.model}
+                </p>
+                <p className="text-xs text-muted-foreground">Supporting sources appear below.</p>
+                {Boolean(response.citations?.length) && (
+                  <nav aria-label="Supporting citations" className="space-y-2">
+                    <h4 className="text-sm font-medium">Supporting citations</h4>
+                    <p className="text-xs text-muted-foreground">Retrieved evidence references, not individually verified answer claims.</p>
+                    <ol className="list-decimal space-y-2 pl-5 text-sm">
+                      {response.citations?.map(citation => (
+                        <li key={citation.url} className="break-words">
+                          <button
+                            type="button"
+                            onClick={() => selectSource(citation.url)}
+                            aria-label={`Show cited source: ${citation.title}`}
+                            className="text-left font-medium text-primary underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                          >
+                            {citation.title}
+                          </button>
+                          <a
+                            href={citation.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            aria-label="Open cited source in a new tab"
+                            className="ml-2 text-xs text-muted-foreground underline underline-offset-2"
+                          >
+                            Open
+                          </a>
+                        </li>
+                      ))}
+                    </ol>
+                    <p className="text-xs text-muted-foreground">
+                      Selecting a citation opens that authorized source in the evidence inspector.
+                    </p>
+                  </nav>
+                )}
+              </section>
+            )}
+            {hasWeatherObservation && weatherData && (
+              <section aria-label="Weather observation" className="relative mt-6 rounded-xl border border-border/60 bg-background/60 p-5">
+                <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Live provider observation</p>
+                <h3 className="mt-2 text-xl font-semibold text-foreground">{String(weatherData.location)}</h3>
+                <p className="mt-2 text-3xl font-semibold text-foreground">{String(measuredTemperature)} °F</p>
+                <p className="mt-2 text-sm text-muted-foreground">Provider timestamp: {String(weatherData.observed_at)} {typeof weatherData.timezone === 'string' ? weatherData.timezone : ''}</p>
+                <WeatherObservationDetails observation={weatherData as Record<string, unknown>} />
+                <p className="mt-1 text-xs text-muted-foreground">Structured weather data, not an AI-generated forecast explanation.</p>
+                {response.sources?.[0]?.url?.startsWith('https://') && (
+                  <a href={response.sources[0].url} target="_blank" rel="noopener noreferrer" className="mt-3 inline-block text-sm text-primary underline">
+                    View weather data provider
+                  </a>
+                )}
+              </section>
+            )}
+            <CapabilityPresentation response={response} onSelectSource={selectSource} />
+            {hasEvidence && <ResearchFollowUp response={response} />}
+
+            <section aria-label="Investigation content" className="mt-6 min-w-0">
+              {renderTabContent()}
+            </section>
+          </div>
+        </div>
+
+        {showInspector && showDetails && (
+          <aside id="evidence-inspector" aria-label="Evidence inspector" style={{ width: `${detailsWidth}px` }} className="shrink-0 overflow-y-auto border-l border-border/60 p-4">
+            <div className="space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold">Evidence inspector</h2>
+                <button type="button" onClick={() => setShowDetails(false)} aria-label="Hide details" className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border/60 text-muted-foreground hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <label className="flex items-center gap-2 text-xs text-muted-foreground">Details width<input aria-label="Details width" type="range" min={240} max={360} step={8} value={detailsWidth} onChange={event => setDetailsWidth(Number(event.target.value))} className="min-w-0 flex-1" /></label>
+              <div className="rounded-xl border border-border/60 bg-background/60 p-4">
+                <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                  Featured preview
+                </p>
+                <div className="mt-3 space-y-3">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="space-y-1">
+                      <p className="text-xs uppercase tracking-wide text-muted-foreground">
+                        {featuredItem?.domain || featuredItem?.url ? 'Live source' : 'Summary'}
+                      </p>
+                      <h3 className="text-sm font-semibold leading-5 text-foreground">
+                        {featuredItem?.title || 'Latest crawl excerpt'}
+                      </h3>
+                    </div>
+                    {featuredHref && (
+                      <a
+                        href={featuredHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-border/60 bg-card/80 text-muted-foreground transition-colors hover:border-primary/30 hover:text-primary"
+                        aria-label="Open featured source"
+                      >
+                        <ArrowUpRight className="h-4 w-4" />
+                      </a>
+                    )}
+                  </div>
+
+                  <div className="max-h-56 overflow-auto rounded-lg border border-border/60 bg-card/80 px-3 py-2">
+                    <p className="whitespace-pre-wrap break-words text-sm leading-6 text-muted-foreground">
+                      {featuredPreview}
+                    </p>
+                  </div>
                 </div>
               </div>
             </div>
-
-
-          </div>
-        </aside>}
+          </aside>
+        )}
       </div>
     </div>
   );
@@ -336,12 +353,12 @@ function SignalTile({
   icon: React.ReactNode;
 }) {
   return (
-    <div className="rounded-3xl border border-border/60 bg-card/80 px-4 py-3 shadow-sm">
-      <div className="flex items-center gap-2 text-[11px] uppercase tracking-[0.24em] text-muted-foreground">
+    <div className="rounded-lg border border-border/60 bg-card/60 px-3 py-2">
+      <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wide text-muted-foreground">
         {icon}
         {label}
       </div>
-      <div className="mt-2 text-sm font-semibold text-foreground">{value}</div>
+      <div className="mt-1 break-words text-xs font-semibold text-foreground">{value}</div>
     </div>
   );
 }

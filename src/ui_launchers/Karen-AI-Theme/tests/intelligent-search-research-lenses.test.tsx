@@ -139,7 +139,7 @@ describe('observed activity lens', () => {
 describe('lenses and export in the workspace', () => {
   it('shows the Timeline lens only with dated evidence and opens it', () => {
     render(<ResultsWorkspace state={stateWith(dated, 'news')} modeConfig={MODE_CONFIG.news} />);
-    fireEvent.click(screen.getByRole('button', { name: /research tools/i }));
+    // KIS-UX-12C: investigation sections are first-class navigation, not hidden behind a toggle.
     const timelineTab = screen.getByRole('button', { name: /show timeline search information/i });
     fireEvent.click(timelineTab);
     expect(screen.getByRole('heading', { name: 'Source publication timeline' })).toBeTruthy();
@@ -150,7 +150,6 @@ describe('lenses and export in the workspace', () => {
   it('omits the Timeline lens without dated evidence', () => {
     const undated = { ...dated, sources: [{ id: 's', url: 'https://example.org/a', title: 'A' }] } as unknown as IntelligentSearchResponse;
     render(<ResultsWorkspace state={stateWith(undated, 'news')} modeConfig={MODE_CONFIG.news} />);
-    fireEvent.click(screen.getByRole('button', { name: /research tools/i }));
     expect(screen.queryByRole('button', { name: /show timeline search information/i })).toBeNull();
   });
 
