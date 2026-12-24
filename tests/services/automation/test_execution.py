@@ -413,3 +413,19 @@ async def test_scheduled_source_rejection_never_reaches_runtime(monkeypatch, fre
             source_claim=execution.ScheduledSourceClaim("queue", "fixture", str(uuid4())),
         )
     assert repo.claims == [] and repo.request_keys == [] and repo.completed == []
+
+
+@pytest.mark.parametrize(
+    ("task", "expected"),
+    [
+        (None, execution.AutomationTargetNotFound),
+        ({"id": "task-a", "status": "ReviewRequired"}, execution.AutomationTaskAwaitingReview),
+        ({"id": "task-a", "status": "Running"}, execution.AutomationTaskBusy),
+        ({"id": "task-a", "status": "Pending"}, execution.AutomationTaskBusy),
+    ],
+)
+def test_claim_conflict_classifies_review_state_separately(task, expected):
+    error = execution.claim_busy_error(task)
+    assert isinstance(error, expected)
+    if expected is execution.AutomationTaskAwaitingReview:
+        assert "awaiting review" in str(error)

@@ -26,6 +26,7 @@ from ai_karen_engine.services.automation.definitions import (
     next_cron_run,
 )
 from ai_karen_engine.services.automation.execution import (
+    AutomationTaskAwaitingReview,
     execute_automation_target,
     legacy_queue_occurrence_key,
     resolve_scheduled_principal,
@@ -69,6 +70,8 @@ class CronJobResponse(CronJobRequest):
     timestamp_utc: Optional[str] = None
     local_datetime: Optional[str] = None
     local_time: Optional[str] = None
+    last_run_at: Optional[datetime] = None
+    last_error: Optional[str] = None
     created_at: datetime
 
 
@@ -199,6 +202,104 @@ async def _dispatch_claimed_cron(job: Dict[str, Any]) -> str:
     return _terminal_dispatch_status(result, job_type=job_type, target_id=target_id)
 
 
+async def _handle_claimed_cron_job(
+    repository, job: Dict[str, Any], worker_id: str,
+) -> None:
+    """Execute one claimed cron occurrence and durably record its outcome."""
+    cron_id = str(job["id"])
+    claim_token = str(job.get("claim_token") or "")
+    error: Optional[str] = None
+    try:
+        receipt = await run_with_cron_claim_heartbeat(
+            repository,
+            job,
+            _dispatch_claimed_cron(job),
+        )
+    except asyncio.CancelledError:
+        # An interrupted occurrence was not completed. Retain its fenced lease
+        # so recovery can reclaim it after expiry.
+        raise
+    except AutomationTaskAwaitingReview as exc:
+        # The previous deliverable is terminal but acceptance is a separate
+        # act. The schedule must not stall silently: advance to the next
+        # occurrence and record the blocked outcome with its reason.
+        blocked = f"blocked: awaiting review — {exc}"[:4000]
+        next_run_at = next_cron_run(
+            str(job["schedule"]),
+            now=datetime.now(timezone.utc),
+            timezone_id=str(job.get("timezone_id") or "UTC"),
+        )
+        advanced = await repository.complete_cron_claim(
+            cron_id, claim_token, next_run_at=next_run_at, last_error=blocked,
+        )
+        logger.warning(
+            "automation.cron.occurrence.blocked",
+            extra={
+                "cron_id": cron_id,
+                "tenant_id": job["tenant_id"],
+                "worker_id": worker_id,
+                "advanced": advanced,
+            },
+        )
+        return
+    except Exception as exc:
+        # Unknown or failed admission is not a terminal receipt. Preserve the
+        # occurrence for lease-expiry recovery and record why it failed.
+        error = f"{type(exc).__name__}: {exc}"[:4000]
+        logger.exception(
+            "automation.cron.dispatch.failed",
+            extra={
+                "cron_id": cron_id,
+                "tenant_id": job["tenant_id"],
+                "worker_id": worker_id,
+            },
+        )
+        try:
+            await repository.record_cron_claim_error(
+                cron_id, claim_token, error=error,
+            )
+        except Exception:
+            logger.exception(
+                "automation.cron.error_record.failed",
+                extra={"cron_id": cron_id},
+            )
+        return
+
+    if job["action"] == "enqueue":
+        if not isinstance(receipt, str) or not receipt:
+            return
+    else:
+        if not isinstance(receipt, str) or receipt not in {
+            "ReviewRequired", "Success", "Rejected", "Failed",
+        }:
+            return
+        if receipt in {"Failed", "Rejected"}:
+            error = f"scheduled_target_{receipt.lower()}"
+
+    # Durable enqueue or terminal execution evidence permits advancing
+    # recurrence. Neither is independent proof of goal attainment.
+    next_run_at = next_cron_run(
+        str(job["schedule"]),
+        now=datetime.now(timezone.utc),
+        timezone_id=str(job.get("timezone_id") or "UTC"),
+    )
+    completed = await repository.complete_cron_claim(
+        cron_id,
+        claim_token,
+        next_run_at=next_run_at,
+        last_error=error,
+    )
+    if not completed:
+        logger.error(
+            "automation.cron.claim_completion_failed",
+            extra={
+                "cron_id": cron_id,
+                "claim_token": claim_token,
+                "worker_id": worker_id,
+            },
+        )
+
+
 async def _cron_executor_loop() -> None:
     """Claim one due schedule at a time and heartbeat through dispatch."""
     worker_id = f"cron-scheduler-{uuid.uuid4().hex[:12]}"
@@ -210,73 +311,13 @@ async def _cron_executor_loop() -> None:
             if not claimed:
                 await asyncio.sleep(_CRON_POLL_SECONDS)
                 continue
-
-            job = claimed[0]
-            claim_token = str(job.get("claim_token") or "")
-            error: Optional[str] = None
-            try:
-                receipt = await run_with_cron_claim_heartbeat(
-                    repository,
-                    job,
-                    _dispatch_claimed_cron(job),
-                )
-            except asyncio.CancelledError:
-                # An interrupted occurrence was not completed. Retain its
-                # fenced lease so recovery can reclaim it after expiry.
-                raise
-            except Exception as exc:
-                error = f"{type(exc).__name__}: {exc}"[:4000]
-                logger.exception(
-                    "automation.cron.dispatch.failed",
-                    extra={
-                        "cron_id": job["id"],
-                        "tenant_id": job["tenant_id"],
-                        "worker_id": worker_id,
-                    },
-                )
-
-            if error is not None:
-                # Unknown or failed admission is not a terminal receipt.
-                # Preserve the occurrence for lease-expiry recovery.
-                continue
-            if job["action"] == "enqueue":
-                if not isinstance(receipt, str) or not receipt:
-                    continue
-            else:
-                if not isinstance(receipt, str) or receipt not in {
-                    "ReviewRequired", "Success", "Rejected", "Failed",
-                }:
-                    continue
-                if receipt in {"Failed", "Rejected"}:
-                    error = f"scheduled_target_{receipt.lower()}"
-
-            # Durable enqueue or terminal execution evidence permits advancing
-            # recurrence. Neither is independent proof of goal attainment.
-            next_run_at = next_cron_run(
-                str(job["schedule"]),
-                now=datetime.now(timezone.utc),
-                timezone_id=str(job.get("timezone_id") or "UTC"),
-            )
-            completed = await repository.complete_cron_claim(
-                str(job["id"]),
-                claim_token,
-                next_run_at=next_run_at,
-                last_error=error,
-            )
-            if not completed:
-                logger.error(
-                    "automation.cron.claim_completion_failed",
-                    extra={
-                        "cron_id": job["id"],
-                        "claim_token": claim_token,
-                        "worker_id": worker_id,
-                    },
-                )
+            await _handle_claimed_cron_job(repository, claimed[0], worker_id)
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("automation.cron.worker.failed", extra={"worker_id": worker_id})
             await asyncio.sleep(_CRON_POLL_SECONDS)
+
 
 
 async def _execute_claimed_queue_item(item: QueueItem) -> tuple[str, str]:

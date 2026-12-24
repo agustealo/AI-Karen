@@ -66,6 +66,27 @@ class AutomationTaskBusy(AutomationExecutionError):
     """A task already has a live owner or an unreconciled legacy owner."""
 
 
+class AutomationTaskAwaitingReview(AutomationTaskBusy):
+    """The previous deliverable is terminal but still awaiting human review.
+
+    A durable product state, not a transient conflict: the schedule can advance
+    and record the occurrence as blocked while acceptance stays with a reviewer.
+    """
+
+
+def claim_busy_error(
+    task: Optional[Dict[str, Any]],
+) -> AutomationExecutionError | AutomationTargetNotFound:
+    """Classify why a task could not start a new occurrence."""
+    if task is None:
+        return AutomationTargetNotFound("Task not found")
+    if str(task.get("status") or "") == "ReviewRequired":
+        return AutomationTaskAwaitingReview(
+            "The previous deliverable is awaiting review; no new occurrence was started"
+        )
+    return AutomationTaskBusy("Task has an active or unreconciled execution claim")
+
+
 class ScheduledSourceClaimLost(ClaimLeaseLost, AutomationExecutionError):
     """The persisted scheduler source cannot authorize target admission."""
 
@@ -673,9 +694,7 @@ async def _execute_saved_task(
         **({"authorize_source": authorize_source} if authorize_source is not None else {}),
     )
     if task is None:
-        if await repo.get_task(task_id, tenant_id, created_by=user_id) is None:
-            raise AutomationTargetNotFound("Task not found")
-        raise AutomationTaskBusy("Task has an active or unreconciled execution claim")
+        raise claim_busy_error(await repo.get_task(task_id, tenant_id, created_by=user_id))
 
     async def renew() -> bool:
         return await repo.renew_task_claim(
