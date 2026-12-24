@@ -10,7 +10,7 @@ describe("canonical CopilotKit rail menu placement", () => {
     expect(chat.indexOf('id="karen-rail-customize-menu"')).toBeLessThan(
       chat.indexOf('aria-label="Find conversations"'),
     );
-    expect(chat).toContain('aria-hidden="true" className="hidden h-6 w-px bg-border xl:block"');
+    expect(chat).toContain('aria-hidden="true" className="hidden h-6 w-px bg-border lg:block"');
   });
   it("retains the card deck as the only visibility and order owner", () => {
     const deck = source("src/components/chat/CustomizableCardDeck.tsx");
