@@ -66,6 +66,27 @@ class AutomationTaskBusy(AutomationExecutionError):
     """A task already has a live owner or an unreconciled legacy owner."""
 
 
+class AutomationTaskAwaitingReview(AutomationTaskBusy):
+    """The previous deliverable is terminal but still awaiting human review.
+
+    A durable product state, not a transient conflict: the schedule can advance
+    and record the occurrence as blocked while acceptance stays with a reviewer.
+    """
+
+
+def claim_busy_error(
+    task: Optional[Dict[str, Any]],
+) -> AutomationExecutionError | AutomationTargetNotFound:
+    """Classify why a task could not start a new occurrence."""
+    if task is None:
+        return AutomationTargetNotFound("Task not found")
+    if str(task.get("status") or "") == "ReviewRequired":
+        return AutomationTaskAwaitingReview(
+            "The previous deliverable is awaiting review; no new occurrence was started"
+        )
+    return AutomationTaskBusy("Task has an active or unreconciled execution claim")
+
+
 class ScheduledSourceClaimLost(ClaimLeaseLost, AutomationExecutionError):
     """The persisted scheduler source cannot authorize target admission."""
 
@@ -455,7 +476,7 @@ def scheduled_occurrence_key(
     )) or tenant_id == "default":
         raise ValueError("Explicit scheduled occurrence scope required")
     if not isinstance(due_at, datetime) or due_at.utcoffset() is None:
-        raise ValueError("Scheduled execution requires a timezone-aware due instant")
+        raise ValueError("Scheduled occurrence requires a timezone-aware due instant")
     return uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([
         "ai-karen:scheduled-occurrence:v1", tenant_id, owner_id, source_id,
         due_at.astimezone(timezone.utc).isoformat(timespec="microseconds"),
@@ -469,7 +490,7 @@ def legacy_queue_occurrence_key(
     if not all(isinstance(value, str) and value.strip() for value in (
         tenant_id, owner_id, item_id,
     )) or tenant_id == "default":
-        raise ValueError("Explicit scheduled occurrence scope required")
+        raise ValueError("Explicit legacy queue identity required")
     return uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([
         "ai-karen:legacy-queue-occurrence:v1", tenant_id, owner_id, item_id,
     ], separators=(",", ":")))
@@ -487,7 +508,7 @@ def scheduled_source_authorizer(
     if (
         not isinstance(source_claim, ScheduledSourceClaim)
         or source_claim.kind not in ("cron", "queue")
-        or source_claim.row_id
+        or not source_claim.row_id
         or not isinstance(occurrence_key, uuid.UUID)
         or occurrence_key.version != 5
     ):
@@ -540,7 +561,7 @@ def scheduled_source_authorizer(
                         raise ValueError("Mismatched persisted occurrence")
                 else:
                     key = legacy_queue_occurrence_key(
-                        tenant_id=tenant_id, owner_id=owner_id,
+                        tenant_id=tenant_id, owner_id=owner_id, item_id=source_claim.row_id,
                     )
             except (KeyError, TypeError, ValueError) as exc:
                 raise ScheduledSourceClaimLost("Invalid persisted queue occurrence") from exc
@@ -570,7 +591,7 @@ async def enqueue_claimed_cron_occurrence(
     try:
         token = str(uuid.UUID(source_claim.claim_token))
     except (ValueError, TypeError, AttributeError) as exc:
-        raise ScheduledSourceClaimLost("Invalid cron claim identity") from exc
+        raise ScheduledSourceClaimLost("Invalid cron source identity") from exc
     tenant_id, owner_id = str(user.tenant_id), str(user.user_id)
     authorize = owned_execution_authorizer(user, context=None)
 
@@ -677,9 +698,7 @@ async def _execute_saved_task(
         **({"authorize_source": authorize_source} if authorize_source is not None else {}),
     )
     if task is None:
-        if await repo.get_task(task_id, tenant_id, created_by=user_id) is None:
-            raise AutomationTargetNotFound("Task not found")
-        raise AutomationTaskBusy("Task has an active or unreconciled execution claim")
+        raise claim_busy_error(await repo.get_task(task_id, tenant_id, created_by=user_id))
 
     async def renew() -> bool:
         return await repo.renew_task_claim(
