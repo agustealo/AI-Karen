@@ -28,6 +28,8 @@ interface CronJob {
   updated_at: string;
   taskName?: string;
   nextRun?: string;
+  last_run_at?: string | null;
+  last_error?: string | null;
 }
 
 interface Task {
@@ -311,6 +313,16 @@ export default function CronJobsPage({
                      <CardDescription className="text-xs mt-1">
                          Next scheduled run: {job.nextRun || 'Not scheduled'}
                      </CardDescription>
+                     {job.last_run_at && (
+                       <CardDescription className="text-xs mt-1">
+                         Last run: {new Date(job.last_run_at).toLocaleString()}
+                       </CardDescription>
+                     )}
+                     {job.last_error && (
+                       <p role="status" className="mt-1 text-xs text-amber-700 break-words dark:text-amber-400">
+                         Last outcome: {job.last_error}
+                       </p>
+                     )}
                    </div>
                   <div className="flex flex-wrap items-center gap-1">
                       <Switch 

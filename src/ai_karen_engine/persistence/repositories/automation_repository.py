@@ -2471,6 +2471,68 @@ class SqlAutomationRepository:
             )
             return result.scalar_one_or_none() is not None
 
+    async def record_cron_claim_error(
+        self, cron_id: str, claim_token: str, *, error: str,
+    ) -> bool:
+        """Record why a claimed occurrence could not be admitted.
+
+        Informational only: the fenced lease is preserved so the occurrence
+        can still be reclaimed after expiry for recovery.
+        """
+        async with async_transaction_scope() as session:
+            await session.execute(text("SELECT set_config('app.scheduler_worker', '1', true)"))
+            result = await session.execute(
+                text(
+                    """
+                    UPDATE public.automation_cron_jobs
+                    SET last_error = :error, updated_at = now()
+                    WHERE cron_id = :cron_id
+                      AND claim_token = CAST(:claim_token AS uuid)
+                    RETURNING cron_id
+                    """
+                ),
+                {"cron_id": cron_id, "claim_token": claim_token, "error": error},
+            )
+            return result.scalar_one_or_none() is not None
+
+    async def find_equivalent_cron(
+        self,
+        tenant_id: str,
+        *,
+        created_by: str,
+        job_type: str,
+        target_id: str,
+        action: str,
+        schedule: str,
+        timezone_id: str,
+    ) -> Optional[str]:
+        """Return the id of an equivalent ACTIVE schedule, if any."""
+        async with async_transaction_scope(tenant_id, user_id=created_by) as session:
+            result = await session.execute(
+                text(
+                    """
+                    SELECT cron_id FROM public.automation_cron_jobs
+                    WHERE tenant_id = CAST(:tenant_id AS uuid)
+                      AND created_by = CAST(:created_by AS uuid)
+                      AND enabled
+                      AND job_type = :job_type
+                      AND target_id = :target_id
+                      AND action = :action
+                      AND schedule = :schedule
+                      AND timezone_id = :timezone_id
+                    LIMIT 1
+                    """
+                ),
+                {
+                    "tenant_id": tenant_id, "created_by": created_by,
+                    "job_type": job_type, "target_id": target_id,
+                    "action": action, "schedule": schedule,
+                    "timezone_id": timezone_id,
+                },
+            )
+            row = result.scalar_one_or_none()
+            return str(row) if row else None
+
 
 _automation_repository: Optional[SqlAutomationRepository] = None
 

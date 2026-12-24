@@ -356,6 +356,12 @@ class _OwnedJobDefinitions:
         self.created_cron.append((tenant_id, created_by, record))
         return {**record, "nextRun": next_run_at.isoformat()}
 
+    async def find_equivalent_cron(
+        self, tenant_id, *, created_by, job_type, target_id, action, schedule, timezone_id,
+    ):
+        assert self._authorized(tenant_id, created_by)
+        return None
+
 
 @pytest.mark.asyncio
 async def test_job_service_and_execute_admission_reject_other_tenant_members(monkeypatch):
