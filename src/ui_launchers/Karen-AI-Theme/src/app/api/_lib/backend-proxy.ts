@@ -57,6 +57,20 @@ const LONG_TIMEOUT_MS = Number.parseInt(
   process.env.NEXT_PUBLIC_API_PROXY_LONG_TIMEOUT_MS || '120000',
   10,
 );
+
+// Consumer requests that legitimately exceed the default deadline: a chat turn
+// that performs retrieval plus answer synthesis, and a governed plugin search
+// execution. Authorization is unchanged; only the transport deadline grows.
+const LONG_RUNNING_API_PATHS = new Set(['chat', 'plugins/execute']);
+
+export function apiPathNeedsLongTimeout(pathname: string): boolean {
+  const normalized = pathname
+    .trim()
+    .replace(/^\/+/, '')
+    .replace(/^api\/+/, '')
+    .replace(/\/+$/, '');
+  return LONG_RUNNING_API_PATHS.has(normalized);
+}
 const RETRYABLE_PROXY_ERROR_CODES = new Set([
   'ECONNREFUSED',
   'ECONNRESET',

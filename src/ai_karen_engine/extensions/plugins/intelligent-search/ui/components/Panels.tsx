@@ -6,6 +6,8 @@ import { Send, FileText, Code, AlignLeft, Download, ExternalLink } from 'lucide-
 
 interface PanelProps {
   response: IntelligentSearchResponse;
+  selectedSourceUrl?: string | null;
+  onSelectSource?: (url: string | null) => void;
 }
 
 type ViewMode = 'snippet' | 'markdown' | 'json';
@@ -67,11 +69,19 @@ function ViewToggle({ active, onClick, label, icon }: { active: boolean; onClick
   );
 }
 
-export function ResultsPanel({ response }: PanelProps) {
+export function ResultsPanel({ response, selectedSourceUrl, onSelectSource }: PanelProps) {
   const sources = response.sources || [];
   const [expandedUrl, setExpandedUrl] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
   const [handoffError, setHandoffError] = useState<string | null>(null);
+  // One canonical selection across the evidence workspace. When the workspace
+  // owns the selection we follow it; otherwise this panel keeps its local one.
+  const activeUrl = selectedSourceUrl !== undefined ? selectedSourceUrl : expandedUrl;
+  const togglePreview = (url: string) => {
+    const next = activeUrl === url ? null : url;
+    if (onSelectSource) onSelectSource(next);
+    else setExpandedUrl(next);
+  };
   // One canonical source card per URL. Ranked passages are supporting
   // evidence, not separate articles or independent citations.
   const distinctSources = useMemo(() => {
@@ -82,7 +92,7 @@ export function ResultsPanel({ response }: PanelProps) {
       return true;
     });
   }, [sources]);
-  const selectedSource = distinctSources.find((source) => source.url === expandedUrl);
+  const selectedSource = distinctSources.find((source) => source.url === activeUrl);
   const selectedPassages = selectedSource?.evidence_level === 'fetched_page'
     ? (response.results || []).filter(passage => passage.url === selectedSource.url &&
       (passage.ranking_basis === 'passage_lexical' || passage.ranking_basis === 'source_context') &&
@@ -162,11 +172,11 @@ export function ResultsPanel({ response }: PanelProps) {
                 {isFetched && (
                   <button
                     type="button"
-                    onClick={() => setExpandedUrl(current => current === source.url ? null : source.url)}
-                    aria-expanded={expandedUrl === source.url}
+                    onClick={() => togglePreview(source.url)}
+                    aria-expanded={activeUrl === source.url}
                     className="min-h-10 text-sm font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                   >
-                    {expandedUrl === source.url ? 'Close preview' : 'Read source'}
+                    {activeUrl === source.url ? 'Close preview' : 'Read source'}
                   </button>
                 )}
                 <a
@@ -218,12 +228,22 @@ export function ResultsPanel({ response }: PanelProps) {
   );
 }
 
-export function SourcesPanel({ response }: PanelProps) {
+export function SourcesPanel({ response, selectedSourceUrl, onSelectSource }: PanelProps) {
   const sources = response.sources || [];
   const initialActiveSourceIndex = useMemo(() => getMostRelevantSourceIndex(sources), [sources]);
-  const [activeSourceIndex, setActiveSourceIndex] = useState(initialActiveSourceIndex);
+  const [localActiveSourceIndex, setLocalActiveSourceIndex] = useState(initialActiveSourceIndex);
   const [sourceViewMode, setSourceViewMode] = useState<ViewMode>('snippet');
   const [handoffError, setHandoffError] = useState<string | null>(null);
+
+  const controlledIndex = selectedSourceUrl
+    ? sources.findIndex((source) => source.url === selectedSourceUrl)
+    : -1;
+  const activeSourceIndex = controlledIndex >= 0 ? controlledIndex : localActiveSourceIndex;
+  const selectIndex = (index: number) => {
+    setLocalActiveSourceIndex(index);
+    const source = sources[index];
+    if (source?.url && onSelectSource) onSelectSource(source.url);
+  };
 
   const featuredSource = useMemo(
     () => sources[Math.min(activeSourceIndex, Math.max(0, sources.length - 1))],
@@ -231,7 +251,7 @@ export function SourcesPanel({ response }: PanelProps) {
   );
 
   React.useEffect(() => {
-    setActiveSourceIndex(initialActiveSourceIndex);
+    setLocalActiveSourceIndex(initialActiveSourceIndex);
   }, [initialActiveSourceIndex, sources]);
 
   if (sources.length === 0) {
@@ -255,7 +275,7 @@ export function SourcesPanel({ response }: PanelProps) {
               </div>
               <div className="flex items-center gap-3">
                  <button
-                   onClick={() => setActiveSourceIndex((c) => Math.max(0, c - 1))}
+                   onClick={() => selectIndex(Math.max(0, activeSourceIndex - 1))}
                    disabled={activeSourceIndex === 0}
                    className="p-2 rounded-full border border-border/60 hover:bg-muted disabled:opacity-30 transition-colors"
                  >
@@ -263,7 +283,7 @@ export function SourcesPanel({ response }: PanelProps) {
                  </button>
                  <span className="text-sm font-mono text-muted-foreground">{activeSourceIndex + 1} / {sources.length}</span>
                  <button
-                   onClick={() => setActiveSourceIndex((c) => Math.min(sources.length - 1, c + 1))}
+                   onClick={() => selectIndex(Math.min(sources.length - 1, activeSourceIndex + 1))}
                    disabled={activeSourceIndex === sources.length - 1}
                    className="p-2 rounded-full border border-border/60 hover:bg-muted disabled:opacity-30 transition-colors"
                  >
@@ -282,7 +302,7 @@ export function SourcesPanel({ response }: PanelProps) {
                 {sources.map((s, i) => (
                   <button
                     key={s.id || i}
-                    onClick={() => setActiveSourceIndex(i)}
+                    onClick={() => selectIndex(i)}
                     className={`w-full p-4 text-left border-b border-border/40 transition-all ${i === activeSourceIndex ? 'bg-primary/5 border-l-4 border-l-primary' : 'hover:bg-muted/30 border-l-4 border-l-transparent'}`}
                   >
                     <p className={`text-[10px] font-bold uppercase tracking-wider mb-1 ${i === activeSourceIndex ? 'text-primary' : 'text-muted-foreground'}`}>

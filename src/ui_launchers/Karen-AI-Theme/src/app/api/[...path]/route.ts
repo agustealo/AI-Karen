@@ -1,5 +1,5 @@
 import { NextRequest } from 'next/server';
-import { proxyToBackend } from '../_lib/backend-proxy';
+import { apiPathNeedsLongTimeout, proxyToBackend } from '../_lib/backend-proxy';
 
 /**
  * Catch-all API Route Handler
@@ -25,7 +25,10 @@ async function handle(
   // Delegate the actual proxy logic to the existing backend-proxy utility.
   // The backend expects routes with the /api prefix (e.g., /api/auth/me).
   // Retry on 502 Bad Gateway errors to handle startup timing issues.
-  return proxyToBackend(request, `/api/${fullPath}`, { retryOnStatusCodes: [502] });
+  return proxyToBackend(request, `/api/${fullPath}`, {
+    retryOnStatusCodes: [502],
+    longTimeout: apiPathNeedsLongTimeout(fullPath),
+  });
 }
 
 export const GET = handle;

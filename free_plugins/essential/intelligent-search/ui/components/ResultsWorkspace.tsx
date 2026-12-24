@@ -16,8 +16,20 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
   const [showResearchTools, setShowResearchTools] = useState(false);
   const [detailsWidth, setDetailsWidth] = useState(280);
   const [showDetails, setShowDetails] = useState(false);
+  const [selectedSourceUrl, setSelectedSourceUrl] = useState<string | null>(null);
 
   const response = state.response;
+  const selectSource = React.useCallback((url: string | null) => {
+    setSelectedSourceUrl(url);
+    if (url) {
+      // Citations and source actions open the canonical evidence inspector.
+      setShowResearchTools(true);
+      setActiveTab('sources');
+    }
+  }, []);
+  React.useEffect(() => {
+    setSelectedSourceUrl(null);
+  }, [response?.query, response?.mode]);
   const validTabs = React.useMemo(
     () => response?.evidenceGraph && !modeConfig.resultTabs.includes('graph')
       ? [modeConfig.resultTabs[0], 'graph', ...modeConfig.resultTabs.slice(1)]
@@ -28,6 +40,9 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
     Object.keys(response.extractedData).length > 0 ? 'extractedData' : 'results';
   const currentTab = showResearchTools && validTabs.includes(activeTab) ? activeTab : defaultTab;
   const sources = response?.sources ?? [];
+  const selectedSourceItem = selectedSourceUrl
+    ? sources.find(source => source.url === selectedSourceUrl)
+    : undefined;
   const sourceCount = response?.sources?.length ?? 0;
   const resultCount = response?.results?.length ?? 0;
   const distinctHosts = new Set(sources.map((source) => {
@@ -43,7 +58,7 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
   const providerLabel = String(
     response?.provider || response?.metadata?.provider || 'Unknown',
   );
-  const featuredItem = response?.results?.[0] ?? response?.sources?.[0];
+  const featuredItem = selectedSourceItem ?? response?.results?.[0] ?? response?.sources?.[0];
   const featuredPreview =
     featuredItem?.content ||
     featuredItem?.snippet ||
@@ -94,9 +109,9 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
   const renderTabContent = () => {
     switch (currentTab) {
       case 'results':
-        return <ResultsPanel response={response} />;
+        return <ResultsPanel response={response} selectedSourceUrl={selectedSourceUrl} onSelectSource={selectSource} />;
       case 'sources':
-        return <SourcesPanel response={response} />;
+        return <SourcesPanel response={response} selectedSourceUrl={selectedSourceUrl} onSelectSource={selectSource} />;
       case 'graph':
         return <EvidenceGraphPanel graph={response.evidenceGraph} />;
       case 'extractedData':
@@ -163,13 +178,32 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
             <nav aria-label="Supporting citations" className="space-y-2">
               <h4 className="text-sm font-medium">Supporting citations</h4>
               <p className="text-xs text-muted-foreground">Retrieved evidence references, not individually verified answer claims.</p>
-              <ol className="list-decimal space-y-1 pl-5 text-sm">
+              <ol className="list-decimal space-y-2 pl-5 text-sm">
                 {response.citations?.map(citation => (
                   <li key={citation.url} className="break-words">
-                    <a href={citation.url} target="_blank" rel="noopener noreferrer" className="text-primary underline">{citation.title}</a>
+                    <button
+                      type="button"
+                      onClick={() => selectSource(citation.url)}
+                      aria-label={`Show cited source: ${citation.title}`}
+                      className="text-left font-medium text-primary underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                    >
+                      {citation.title}
+                    </button>
+                    <a
+                      href={citation.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      aria-label="Open cited source in a new tab"
+                      className="ml-2 text-xs text-muted-foreground underline underline-offset-2"
+                    >
+                      Open
+                    </a>
                   </li>
                 ))}
               </ol>
+              <p className="text-xs text-muted-foreground">
+                Selecting a citation opens that authorized source in the evidence inspector.
+              </p>
             </nav>
           )}
         </section>

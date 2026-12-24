@@ -2,12 +2,27 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 
 import {
+  apiPathNeedsLongTimeout,
   getBackendBaseUrl,
   proxyToBackend,
   sanitizeHeaders,
 } from "@/app/api/_lib/backend-proxy";
 
 const nativeFetch = globalThis.fetch;
+
+describe("long-running proxy classification", () => {
+  it("gives only chat turns and governed plugin execution the long deadline", () => {
+    for (const path of ["/api/chat", "api/chat", "/api/plugins/execute", "plugins/execute/"]) {
+      expect(apiPathNeedsLongTimeout(path)).toBe(true);
+    }
+    for (const path of [
+      "/api/chat/threads", "/api/chat/stream", "/api/plugins", "/api/plugins/execute/other",
+      "/api/automation/jobs", "/api/conversations",
+    ]) {
+      expect(apiPathNeedsLongTimeout(path)).toBe(false);
+    }
+  });
+});
 
 function request(method: string, path = "/api/conversations") {
   return new NextRequest("http://localhost:3000" + path, {
