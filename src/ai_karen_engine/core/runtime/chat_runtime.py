@@ -7005,9 +7005,12 @@ class ChatRuntime:
             )
             return None
         if not await meter.consume_model_call():
-            logger.info("search_synthesis_skipped reason=model_call_budget_denied", extra={
-                "correlation_id": request.context.correlation_id,
-            })
+            logger.info(
+                "search_synthesis_skipped reason=model_call_budget_denied "
+                "model_calls=%s max_model_calls=%s",
+                meter.model_calls, decision.max_model_calls,
+                extra={"correlation_id": request.context.correlation_id},
+            )
             return None
         logger.info("search_synthesis_started", extra={
             "correlation_id": request.context.correlation_id,
