@@ -261,18 +261,25 @@ class ConversationRuntimeGateway:
                     raise PermissionError("conversation_persona_scope_mismatch")
             elif enforce_scope:
                 self._check_persona_scope(existing.data, requested_scope)
-            current_title = str(existing.data.title or "").strip().casefold()
-            manual_title = bool((existing.data.metadata or {}).get("manual_title"))
-            if not manual_title and current_title in _DEFAULT_CONVERSATION_TITLES:
+            current_title = str(getattr(existing.data, "title", None) or "").strip().casefold()
+            manual_title = bool((getattr(existing.data, "metadata", None) or {}).get("manual_title"))
+            if (
+                isinstance(existing.data, Conversation)
+                and not manual_title
+                and current_title in _DEFAULT_CONVERSATION_TITLES
+            ):
                 derived_title = derive_conversation_title(first_user_message)
-                if derived_title:
-                    await self._repository.update_conversation(
-                        replace(
-                            existing.data,
-                            title=derived_title,
-                            updated_at=datetime.utcnow(),
+                if derived_title and hasattr(self._repository, "update_conversation"):
+                    try:
+                        await self._repository.update_conversation(
+                            replace(
+                                existing.data,
+                                title=derived_title,
+                                updated_at=datetime.utcnow(),
+                            )
                         )
-                    )
+                    except Exception:
+                        pass
             return conversation_id
 
         created = await self._repository.create_conversation(
