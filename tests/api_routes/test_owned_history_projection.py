@@ -1262,3 +1262,26 @@ def test_attested_automation_proposal_needs_input_and_receipt_replay_cleanly():
     assert [ev["name"] for ev in replayed_receipt["replayEvents"]] == ["karen.automation_receipt.v1"]
 
 
+def test_unattested_observed_activity_or_incomplete_presentation_restores_degraded_text():
+    incomplete = assistant({
+        **receipt(),
+        "presentation_replay_incomplete": True,
+    })
+    snap_incomplete = saved([incomplete])
+    restored_incomplete = project_owned_history(snap_incomplete, attestations={})
+    assert restored_incomplete["history_degraded"] is True
+    assert restored_incomplete["unattested_message_count"] == 1
+    assert restored_incomplete["messages"][0]["content"] == incomplete.content
+    assert restored_incomplete["replayEvents"] == []
+
+    plain_assistant = assistant({})
+    snap_observed = saved([plain_assistant])
+    restored_observed = project_owned_history(
+        snap_observed,
+        attestations={},
+        observed_activity={plain_assistant.id: (REQUEST_ID, "0" * 64, "run-1", [])},
+    )
+    assert restored_observed["history_degraded"] is True
+    assert restored_observed["unattested_message_count"] == 1
+    assert restored_observed["messages"][0]["content"] == plain_assistant.content
+    assert restored_observed["replayEvents"] == []
