@@ -1,7 +1,7 @@
 import React from "react";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { JobWorkflowCanvas, workflowIssues, type WorkflowTask, type LibraryTask } from "@/components/automation/JobWorkflowCanvas";
+import { JobWorkflowCanvas, workflowIssues, structuredContractPaths, isElementPath, type WorkflowTask, type LibraryTask } from "@/components/automation/JobWorkflowCanvas";
 
 const library = [
   { id: "search", name: "Research news", instructions: "Find sources", primaryAgent: "Researcher" },
@@ -176,6 +176,7 @@ describe("typed step inputs (KAS-02D)", () => {
     const output = inspector.getByLabelText("Step output");
     fireEvent.change(output, { target: { value: "structured:report.summary" } });
     expect(inspector.getByText("Value type · string")).toBeTruthy();
+    expect(inspector.getByText(/Declared types describe the contract, not that a value exists/)).toBeTruthy();
     fireEvent.change(inspector.getByLabelText("Input name"), { target: { value: "summary" } });
     fireEvent.click(inspector.getByRole("button", { name: "Save input" }));
     let tasks = JSON.parse(screen.getByTestId("payload").textContent || "[]");
@@ -194,6 +195,7 @@ describe("typed step inputs (KAS-02D)", () => {
     fireEvent.click(inspector.getByRole("button", { name: "Add input" }));
     fireEvent.change(inspector.getByLabelText("Bind from step"), { target: { value: "0" } });
     fireEvent.change(inspector.getByLabelText("Step output"), { target: { value: "structured:report.evidence.0" } });
+    expect(inspector.getByText(/a list-element path binds only when the list has an item/)).toBeTruthy();
     fireEvent.change(inspector.getByLabelText("Input name"), { target: { value: "first_item" } });
     fireEvent.click(inspector.getByRole("button", { name: "Save input" }));
     tasks = JSON.parse(screen.getByTestId("payload").textContent || "[]");
@@ -201,6 +203,41 @@ describe("typed step inputs (KAS-02D)", () => {
       name: "first_item", type: "string", required: true,
       source: { step: 0, field: "structured", path: "report.evidence.0" },
     });
+  });
+
+  it("bounds structured path enumeration to the declared depth and count", () => {
+    const deep: LibraryTask = { id: "deep", name: "Deep", verificationContract: { schema: { properties: {
+      level1: { type: "object", properties: {
+        level2: { type: "object", properties: {
+          level3: { type: "array", items: { type: "string" } },
+        } },
+      } },
+      rows: { type: "array", items: { type: "object", properties: {
+        name: { type: "string" },
+        tags: { type: "array", items: { type: "string" } },
+      } } },
+    } } } };
+    const paths = structuredContractPaths(deep);
+    expect(paths.every(item => item.path.split(".").length <= 3)).toBe(true);
+    expect(paths.some(item => item.path === "level1.level2.level3")).toBe(true);
+    expect(paths.some(item => item.path === "level1.level2.level3.0")).toBe(false);
+    expect(paths.some(item => item.path === "rows.0.name")).toBe(true);
+    expect(paths.some(item => item.path === "rows.0.tags")).toBe(true);
+    expect(paths.some(item => item.path === "rows.0.tags.0")).toBe(false);
+    expect(isElementPath("rows.0")).toBe(true);
+    expect(isElementPath("rows")).toBe(false);
+    const many: LibraryTask = { id: "many", name: "Many", verificationContract: { schema: { properties: {
+      ...Object.fromEntries(Array.from({ length: 31 }, (_, index): [string, { type: string }] => [`field_${index}`, { type: "string" }])),
+      complex: { type: "object", properties: { items: { type: "array", items: { type: "string" } } } },
+    } } } };
+    const bounded = structuredContractPaths(many);
+    expect(bounded.length).toBe(32);
+    expect(bounded.every(item => item.path.split(".").length <= 3)).toBe(true);
+    const element: LibraryTask = { id: "element", name: "Element", verificationContract: { schema: { properties: {
+      evidence: { type: "array", items: { type: "string" } },
+    } } } };
+    expect(structuredContractPaths(element).map(item => `${item.path} (${item.type})`))
+      .toEqual(["evidence (array)", "evidence.0 (string)"]);
   });
 
   it("offers optional bindings and blocks saving an unnamed duplicate", () => {
@@ -320,6 +357,8 @@ describe("typed step inputs (KAS-02D)", () => {
         { name: "wrong", type: "number", source: { step: 0, field: "answer" } },
         { name: "nopath", type: "object", source: { step: 0, field: "structured" } },
         { name: "unknown", type: "string", source: { step: 0, field: "secret" } },
+        { name: "withpath", type: "string", source: { step: 0, field: "answer", path: "x" } },
+        { name: "longpath", type: "object", source: { step: 0, field: "structured", path: "a".repeat(257) } },
       ] },
     ];
     const issues = workflowIssues(tasks, advisoryLibrary, false);
@@ -329,6 +368,8 @@ describe("typed step inputs (KAS-02D)", () => {
     expect(issues[1]).toContain("must be string");
     expect(issues[1]).toContain("needs a structured field path");
     expect(issues[1]).toContain("binds from an output the runtime does not produce");
+    expect(issues[1]).toContain("cannot carry a path");
+    expect(issues[1]).toContain("path is longer than the saved contract allows");
     const overLimit: WorkflowTask[] = [{ id: "research", name: "Research news", inputs:
       Array.from({ length: 9 }, (_, index) => ({
         name: `input_${index}`, type: "string", source: { step: 0, field: "answer" },
