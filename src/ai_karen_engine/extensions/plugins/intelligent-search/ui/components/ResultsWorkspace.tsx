@@ -6,6 +6,7 @@ import { LoadingState, EmptyState, ErrorState } from './UIStates';
 import { EvidenceGraphPanel } from './EvidenceGraphPanel';
 import { ResultsPanel, SourcesPanel, ExtractedDataPanel, InsightsPanel, DiagnosticsPanel } from './Panels';
 import { CapabilityPresentation, WeatherObservationDetails } from './CapabilityPresentation';
+import { ResearchFollowUp } from './ResearchFollowUp';
 
 interface ResultsWorkspaceProps {
   state: IntelligentSearchState;
@@ -225,6 +226,7 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
         </section>
       )}
       <CapabilityPresentation response={response} onSelectSource={selectSource} />
+      {hasEvidence && <ResearchFollowUp response={response} />}
 
       <div className={`relative grid min-h-[65vh] flex-1 grid-cols-1 gap-4 px-4 py-4 lg:px-6 lg:py-6 ${showResearchTools && showDetails ? 'lg:grid-cols-[minmax(0,1fr)_var(--detail-width)]' : ''}`}
         style={{ '--detail-width': `${detailsWidth}px` } as React.CSSProperties}>
