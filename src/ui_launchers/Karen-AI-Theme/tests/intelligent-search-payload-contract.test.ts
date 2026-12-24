@@ -6,10 +6,19 @@ import { useSearchPayload } from '../src/plugin_repo/intelligent-search/hooks/us
 describe('Intelligent Search canonical search option payload', () => {
   const { buildPayload } = useSearchPayload();
 
-  it('labels general mode General Search without changing its execution ID', () => {
-    expect(MODE_CONFIG.general.label).toBe('General Search');
+  it('labels general mode Web Search without changing its execution ID', () => {
+    expect(MODE_CONFIG.general.label).toBe('Web Search');
     expect(MODE_CONFIG.general.visibleControls).toContain('crawlOptions');
     expect(buildPayload('general', 'research', {}).mode).toBe('general');
+  });
+
+  it('uses the approved consumer labels while keeping mode ids', () => {
+    expect(MODE_CONFIG.docs.label).toBe('Documentation');
+    expect(MODE_CONFIG.structured_extract.label).toBe('Extract Data');
+    expect(MODE_CONFIG.stock_market.label).toBe('Market Research');
+    expect(buildPayload('docs', 'release notes', {}).mode).toBe('docs');
+    expect(buildPayload('structured_extract', 'extract', {}).mode).toBe('structured_extract');
+    expect(buildPayload('stock_market', 'example', {}).mode).toBe('stock_market');
   });
 
   it('normalizes browser controls to backend strategy keys and arrays', () => {
