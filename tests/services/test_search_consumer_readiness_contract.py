@@ -14,10 +14,18 @@ def test_general_query_does_not_inject_unrelated_intents():
 def test_search_workspace_has_readable_default_and_adjustable_details():
     path = ROOT / "src/ui_launchers/Karen-AI-Theme/src/plugin_repo/intelligent-search/components/ResultsWorkspace.tsx"
     ui = path.read_text(encoding="utf-8")
-    assert "useState(false)" in ui
+    # KIS-UX-12C navigation model: the details inspector is visible by default
+    # when the measured workspace width allows it, remains explicitly toggleable,
+    # and its width stays inside the directive's 240-360px bounds. The reading
+    # column is width-bounded with the 16px/26px body measure.
+    assert "useState(true)" in ui
+    assert "useContainerWidth" in ui
+    assert "INSPECTOR_MIN_WIDTH" in ui
     assert "Details width" in ui
     assert "setShowDetails" in ui
-    assert "min-h-[50vh]" in ui
+    assert "min={240}" in ui and "max={360}" in ui
+    assert "max-w-3xl" in ui
+    assert "text-base leading-[26px]" in ui
     assert "No search evidence retrieved" in ui
 
 
