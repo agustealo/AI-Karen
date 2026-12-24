@@ -56,10 +56,8 @@ where they cannot. Production hold unchanged.
 ## NOT_RUN
 
 - Browser UI acceptance (save/open/rename/delete clicked in a real session):
-  blocked by repeated renderer/daemon crashes on the heavy dev dashboard page
-  (`no close frame received or sent`, `Runtime.evaluate` IPC timeouts) after the
-  plugin recompile; deferred to KIS-UX-10. The same requests were proven at the
-  transport layer through the same-origin BFF (below).
+  deferred at review time; closed by `KIS_UX10_BROWSER_ACCEPTANCE.md`
+  (signed-in save/open/rename/delete all PASS on the same stack revision).
 - Export, collections/organization, cross-model continuation and revision
   comparison remain for follow-up slices.
 
