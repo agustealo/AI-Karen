@@ -72,26 +72,51 @@ export function contractTypeAt(task: LibraryTask | undefined, path: string): str
   return node ? normalizeSchemaType(node.type) : null;
 }
 
-/** Structured fields a source task contract declares, as selectable typed paths. */
+const pathSegments = (path: string) => path.split(".").length;
+
+/** True for declared paths that select one list element, e.g. `report.evidence.0`.
+ *  The element exists only when the runtime list is non-empty; availability is
+ *  checked when the step runs, not from the declared schema alone. */
+export function isElementPath(path: string): boolean {
+  return /(^|\.)\d+$/.test(path);
+}
+
+/** Structured fields a source task contract declares, as selectable typed paths.
+ *  Enumeration is bounded at every push and every deeper walk: a path never
+ *  exceeds MAX_STRUCTURED_PATH_SEGMENTS segments (an array hop `.0` is a
+ *  segment like any other) and no more than MAX_STRUCTURED_PATHS entries are
+ *  returned, so the selector cannot exceed its own declared bounds. */
 export function structuredContractPaths(task?: LibraryTask): { path: string; type: string }[] {
   const schema = task?.verificationContract?.schema;
   const found: { path: string; type: string }[] = [];
-  const walk = (node: TaskSchemaProperty | undefined, prefix: string, depth: number) => {
-    if (!node?.properties || found.length >= MAX_STRUCTURED_PATHS || depth > MAX_STRUCTURED_PATH_SEGMENTS) return;
+  const push = (path: string, valueType?: string) => {
+    if (found.length >= MAX_STRUCTURED_PATHS) return false;
+    const type = normalizeSchemaType(valueType);
+    if (type && SUPPORTED_INPUT_TYPES.has(type)) found.push({ path, type });
+    return found.length < MAX_STRUCTURED_PATHS;
+  };
+  const visit = (node: TaskSchemaProperty | undefined, prefix: string) => {
+    if (!node?.properties) return;
     for (const [key, property] of Object.entries(node.properties)) {
-      if (found.length >= MAX_STRUCTURED_PATHS) return;
       const path = prefix ? `${prefix}.${key}` : key;
-      const type = normalizeSchemaType(property.type);
-      if (type && SUPPORTED_INPUT_TYPES.has(type)) found.push({ path, type });
-      if (property.properties) walk(property, path, depth + 1);
-      if (property.items?.properties) walk(property.items, `${path}.0`, depth + 1);
-      else if (property.items) {
-        const itemType = normalizeSchemaType(property.items.type);
-        if (itemType && SUPPORTED_INPUT_TYPES.has(itemType)) found.push({ path: `${path}.0`, type: itemType });
+      if (pathSegments(path) > MAX_STRUCTURED_PATH_SEGMENTS) continue;
+      if (!push(path, property.type)) return;
+      if (property.properties && pathSegments(path) < MAX_STRUCTURED_PATH_SEGMENTS) {
+        visit(property, path);
+        if (found.length >= MAX_STRUCTURED_PATHS) return;
       }
+      if (!property.items) continue;
+      const elementPath = `${path}.0`;
+      if (pathSegments(elementPath) > MAX_STRUCTURED_PATH_SEGMENTS) continue;
+      if (property.items.properties) {
+        if (pathSegments(elementPath) < MAX_STRUCTURED_PATH_SEGMENTS) {
+          visit(property.items, elementPath);
+          if (found.length >= MAX_STRUCTURED_PATHS) return;
+        }
+      } else if (!push(elementPath, property.items.type)) return;
     }
   };
-  walk(schema, "", 1);
+  visit(schema, "");
   return found;
 }
 
@@ -127,6 +152,12 @@ export function inputProblemsForStep(
     }
     if (steps[source.step]?.when) {
       problems.push(`${label} cannot bind from a conditional step; its output depends on the branch.`);
+    }
+    if (source.field !== "structured" && source.path) {
+      problems.push(`${label} cannot carry a path; only structured bindings resolve into a declared field.`);
+    }
+    if (source.path && source.path.length > 256) {
+      problems.push(`${label} path is longer than the saved contract allows.`);
     }
     if (!(source.field in BINDING_FIELD_TYPES) && source.field !== "structured") {
       problems.push(`${label} binds from an output the runtime does not produce.`);
@@ -457,11 +488,18 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
                     <option value="sources">Sources (list)</option>
                     <option value="citations">Citations (list)</option>
                     {!!draftStructuredPaths.length && <optgroup label="Structured fields">
-                      {draftStructuredPaths.map(item => <option key={item.path} value={`structured:${item.path}`}>{item.path} ({item.type})</option>)}
+                      {draftStructuredPaths.map(item => <option key={item.path} value={`structured:${item.path}`}>
+                        {item.path} ({item.type}{isElementPath(item.path) ? " · first item" : ""})
+                      </option>)}
                     </optgroup>}
                   </select>
                 </div>}
                 {inputDraft.field !== "" && draftType && draftUsableType && <p className="text-xs text-muted-foreground">Value type · {draftType}</p>}
+                {inputDraft.field !== "" && draftType && draftUsableType && <p className="text-xs text-muted-foreground">
+                  Declared types describe the contract, not that a value exists. When the step runs, a missing
+                  value stops the job if this input is required, or is skipped if it is optional
+                  {inputDraft.field === "structured" && isElementPath(inputDraft.path) ? " — a list-element path binds only when the list has an item." : "."}
+                </p>}
                 <div className="space-y-1">
                   <Label htmlFor="input-name">Input name</Label>
                   <Input id="input-name" maxLength={64} placeholder="e.g. evidence" value={inputDraft.name}
