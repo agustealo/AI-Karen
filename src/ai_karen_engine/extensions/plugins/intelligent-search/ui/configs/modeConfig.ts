@@ -15,7 +15,7 @@ export const MODE_CONFIG: Record<SearchModeId, ModeConfigItem> = {
     resultTabs: ['results', 'sources', 'extractedData', 'diagnostics'],
   },
   general: {
-    label: 'General Search',
+    label: 'Web Search',
     description: 'Broad web search with supporting sources',
     visibleControls: ['maxUrls', 'freshnessBias', 'allowedDomains', 'blockedDomains', 'crawlOptions'],
     resultTabs: ['results', 'sources', 'extractedData', 'diagnostics'],
@@ -27,7 +27,7 @@ export const MODE_CONFIG: Record<SearchModeId, ModeConfigItem> = {
     resultTabs: ['results', 'sources', 'extractedData', 'diagnostics'],
   },
   docs: {
-    label: 'Docs',
+    label: 'Documentation',
     description: 'Technical docs and API guides',
     visibleControls: ['product', 'version', 'docTypes', 'maxUrls', 'allowedDomains', 'blockedDomains'],
     resultTabs: ['results', 'sources', 'extractedData', 'diagnostics'],
@@ -39,22 +39,22 @@ export const MODE_CONFIG: Record<SearchModeId, ModeConfigItem> = {
     resultTabs: ['results', 'sources', 'extractedData', 'insights', 'diagnostics'],
   },
   structured_extract: {
-    label: 'Structured Extract',
+    label: 'Extract Data',
     description: 'Extract named fields from fetched pages with source evidence',
     visibleControls: ['schema', 'maxUrls', 'allowedDomains', 'blockedDomains'],
     resultTabs: ['results', 'sources', 'extractedData', 'diagnostics'],
   },
   weather: {
     label: 'Weather',
-    description: 'Current conditions and forecast',
+    description: 'Current provider-supported conditions; observations only',
     // Only user-selected location is currently consumed by the canonical
     // live observation provider; do not claim optional hourly/units controls.
     visibleControls: ['location'],
     resultTabs: ['results', 'extractedData', 'diagnostics'],
   },
   stock_market: {
-    label: 'Stock Market',
-    description: 'Market context and company signals',
+    label: 'Market Research',
+    description: 'Market-related web research and company context, not live price feeds',
     // This mode performs market-related web research, not live price feeds.
     visibleControls: ['ticker', 'companyName'],
     resultTabs: ['results', 'sources', 'extractedData', 'diagnostics'],
