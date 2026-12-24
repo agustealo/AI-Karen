@@ -1,4 +1,5 @@
 import React from 'react';
+import { SlidersHorizontal } from 'lucide-react';
 import { SearchQueryInput } from './SearchQueryInput';
 import { ModeSelector } from './ModeSelector';
 import { ModeSpecificControls } from './ModeSpecificControls';
@@ -13,24 +14,41 @@ interface SearchControlsPanelProps {
   onOptionsChange: (opts: Partial<IntelligentSearchOptions>) => void;
   onSubmit: () => void;
   showAdvanced?: boolean;
+  /** Owns the advanced-settings disclosure; omitted means no Options control. */
+  onToggleAdvanced?: () => void;
 }
 
+/**
+ * The composer. One card: capability, the question, then the mode's own
+ * description beside an optional disclosure for mode-specific settings.
+ */
 export function SearchControlsPanel({
   state, modeConfig, onQueryChange, onModeChange, onOptionsChange,
-  onSubmit, showAdvanced = false,
+  onSubmit, showAdvanced = false, onToggleAdvanced,
 }: SearchControlsPanelProps) {
   const disabled = state.isLoading;
   return (
-    <div className="space-y-4 rounded-2xl border border-border/60 bg-card/70 p-4 shadow-sm">
-      <div className="space-y-1">
-        <h2 className="text-base font-semibold text-foreground">Your search</h2>
-        <p className="text-xs leading-5 text-muted-foreground">Choose what to look for. Refine settings only when needed.</p>
-      </div>
+    <div className="rounded-xl border border-border/60 bg-card p-4 space-y-4 shadow-sm">
       <ModeSelector currentMode={state.mode} onModeChange={onModeChange} disabled={disabled} />
       <SearchQueryInput query={state.query} onQueryChange={onQueryChange}
         onSubmit={onSubmit} disabled={disabled} allowEmptyQuery={['weather', 'stock_market'].includes(state.mode)} />
+      <div className="flex min-w-0 items-center justify-between gap-3">
+        <p className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{modeConfig.description}</p>
+        {onToggleAdvanced && (
+          <button
+            type="button"
+            onClick={onToggleAdvanced}
+            aria-expanded={showAdvanced}
+            aria-controls="search-advanced-controls"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+            Options
+          </button>
+        )}
+      </div>
       {showAdvanced && (
-        <div className="space-y-3 border-t border-border/60 pt-4" aria-label="Additional search settings">
+        <div id="search-advanced-controls" className="space-y-3 border-t border-border/60 pt-4" aria-label="Additional search settings">
           <h3 className="text-sm font-medium text-foreground">Advanced options</h3>
           <ModeSpecificControls modeConfig={modeConfig}
             options={state.options} onOptionsChange={onOptionsChange}

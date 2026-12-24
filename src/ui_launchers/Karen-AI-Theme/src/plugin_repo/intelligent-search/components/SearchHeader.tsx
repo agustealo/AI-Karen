@@ -6,10 +6,16 @@ import { IntelligentSearchState } from '../types';
 interface SearchHeaderProps {
   modeConfig: ModeConfigItem;
   state: IntelligentSearchState;
+  /** Workspace draft actions, rendered at the trailing end of the header. */
+  actions?: React.ReactNode;
 }
 
-/** Human-first search status, without internal card and pipeline counts. */
-export function SearchHeader({ modeConfig, state }: SearchHeaderProps) {
+/**
+ * Human-first search status, without an internal card and pipeline counts.
+ * An idle search reports nothing: a silent header is more honest than
+ * "Ready to search", which claims a state nobody observed.
+ */
+export function SearchHeader({ modeConfig, state, actions }: SearchHeaderProps) {
   const sources = state.response?.sources?.length ?? 0;
   const results = state.response?.results?.length ?? 0;
   const status = state.isLoading
@@ -20,22 +26,19 @@ export function SearchHeader({ modeConfig, state }: SearchHeaderProps) {
         ? 'Showing previous results'
         : sources > 0
           ? (sources === 1 ? '1 source retrieved' : sources + ' sources retrieved')
-          : results > 0 ? 'Evidence retrieved' : state.response ? 'No sources found' : 'Ready to search';
+          : results > 0 ? 'Evidence retrieved' : state.response ? 'No sources found' : null;
 
   return (
-    <header className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border/60 bg-card px-4 py-4 sm:px-5">
-      <div className="space-y-1">
-        <h1 className="flex items-center gap-2 text-xl font-semibold tracking-tight">
-          <Search className="h-5 w-5 text-primary" aria-hidden="true" />
-          Karen Search
-        </h1>
-        <p className="text-sm text-muted-foreground">
-          {modeConfig.label === 'Automatic'
-            ? 'Ask a question. Karen finds and organizes the supporting sources.'
-            : modeConfig.description}
-        </p>
+    <header className="flex min-h-14 flex-wrap items-center justify-between gap-3">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <Search className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
+        <h1 className="text-xl font-semibold text-foreground">Intelligent Search</h1>
+        <span className="sr-only">{modeConfig.description}</span>
+        {status && (
+          <span role="status" className="text-xs font-medium text-muted-foreground">{status}</span>
+        )}
       </div>
-      <span role="status" className="text-xs font-medium text-muted-foreground">{status}</span>
+      {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
     </header>
   );
 }
