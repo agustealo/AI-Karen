@@ -20,7 +20,7 @@ describe("native composer model controls and selected response context", () => {
     expect(consumer.slice(chatMount)).toContain("modelControls={");
     expect(consumer.slice(chatMount)).toContain('data-testid="karen-copilot-model-discovery"');
 
-    expect(shell).toContain('className="flex min-h-0 min-w-0 flex-1 flex-col xl:flex-row"');
+    expect(shell).toContain('className="flex min-h-0 min-w-0 flex-1 flex-col lg:flex-row"');
     expect(shell).toContain('data-testid="karen-copilot-conversation-column"');
     expect(shell).not.toMatch(/\{modelControls\}\s*<KarenCopilotControlledChat/);
     expect(shell).toContain("modelControls={modelControls}");
@@ -36,11 +36,11 @@ describe("native composer model controls and selected response context", () => {
     expect(catalog).toContain("<PopoverTrigger asChild>");
     expect(catalog).toContain('data-testid="karen-composer-model-menu"');
     expect(catalog).toContain("Model settings:");
-    expect(rail).toMatch(/className=\{desktopOpen\s*\? "hidden h-full min-h-0 w-\[21rem\] shrink-0 overflow-y-auto border-l border-border\/70 bg-background\/45 xl:block 2xl:w-\[22rem\]"\s*:\s*"hidden h-full min-h-0 w-11 shrink-0 border-l border-border\/70 bg-background\/45 xl:flex xl:flex-col xl:items-center xl:py-3"\}/);
+    expect(rail).toMatch(/className=\{desktopOpen\s*\? "hidden h-full min-h-0 w-\[19rem\] shrink-0 overflow-y-auto border-l border-border\/70 bg-background\/45 lg:block xl:w-\[21rem\] 2xl:w-\[22rem\]"\s*:\s*"hidden h-full min-h-0 w-11 shrink-0 border-l border-border\/70 bg-background\/45 lg:flex lg:flex-col lg:items-center lg:py-3"\}/);
     expect(rail).toContain('aria-label="Show response context"');
     expect(rail).toContain('aria-label="Hide response context"');
     expect(rail).toContain('data-testid="karen-copilot-mobile-intelligence"');
-    expect(rail).toContain('xl:hidden');
+    expect(rail).toContain('lg:hidden');
     expect(rail).toContain('className="order-first w-full shrink-0');
     expect(rail).toContain("Evidence linked to the selected saved response");
     expect(styles).not.toContain('[data-kari-root][data-testid="karen-copilot-consumer-chat"] [data-testid="karen-copilot-model-discovery"]');

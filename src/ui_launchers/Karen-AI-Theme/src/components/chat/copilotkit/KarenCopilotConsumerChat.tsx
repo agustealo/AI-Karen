@@ -76,7 +76,7 @@ function readSearchPage(value: unknown, before?: SearchHit): SearchPage {
 
 /** Both consumer history surfaces share one transient, principal-fenced search. */
 function ConversationDiscovery({
-  sessions, currentId, disabled, inputId, label, groupLabel, inputRef, onOpen,
+  sessions, currentId, disabled, inputId, label, groupLabel, inputRef, onOpen, onRename, onDelete,
 }: {
   sessions: Session[];
   currentId?: string;
@@ -86,6 +86,8 @@ function ConversationDiscovery({
   groupLabel: string;
   inputRef?: RefObject<HTMLInputElement>;
   onOpen: (id: string) => void;
+  onRename?: (id: string, title: string) => void;
+  onDelete?: (id: string) => void;
 }) {
   const { user, isAuthenticated } = useAuth();
   const [query, setQuery] = useState("");
@@ -185,13 +187,31 @@ function ConversationDiscovery({
           <>
             <p className="py-1 text-xs text-muted-foreground">Recently loaded conversations</p>
             {sessions.map(session => (
-              <button key={session.id} type="button" disabled={disabled}
-                data-conversation-id={session.id}
-                aria-current={session.id === currentId ? "page" : undefined}
-                onClick={() => openResult(session.id)}
-                className="block min-h-11 w-full truncate rounded-lg px-3 py-2 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50 aria-[current=page]:bg-muted aria-[current=page]:font-semibold">
-                {session.title || "Untitled conversation"}
-              </button>
+              <div key={session.id} className="flex items-center gap-1">
+                <button type="button" disabled={disabled}
+                  data-conversation-id={session.id}
+                  aria-current={session.id === currentId ? "page" : undefined}
+                  onClick={() => openResult(session.id)}
+                  className="block min-h-11 min-w-0 flex-1 truncate rounded-lg px-3 py-2 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50 aria-[current=page]:bg-muted aria-[current=page]:font-semibold">
+                  {session.title || "Untitled conversation"}
+                </button>
+                {onRename && (
+                  <button type="button" disabled={disabled}
+                    aria-label={`Rename ${session.title || "conversation"}`}
+                    onClick={() => onRename(session.id, session.title || "")}
+                    className="min-h-9 shrink-0 rounded-md border border-input px-2 text-xs hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">
+                    Rename
+                  </button>
+                )}
+                {onDelete && (
+                  <button type="button" disabled={disabled}
+                    aria-label={`Delete ${session.title || "conversation"}`}
+                    onClick={() => onDelete(session.id)}
+                    className="min-h-9 shrink-0 rounded-md border border-destructive/40 px-2 text-xs text-destructive hover:bg-destructive/10 focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50">
+                    Delete
+                  </button>
+                )}
+              </div>
             ))}
           </>
         ) : loading ? (
@@ -257,6 +277,7 @@ export function KarenCopilotConsumerChat({
     loadSession,
     updateSessionTitle,
     deleteSessionWithOutcome,
+    refreshSessions,
     isLoadingSessions,
     error: sessionError,
   } = useSession();
@@ -274,10 +295,20 @@ export function KarenCopilotConsumerChat({
   });
   const [runBusy, setRunBusy] = useState(false);
   const busyRef = useRef(false);
+  const wasRunBusyRef = useRef(false);
   const handleBusyChange = useCallback((busy: boolean) => {
     busyRef.current = busy;
     setRunBusy(busy);
   }, []);
+  useEffect(() => {
+    if (wasRunBusyRef.current && !runBusy) {
+      const title = (currentSession?.title || "").trim().toLowerCase();
+      if (!title || title === "new conversation" || title === "untitled" || title === "untitled conversation") {
+        void refreshSessions();
+      }
+    }
+    wasRunBusyRef.current = runBusy;
+  }, [runBusy, currentSession?.title, refreshSessions]);
   const handleModelRequest = useCallback((request: ComposerModelRequest) => {
     if (request?.credentialId && workspaceRunId !== null) return;
     if (busyRef.current) return;
@@ -434,8 +465,8 @@ export function KarenCopilotConsumerChat({
           <p className="text-xs text-muted-foreground">Your space to think, create, and get things done</p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          <div id="karen-rail-customize-menu" className="hidden xl:flex" aria-label="Customize conversation intelligence" />
-          <span aria-hidden="true" className="hidden h-6 w-px bg-border xl:block" />
+          <div id="karen-rail-customize-menu" className="hidden lg:flex" aria-label="Customize conversation intelligence" />
+          <span aria-hidden="true" className="hidden h-6 w-px bg-border lg:block" />
           {!strictInitialSession && (
             <>
             <button type="button" aria-label="Conversation options" aria-expanded={manageOpen}
@@ -528,7 +559,20 @@ export function KarenCopilotConsumerChat({
           <ConversationDiscovery sessions={sessions} currentId={currentSession.id}
             disabled={navigationBusy || runBusy} inputId="karen-copilot-history-search"
             label="Find a conversation" groupLabel="Matching conversations" inputRef={inputRef}
-            onOpen={id => void performNavigation(() => loadSession(id, { canonicalOnly: true }))} />
+            onOpen={id => void performNavigation(() => loadSession(id, { canonicalOnly: true }))}
+            onRename={(id, title) => {
+              setManageOpen(true);
+              setEditingTitle(true);
+              setDeleteConfirm(false);
+              setTitleDraft(title);
+              setManagedConversationId(id);
+            }}
+            onDelete={id => {
+              setManageOpen(true);
+              setEditingTitle(false);
+              setDeleteConfirm(true);
+              setManagedConversationId(id);
+            }} />
         </section>
       )}
       <KarenCopilotChat

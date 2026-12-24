@@ -145,7 +145,7 @@ export function KarenCopilotChat({
           onOpenTasks={onOpenTasks}
           onOpenCronJobs={onOpenCronJobs}
           onAutomationCommitted={onAutomationCommitted}>
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col xl:flex-row">
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col lg:flex-row">
             <div data-testid="karen-copilot-conversation-column"
               className="flex min-h-0 min-w-0 flex-1 flex-col">
               <KarenCopilotControlledChat key={conversationId} conversationId={conversationId} onBusyChange={onBusyChange} onOpenAgents={onOpenAgents} fileExplorerPluginId={fileExplorerPluginId}
