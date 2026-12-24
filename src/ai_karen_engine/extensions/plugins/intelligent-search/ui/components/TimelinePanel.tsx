@@ -26,10 +26,12 @@ export function TimelinePanel({ response, onSelectSource }: TimelinePanelProps) 
     <div className="space-y-4">
       <div className="flex items-center gap-2">
         <CalendarClock className="h-4 w-4 text-primary" aria-hidden="true" />
-        <h3 className="text-lg font-semibold">Dated evidence</h3>
+        <h3 className="text-lg font-semibold">Source publication timeline</h3>
       </div>
       <p className="text-xs text-muted-foreground">
-        Dates are the provider-reported publication dates of the retrieved sources, in chronological order.
+        Dates are the provider-reported <strong>publication dates of the retrieved sources</strong>, in
+        chronological order. They are not the dates the described events occurred; event-date extraction
+        is not qualified, so this is a source-publication view, not a real-world chronology.
       </p>
       <ol className="space-y-2">
         {events.map(event => (

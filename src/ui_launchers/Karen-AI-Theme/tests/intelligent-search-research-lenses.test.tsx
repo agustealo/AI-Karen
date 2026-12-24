@@ -84,6 +84,30 @@ describe('structured export', () => {
     expect(exportFileName('fields', 'structured_extract')).toBe('karen-fields-structured_extract.csv');
   });
 
+  it('neutralizes spreadsheet formula injection while keeping real numbers', () => {
+    const extract = {
+      ...dated, mode: 'structured_extract',
+      extractedData: {
+        note: '=SUM(A1:A9)', plus: '+cmd', at: '@cmd', delta: -5, ratio: 3.14,
+        lead: '\t=cmd', minusText: '-5+cmd',
+      },
+    } as unknown as IntelligentSearchResponse;
+    const csv = buildExtractionCsv(extract) as string;
+    expect(csv).toContain(`note,"'=SUM(A1:A9)",text`);
+    expect(csv).toContain(`plus,"'+cmd",text`);
+    expect(csv).toContain(`at,"'@cmd",text`);
+    expect(csv).toContain('delta,-5,number');
+    expect(csv).toContain('ratio,3.14,decimal');
+    expect(csv).toContain(`lead,"'\t=cmd",text`);
+    expect(csv).toContain(`minusText,"'-5+cmd",text`);
+
+    const withFormulaTitle = {
+      ...dated,
+      sources: [{ id: 'f1', url: 'https://example.org/f', title: '=1+1' }],
+    } as unknown as IntelligentSearchResponse;
+    expect(buildSourcesCsv(withFormulaTitle)).toContain(`"'=1+1",https://example.org/f`);
+  });
+
   it('exports extraction fields with values and types', () => {
     const extract = {
       ...dated, mode: 'structured_extract',
@@ -118,7 +142,8 @@ describe('lenses and export in the workspace', () => {
     fireEvent.click(screen.getByRole('button', { name: /research tools/i }));
     const timelineTab = screen.getByRole('button', { name: /show timeline search information/i });
     fireEvent.click(timelineTab);
-    expect(screen.getByRole('heading', { name: 'Dated evidence' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Source publication timeline' })).toBeTruthy();
+    expect(screen.getByText(/not the dates the described events occurred/i)).toBeTruthy();
     expect(screen.getByText('2026-12-01')).toBeTruthy();
   });
 

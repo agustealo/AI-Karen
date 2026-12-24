@@ -78,7 +78,13 @@ export function hasEvidenceTimeline(response: IntelligentSearchResponse | null |
 
 function csvCell(value: string): string {
   const clean = value.replace(/\r?\n/g, ' ').slice(0, MAX_CELL);
-  return /[",]/.test(clean) ? `"${clean.replace(/"/g, '""')}"` : clean;
+  // Spreadsheet formula-injection guard (OWASP): neutralize leading =, +, @
+  // and control characters, and leading '-' that is not a legitimate number.
+  // Typed numeric values (e.g. -5, 3.14) stay untouched.
+  const numeric = /^-?\d+(?:\.\d+)?$/.test(clean);
+  const dangerous = /^[=+@\t\v\f\r]/.test(clean) || (clean.startsWith('-') && !numeric);
+  const neutralized = dangerous ? `'${clean}` : clean;
+  return /[",']/.test(neutralized) ? `"${neutralized.replace(/"/g, '""')}"` : neutralized;
 }
 
 export function buildSourcesCsv(response: IntelligentSearchResponse | null | undefined): string | null {
