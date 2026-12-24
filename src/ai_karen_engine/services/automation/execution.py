@@ -170,6 +170,38 @@ async def resolve_scheduled_principal(
     return principal
 
 
+def bounded_evidence_ref(value: Any) -> Optional[str]:
+    """Bounded observable identifier, shared by runtime receipts and job step results."""
+    if not isinstance(value, str):
+        return None
+    return value[:160] if value.strip() else None
+
+
+def bounded_source_ref(value: Any) -> Dict[str, Optional[str]]:
+    """One inspectable source reference; identical shaping to the task result receipt."""
+    if not isinstance(value, dict):
+        return {"title": None, "url": None}
+    title = value.get("title") or value.get("name")
+    title = title[:240] if isinstance(title, str) else None
+    url = value.get("url")
+    if isinstance(url, str):
+        try:
+            parsed = urlsplit(url)
+            if (
+                parsed.scheme not in {"https", "http"}
+                or not parsed.hostname
+                or len(url) > 1600
+                or parsed.username
+                or parsed.password
+            ):
+                url = None
+        except ValueError:
+            url = None
+    else:
+        url = None
+    return {"title": title, "url": url}
+
+
 def _runtime_result_receipt(result: ChatExecutionResult) -> Dict[str, Any]:
     """Capture observable runtime output, never model claims of goal completion."""
     answer = result.answer or ""
@@ -178,43 +210,15 @@ def _runtime_result_receipt(result: ChatExecutionResult) -> Dict[str, Any]:
     if not 2400 <= max_chars <= 262144:
         raise AutomationExecutionError("Task verification answer limit is invalid")
 
-    def _source_ref(value: Any) -> Dict[str, Optional[str]]:
-        if not isinstance(value, dict):
-            return {"title": None, "url": None}
-        title = value.get("title") or value.get("name")
-        title = title[:240] if isinstance(title, str) else None
-        url = value.get("url")
-        if isinstance(url, str):
-            try:
-                parsed = urlsplit(url)
-                if (
-                    parsed.scheme not in {"https", "http"}
-                    or not parsed.hostname
-                    or len(url) > 1600
-                    or parsed.username
-                    or parsed.password
-                ):
-                    url = None
-            except ValueError:
-                url = None
-        else:
-            url = None
-        return {"title": title, "url": url}
-
-    def _ref(value: Any) -> Optional[str]:
-        if not isinstance(value, str):
-            return None
-        return value[:160] if value.strip() else None
-
     return {
         "runtime_status": result.status.value,
-        "correlation_id": _ref(metadata.correlation_id),
-        "response_id": _ref(metadata.response_id),
-        "assistant_message_id": _ref(metadata.assistant_message_id),
-        "conversation_id": _ref(metadata.conversation_id),
-        "response_source": _ref(metadata.response_source),
-        "actual_provider": _ref(metadata.actual_provider),
-        "actual_model": _ref(metadata.actual_model),
+        "correlation_id": bounded_evidence_ref(metadata.correlation_id),
+        "response_id": bounded_evidence_ref(metadata.response_id),
+        "assistant_message_id": bounded_evidence_ref(metadata.assistant_message_id),
+        "conversation_id": bounded_evidence_ref(metadata.conversation_id),
+        "response_source": bounded_evidence_ref(metadata.response_source),
+        "actual_provider": bounded_evidence_ref(metadata.actual_provider),
+        "actual_model": bounded_evidence_ref(metadata.actual_model),
         "degraded_mode": bool(metadata.degraded_mode),
         "answer_preview": answer[:2400],
         "answer_text": answer[:max_chars],
@@ -223,7 +227,7 @@ def _runtime_result_receipt(result: ChatExecutionResult) -> Dict[str, Any]:
         "attachment_count": len(result.attachments),
         "source_count": len(result.sources),
         "source_refs_truncated": len(result.sources) > 20,
-        "sources": [_source_ref(item) for item in result.sources[:20]],
+        "sources": [bounded_source_ref(item) for item in result.sources[:20]],
         "citation_count": len(result.citations),
         "independently_verified": False,
     }
@@ -893,6 +897,8 @@ __all__ = [
     "list_saved_task_tool_receipts",
     "AutomationTaskClaimLost",
     "ScheduledSourceClaim", "ScheduledSourceClaimLost",
+    "bounded_evidence_ref",
+    "bounded_source_ref",
     "enqueue_claimed_cron_occurrence",
     "SavedTaskExecution",
     "execute_automation_target",

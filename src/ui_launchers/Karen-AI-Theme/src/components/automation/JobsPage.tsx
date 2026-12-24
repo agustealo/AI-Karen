@@ -1,4 +1,3 @@
-
 "use client";
 
 import React, { useCallback } from "react";
@@ -14,7 +13,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Workflow, PlusCircle, Trash2, Info, Play, Bot, Network, CalendarClock, Download } from "lucide-react";
 import { JobScheduleDialog } from "@/components/automation/JobScheduleDialog";
 import { JobTemplateImportDialog } from "@/components/automation/JobTemplateImportDialog";
-import { JobWorkflowCanvas, workflowIssues, type WorkflowTask, type JobCondition, type LibraryTask } from "@/components/automation/JobWorkflowCanvas";
+import { JobWorkflowCanvas, workflowIssues, type WorkflowTask, type JobCondition, type JobStepInput, type LibraryTask } from "@/components/automation/JobWorkflowCanvas";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -51,6 +50,42 @@ const stepEvidenceStates: Record<JobEvidence["steps"][number]["state"], string> 
   no_recorded_dispatch: "No recorded dispatch",
 };
 
+/** Mirrors the backend JobBindingReceiptResponse contract (pinned by test_binding_contract_parity.py). */
+type JobBindingReceipt = {
+  name: string;
+  source_step: number;
+  field: string;
+  path?: string;
+  type: string;
+  sha256: string;
+  bytes: number;
+  required: boolean;
+};
+
+/** Recorded outcome of one step of the most recent run, as persisted by JobService. */
+type JobStepResult = {
+  step?: string | null;
+  task_definition_id?: string | null;
+  success?: boolean | null;
+  accepted?: boolean | null;
+  runtime_task_id?: string | null;
+  status?: string | null;
+  response?: string | null;
+  degraded?: boolean | null;
+  degradation_reason?: string | null;
+  actual_provider?: string | null;
+  actual_model?: string | null;
+  source_count?: number | null;
+  citation_count?: number | null;
+  sources?: Array<{ title?: string | null; url?: string | null }> | null;
+  machine_verification?: {
+    status: "not_configured" | "passed" | "failed";
+    independently_verified: false;
+    reason?: string | null;
+  } | null;
+  input_bindings?: JobBindingReceipt[] | null;
+};
+
 interface Job {
   id: string;
   name: string;
@@ -60,6 +95,7 @@ interface Job {
   status?: string;
   created_at?: string;
   last_acceptance_failure?: "JobReviewRequired" | "JobVerificationFailed" | "JobVerificationContractInvalid" | null;
+  last_results?: JobStepResult[] | null;
 }
 
 interface JobTask {
@@ -70,6 +106,7 @@ interface JobTask {
   review_required?: boolean | null;
   when?: JobCondition | null;
   else_task_id?: string | null;
+  inputs?: JobStepInput[] | null;
 }
 
 type Task = LibraryTask;
@@ -336,7 +373,7 @@ export default function SequencesPage() {
       setRunNotice({ scope, jobId: id,
         retryKey: consumed || acceptanceMessage ? undefined : idempotencyKey,
         message: consumed
-          ? "The original job request is already consumed. No additional execution was started."
+          ? "The original job request is already consumed. No additional execution was started"
           : acceptanceMessage ?? (idempotencyKey
             ? "Job execution outcome is unverified. Check the saved job status or retry the same request."
             : "A secure execution request identity could not be created. No execution request was sent.") });
@@ -434,6 +471,7 @@ export default function SequencesPage() {
           task_id: t.id,
           instructions: t.instructions,
           ...(t.when ? { when: t.when, else_task_id: t.else_task_id } : {}),
+          ...(t.inputs && t.inputs.length ? { inputs: t.inputs } : {}),
         })),
         trigger: "Manual Run"
       });
@@ -619,6 +657,62 @@ export default function SequencesPage() {
                       )}
                     </div>
                   )}
+                  {!!job.last_results?.length && (
+                    <div className="mt-3 space-y-2">
+                      <Label className="text-xs font-semibold">Last run record</Label>
+                      <p className="text-xs text-muted-foreground">
+                        Runtime completion, schema verification and deliverable acceptance are separate outcomes.
+                        A completed runtime step is not an accepted deliverable, and a passed schema check does not
+                        verify external work.
+                      </p>
+                      {job.last_results.map((result, i) => (
+                        <details key={i} className="rounded-md border p-2 text-xs">
+                          <summary className="cursor-pointer break-words font-medium">
+                            Step {i + 1}: {result.step || "task"} — {result.accepted === true
+                              ? "accepted"
+                              : result.success
+                                ? "completed, not accepted"
+                                : "unsuccessful"}
+                            {result.degraded && ` · degraded fallback (${result.degradation_reason || "reason not recorded"})`}
+                            {result.machine_verification?.status === "failed" && " · machine verification failed"}
+                            {result.machine_verification?.status === "passed" && " · output schema passed (external work unverified)"}
+                          </summary>
+                          <div className="mt-2 space-y-1 break-words">
+                            {result.status && <p>Runtime status · {result.status}</p>}
+                            {result.actual_provider || result.actual_model
+                              ? <p>Provider · {result.actual_provider || "not recorded"} · Model · {result.actual_model || "not recorded"}</p>
+                              : <p className="text-muted-foreground">Provider and model identities were not recorded for this step.</p>}
+                            {result.response
+                              ? <div className="space-y-1">
+                                <p className="font-medium">Answer returned</p>
+                                <pre className="max-h-72 overflow-auto whitespace-pre-wrap rounded bg-muted/30 p-2 text-xs">{result.response}</pre>
+                              </div>
+                              : <p>No natural-language answer was returned for this step.</p>}
+                            {!!result.sources?.length && <div className="space-y-1">
+                              <p className="font-medium">Sources ({result.source_count ?? result.sources.length} recorded)</p>
+                              <ul className="space-y-1">
+                                {result.sources.map((source, index) => <li key={index} className="break-all">
+                                  {source.title || "Untitled source"}{source.url ? ` — ${source.url}` : ""}
+                                </li>)}
+                              </ul>
+                              {(result.source_count ?? result.sources.length) > result.sources.length &&
+                                <p className="text-muted-foreground">Showing the first {result.sources.length} of {result.source_count} recorded source references.</p>}
+                            </div>}
+                            {!!result.citation_count && <p>Citations recorded · {result.citation_count}</p>}
+                            {!!result.input_bindings?.length && <>
+                              <p className="font-medium">Input binding receipts</p>
+                              <ul className="space-y-1">
+                                {result.input_bindings.map(receipt => <li key={receipt.name} className="break-words">
+                                  {receipt.name} ({receipt.type}{receipt.required ? "" : ", optional"}) ← step {receipt.source_step + 1} · {receipt.path ? `${receipt.field}.${receipt.path}` : receipt.field} · {receipt.bytes} bytes · sha256 {receipt.sha256.slice(0, 12)}…
+                                </li>)}
+                              </ul>
+                            </>}
+                            {result.machine_verification?.reason && <p className="text-muted-foreground">Verification · {result.machine_verification.reason}</p>}
+                          </div>
+                        </details>
+                      ))}
+                    </div>
+                  )}
                   <Label className="text-xs font-semibold">Task & Agent Chain</Label>
                   <div className="relative flex flex-wrap items-start gap-x-2 gap-y-4 mt-3 text-sm">
                     {job.tasks && job.tasks.map((task: JobTask, i: number) => (
@@ -690,7 +784,11 @@ export default function SequencesPage() {
         <DialogContent className="max-h-[90vh] w-[95vw] max-w-[95vw] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{verifiedJobs ? jobs.find(job => job.id === previewId)?.name || "Job workflow" : "Job workflow"}</DialogTitle>
-            <DialogDescription>Saved sequence. Select a step to inspect its recorded configuration.</DialogDescription>
+            <DialogDescription>
+              Saved sequence, opened read-only. Select a step to inspect its recorded configuration, including
+              input bindings. Editing an existing workflow is not supported here; create or import a new job to
+              change steps, bindings or their order.
+            </DialogDescription>
           </DialogHeader>
           {verifiedJobs && previewId && (() => {
             const job = jobs.find(item => item.id === previewId);
@@ -699,6 +797,7 @@ export default function SequencesPage() {
               tasks={(job.tasks || []).map((task, index) => ({
                 id: task.task_id || `unavailable-${index}`, name: task.name || "Unavailable task",
                 instructions: task.instructions || "", primaryAgent: task.primaryAgent || undefined, when: task.when, else_task_id: task.else_task_id,
+                inputs: task.inputs && task.inputs.length ? task.inputs : undefined,
               }))}
               library={visibleTasks} libraryState={verifiedTasks ? "ready" : "unavailable"} onChange={() => {}} onRetry={() => {}} />;
           })()}

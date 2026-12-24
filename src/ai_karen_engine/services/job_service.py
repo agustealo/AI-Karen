@@ -25,8 +25,9 @@ from ai_karen_engine.core.runtime.task_output_verification import (
     assess_structured_output, validate_contract, OutputVerificationContractError,
 )
 from ai_karen_engine.services.automation.execution import (
-    AutomationTaskExecutionForbidden, owned_execution_authorizer,
-    owned_execution_claim_settings, ScheduledSourceClaim, scheduled_source_authorizer,
+    AutomationTaskExecutionForbidden, bounded_evidence_ref, bounded_source_ref,
+    owned_execution_authorizer, owned_execution_claim_settings, ScheduledSourceClaim,
+    scheduled_source_authorizer,
 )
 from ai_karen_engine.services.automation.job_conditions import validate_job_condition, condition_matches
 from ai_karen_engine.services.automation.claim_lease import (
@@ -670,6 +671,11 @@ class JobService:
                     "response": runtime_result.answer if success else None,
                     "degraded": bool(runtime_result.metadata.degraded_mode),
                     "degradation_reason": runtime_result.metadata.degradation_reason,
+                    "actual_provider": bounded_evidence_ref(runtime_result.metadata.actual_provider),
+                    "actual_model": bounded_evidence_ref(runtime_result.metadata.actual_model),
+                    "source_count": len(runtime_result.sources),
+                    "citation_count": len(runtime_result.citations),
+                    "sources": [bounded_source_ref(item) for item in runtime_result.sources[:20]],
                     "input_bindings": binding_receipts,
                 })
                 if not success:

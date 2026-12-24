@@ -109,15 +109,6 @@ class JobDefinitionRequest(BaseModel):
     trigger: str = Field("Manual Run", description="How this job is triggered")
 
 
-class JobDefinitionResponse(JobDefinitionRequest):
-    id: str
-    created_at: datetime
-    status: str = "Pending"
-    last_acceptance_failure: Optional[Literal[
-        "JobReviewRequired", "JobVerificationFailed", "JobVerificationContractInvalid",
-    ]] = None
-
-
 class JobMachineVerificationResponse(BaseModel):
     status: Literal["not_configured", "passed", "failed"]
     independently_verified: Literal[False]
@@ -126,6 +117,86 @@ class JobMachineVerificationResponse(BaseModel):
     contract_sha256: Optional[str] = None
     scope: Optional[Literal["runtime_structured_content_only"]] = None
     output_sha256: Optional[str] = None
+
+
+class JobBindingReceiptResponse(BaseModel):
+    """Typed provenance receipt for one resolved step input binding (KAS-02D).
+
+    Mirrors exactly what ``job_bindings.resolve_step_inputs`` persists: hashes
+    and sizes only, never raw bound values. Unknown keys are rejected so
+    contract drift fails loudly at the response boundary instead of surfacing
+    as a generic dictionary in the consumer UI.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=64)
+    source_step: int = Field(..., ge=0)
+    field: str = Field(..., min_length=1, max_length=32)
+    path: Optional[str] = Field(None, max_length=256)
+    type: str = Field(..., min_length=1, max_length=16)
+    sha256: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    bytes: int = Field(..., ge=0)
+    required: bool
+
+
+class JobStepSourceRefResponse(BaseModel):
+    """One inspectable source reference, shaped like the canonical task receipt."""
+
+    title: Optional[str] = None
+    url: Optional[str] = None
+
+
+class JobStepResultResponse(BaseModel):
+    """One recorded step outcome of the most recent run (KAS-02D).
+
+    Surfaces what JobService already persisted in ``last_results``: whether the
+    step was accepted as a deliverable, its degradation and provider/model
+    provenance, bounded source references, and the binding receipts (hashes and
+    sizes only; raw values never persist).
+    """
+
+    step: Optional[str] = None
+    task_definition_id: Optional[str] = None
+    success: Optional[StrictBool] = None
+    accepted: Optional[StrictBool] = None
+    runtime_task_id: Optional[str] = None
+    status: Optional[str] = None
+    response: Optional[str] = None
+    degraded: Optional[StrictBool] = None
+    degradation_reason: Optional[str] = None
+    actual_provider: Optional[str] = Field(
+        None, max_length=160,
+        description="Provider that actually served this step, when recorded",
+    )
+    actual_model: Optional[str] = Field(
+        None, max_length=160,
+        description="Model that actually served this step, when recorded",
+    )
+    source_count: Optional[int] = None
+    citation_count: Optional[int] = None
+    sources: List[JobStepSourceRefResponse] = Field(
+        default_factory=list,
+        description="Bounded inspectable source references recorded for this step",
+    )
+    machine_verification: Optional[JobMachineVerificationResponse] = None
+    input_bindings: List[JobBindingReceiptResponse] = Field(
+        default_factory=list,
+        description="Provenance receipts for the step's resolved input bindings",
+    )
+
+
+class JobDefinitionResponse(JobDefinitionRequest):
+    id: str
+    created_at: datetime
+    status: str = "Pending"
+    last_acceptance_failure: Optional[Literal[
+        "JobReviewRequired", "JobVerificationFailed", "JobVerificationContractInvalid",
+    ]] = None
+    last_results: List[JobStepResultResponse] = Field(
+        default_factory=list,
+        description="Recorded outcomes of the most recent run, including provenance, receipts and verification status",
+    )
 
 
 class JobStepEvidenceResponse(BaseModel):
