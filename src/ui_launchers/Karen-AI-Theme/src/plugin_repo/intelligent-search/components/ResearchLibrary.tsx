@@ -12,6 +12,9 @@ interface ResearchLibraryProps {
 /**
  * Durable research library. Reads only the authenticated owner's investigations
  * from the canonical API; no local index is treated as authority.
+ *
+ * Deletion is destructive and irreversible, so the first press only arms the
+ * confirmation; nothing is deleted until the owner confirms it.
  */
 export function ResearchLibrary({ onClose, onOpen }: ResearchLibraryProps) {
   const [items, setItems] = React.useState<SavedInvestigationSummary[]>([]);
@@ -22,6 +25,7 @@ export function ResearchLibrary({ onClose, onOpen }: ResearchLibraryProps) {
   const [renamingId, setRenamingId] = React.useState<string | null>(null);
   const [renameValue, setRenameValue] = React.useState('');
   const [busyId, setBusyId] = React.useState<string | null>(null);
+  const [confirmingDelete, setConfirmingDelete] = React.useState<string | null>(null);
   const [actionError, setActionError] = React.useState<string | null>(null);
 
   const load = React.useCallback(async (term: string) => {
@@ -58,6 +62,7 @@ export function ResearchLibrary({ onClose, onOpen }: ResearchLibraryProps) {
   const startRename = (investigation: SavedInvestigationSummary) => {
     setRenamingId(investigation.id);
     setRenameValue(investigation.title);
+    setConfirmingDelete(null);
     setActionError(null);
   };
 
@@ -82,6 +87,7 @@ export function ResearchLibrary({ onClose, onOpen }: ResearchLibraryProps) {
 
   const removeInvestigation = async (id: string) => {
     setBusyId(id);
+    setConfirmingDelete(null);
     setActionError(null);
     try {
       const deleted = await IntelligentSearchApi.deleteInvestigation(id);
@@ -152,6 +158,17 @@ export function ResearchLibrary({ onClose, onOpen }: ResearchLibraryProps) {
                     <button type="button" onClick={() => setRenamingId(null)}
                       className="min-h-9 rounded-lg px-3 py-1 text-sm text-muted-foreground">Cancel</button>
                   </div>
+                ) : confirmingDelete === investigation.id ? (
+                  <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+                    <span className="text-sm text-destructive">Delete?</span>
+                    <button type="button" disabled={busyId === investigation.id}
+                      onClick={() => void removeInvestigation(investigation.id)}
+                      className="min-h-9 rounded-lg bg-destructive px-3 py-1 text-sm font-medium text-destructive-foreground hover:bg-destructive/90 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+                      {busyId === investigation.id ? 'Deleting…' : 'Confirm delete'}
+                    </button>
+                    <button type="button" onClick={() => setConfirmingDelete(null)}
+                      className="min-h-9 rounded-lg px-3 py-1 text-sm text-muted-foreground">Cancel</button>
+                  </div>
                 ) : (
                   <div className="flex flex-wrap items-center gap-2">
                     <button type="button" disabled={openingId === investigation.id}
@@ -164,7 +181,7 @@ export function ResearchLibrary({ onClose, onOpen }: ResearchLibraryProps) {
                       <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
                     <button type="button" aria-label={`Delete ${investigation.title}`} disabled={busyId === investigation.id}
-                      onClick={() => void removeInvestigation(investigation.id)}
+                      onClick={() => { setConfirmingDelete(investigation.id); setActionError(null); }}
                       className="inline-flex min-h-9 items-center rounded-lg px-2 py-1 text-sm text-muted-foreground hover:bg-destructive/10 hover:text-destructive disabled:opacity-50">
                       <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
@@ -178,4 +195,3 @@ export function ResearchLibrary({ onClose, onOpen }: ResearchLibraryProps) {
     </section>
   );
 }
-

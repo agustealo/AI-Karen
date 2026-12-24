@@ -1,16 +1,24 @@
 import React from 'react';
-import { SlidersHorizontal, RotateCcw, BookOpen, Save } from 'lucide-react';
+import { BookOpen, RotateCcw, Save } from 'lucide-react';
 import { useIntelligentSearch } from './hooks/useIntelligentSearch';
 import { SearchHeader } from './components/SearchHeader';
 import { SearchControlsPanel } from './components/SearchControlsPanel';
+import { RecentResearch } from './components/RecentResearch';
 import { ResultsWorkspace } from './components/ResultsWorkspace';
 import { ResearchLibrary } from './components/ResearchLibrary';
 import { IntelligentSearchApi } from './services/IntelligentSearchApi';
 import { buildInvestigationSaveInput, defaultInvestigationTitle } from './services/researchLibrary';
 
+const COMPACT_ACTION =
+  'inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-border/60 px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary';
+
 /**
- * Search-first layout. The search controls remain accessible while evidence
- * and source context own the primary reading area.
+ * Two compositions of the same search surface:
+ *
+ * - Discovery: nothing has been searched yet, so the page is a quiet,
+ *   centered stage with one composer and the owner's recent research.
+ * - Workspace: evidence exists, so the header compacts, draft actions move
+ *   into it, and the retrieved sources own the reading area.
  */
 export default function IntelligentSearchPage() {
   const {
@@ -23,6 +31,9 @@ export default function IntelligentSearchPage() {
   const [saveTitle, setSaveTitle] = React.useState('');
   const [saving, setSaving] = React.useState(false);
   const [saveStatus, setSaveStatus] = React.useState<{ kind: 'saved' | 'error'; message: string } | null>(null);
+  const [libraryRevision, setLibraryRevision] = React.useState(0);
+
+  const isDiscovery = !state.response && !state.isLoading && !state.error;
 
   const hasEvidence = Boolean(
     state.response && (
@@ -54,6 +65,7 @@ export default function IntelligentSearchPage() {
         message: `Saved “${saved.title}” · revision ${saved.current_revision}`,
       });
       setShowSave(false);
+      setLibraryRevision(value => value + 1);
     } catch (saveError) {
       setSaveStatus({
         kind: 'error',
@@ -70,38 +82,94 @@ export default function IntelligentSearchPage() {
     setShowLibrary(false);
   };
 
+  const controls = (
+    <SearchControlsPanel
+      state={state}
+      modeConfig={modeConfig}
+      onQueryChange={setQuery}
+      onModeChange={setMode}
+      onOptionsChange={updateOptions}
+      onSubmit={executeSearch}
+      showAdvanced={showOptions}
+      onToggleAdvanced={() => setShowOptions(value => !value)}
+    />
+  );
+
+  const libraryPanel = showLibrary ? (
+    <div id="research-library-panel">
+      <ResearchLibrary onClose={() => setShowLibrary(false)} onOpen={openSaved} />
+    </div>
+  ) : null;
+
+  if (isDiscovery) {
+    return (
+      <div className="flex h-full min-h-0 flex-col overflow-y-auto bg-background">
+        <div className="mx-auto flex w-full max-w-3xl flex-col px-4 py-10 sm:px-6 lg:py-16">
+          <div className="space-y-6">
+            <div className="space-y-3 text-center">
+              <h2 className="text-[32px] font-bold leading-[40px] tracking-tight text-foreground">
+                What do you want to explore?
+              </h2>
+              <p className="text-base leading-6 text-muted-foreground">
+                Ask a question, name a topic, or paste a link. Karen retrieves sources and shows you exactly what it found.
+              </p>
+            </div>
+            {controls}
+          </div>
+          <div className="mt-8">
+            <RecentResearch
+              onOpen={openSaved}
+              onViewAll={() => setShowLibrary(true)}
+              refreshKey={libraryRevision}
+            />
+          </div>
+          {libraryPanel && <div className="mt-8">{libraryPanel}</div>}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-full min-h-0 flex-col overflow-y-auto bg-background">
       <div className="mx-auto flex w-full max-w-[1600px] flex-col gap-5 px-4 py-5 lg:px-8 lg:py-7">
-        <SearchHeader modeConfig={modeConfig} state={state} />
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <p className="text-sm text-muted-foreground">
-            Search first. Open sources when you need them, or ask Karen for an explanation with citations.
-          </p>
-          <div className="flex flex-wrap items-center gap-2">
-            <button type="button" onClick={() => setShowOptions(value => !value)}
-              aria-expanded={showOptions} aria-controls="search-advanced-controls"
-              className="inline-flex min-h-10 items-center gap-2 rounded-xl border border-border/70 px-4 py-2 text-sm font-medium text-foreground hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
-              <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
-              {showOptions ? 'Hide search settings' : 'Search settings'}
-            </button>
-            <button type="button" onClick={() => setShowLibrary(value => !value)}
-              aria-expanded={showLibrary} aria-controls="research-library-panel"
-              className="inline-flex min-h-10 items-center gap-2 rounded-xl border border-border/70 px-4 py-2 text-sm font-medium text-foreground hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
-              <BookOpen className="h-4 w-4" aria-hidden="true" /> {showLibrary ? 'Hide library' : 'Library'}
-            </button>
-            {hasEvidence && (
-              <button type="button" onClick={beginSave}
-                className="inline-flex min-h-10 items-center gap-2 rounded-xl border border-primary/40 bg-primary/5 px-4 py-2 text-sm font-medium text-foreground hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
-                <Save className="h-4 w-4" aria-hidden="true" /> Save to library
+        <SearchHeader
+          modeConfig={modeConfig}
+          state={state}
+          actions={(
+            <>
+              <button
+                type="button"
+                onClick={() => setShowLibrary(value => !value)}
+                aria-expanded={showLibrary}
+                aria-controls="research-library-panel"
+                className={COMPACT_ACTION}
+              >
+                <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                {showLibrary ? 'Hide library' : 'Library'}
               </button>
-            )}
-            {(state.response || state.isLoading) && <button type="button" onClick={state.isLoading ? cancelSearch : resetSearch}
-              className="inline-flex min-h-10 items-center gap-2 rounded-xl px-3 py-2 text-sm text-muted-foreground hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
-              <RotateCcw className="h-4 w-4" aria-hidden="true" /> {state.isLoading ? 'Cancel search' : 'Clear'}
-            </button>}
-          </div>
-        </div>
+              {hasEvidence && (
+                <button
+                  type="button"
+                  onClick={beginSave}
+                  className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-primary/40 bg-primary/5 px-2.5 py-1 text-xs font-medium text-foreground hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                >
+                  <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                  Save to library
+                </button>
+              )}
+              {(state.response || state.isLoading) && (
+                <button
+                  type="button"
+                  onClick={state.isLoading ? cancelSearch : resetSearch}
+                  className="inline-flex min-h-9 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                  {state.isLoading ? 'Cancel search' : 'Clear'}
+                </button>
+              )}
+            </>
+          )}
+        />
         {showSave && (
           <form onSubmit={submitSave} aria-label="Save investigation" className="flex flex-wrap items-center gap-2 rounded-xl border border-border/60 bg-card px-3 py-3">
             <label htmlFor="investigation-title" className="text-sm font-medium">Title</label>
@@ -127,18 +195,9 @@ export default function IntelligentSearchPage() {
             {saveStatus.message}
           </p>
         )}
-        {showLibrary && (
-          <div id="research-library-panel">
-            <ResearchLibrary onClose={() => setShowLibrary(false)} onOpen={openSaved} />
-          </div>
-        )}
+        {libraryPanel}
         <div className="flex min-w-0 flex-col gap-4">
-          <aside id="search-advanced-controls" className="min-w-0">
-            <SearchControlsPanel state={state} modeConfig={modeConfig}
-              onQueryChange={setQuery} onModeChange={setMode}
-              onOptionsChange={updateOptions} onSubmit={executeSearch}
-              showAdvanced={showOptions} />
-          </aside>
+          <aside className="min-w-0">{controls}</aside>
           <main className="min-w-0" aria-label="Search evidence and results">
             {state.isResultsStale && state.response && (
               <div role="status" className="mb-4 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-foreground">
