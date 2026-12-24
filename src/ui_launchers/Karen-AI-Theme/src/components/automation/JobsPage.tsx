@@ -1,4 +1,3 @@
-
 "use client";
 
 import React, { useCallback } from "react";
@@ -51,6 +50,7 @@ const stepEvidenceStates: Record<JobEvidence["steps"][number]["state"], string> 
   no_recorded_dispatch: "No recorded dispatch",
 };
 
+/** Mirrors the backend JobBindingReceiptResponse contract (pinned by test_binding_contract_parity.py). */
 type JobBindingReceipt = {
   name: string;
   source_step: number;
@@ -73,6 +73,11 @@ type JobStepResult = {
   response?: string | null;
   degraded?: boolean | null;
   degradation_reason?: string | null;
+  actual_provider?: string | null;
+  actual_model?: string | null;
+  source_count?: number | null;
+  citation_count?: number | null;
+  sources?: Array<{ title?: string | null; url?: string | null }> | null;
   machine_verification?: {
     status: "not_configured" | "passed" | "failed";
     independently_verified: false;
@@ -368,7 +373,7 @@ export default function SequencesPage() {
       setRunNotice({ scope, jobId: id,
         retryKey: consumed || acceptanceMessage ? undefined : idempotencyKey,
         message: consumed
-          ? "The original job request is already consumed. No additional execution was started."
+          ? "The original job request is already consumed. No additional execution was started"
           : acceptanceMessage ?? (idempotencyKey
             ? "Job execution outcome is unverified. Check the saved job status or retry the same request."
             : "A secure execution request identity could not be created. No execution request was sent.") });
@@ -656,7 +661,9 @@ export default function SequencesPage() {
                     <div className="mt-3 space-y-2">
                       <Label className="text-xs font-semibold">Last run record</Label>
                       <p className="text-xs text-muted-foreground">
-                        A completed runtime step is not an accepted deliverable. Only accepted steps passed their required machine checks.
+                        Runtime completion, schema verification and deliverable acceptance are separate outcomes.
+                        A completed runtime step is not an accepted deliverable, and a passed schema check does not
+                        verify external work.
                       </p>
                       {job.last_results.map((result, i) => (
                         <details key={i} className="rounded-md border p-2 text-xs">
@@ -672,9 +679,26 @@ export default function SequencesPage() {
                           </summary>
                           <div className="mt-2 space-y-1 break-words">
                             {result.status && <p>Runtime status · {result.status}</p>}
+                            {result.actual_provider || result.actual_model
+                              ? <p>Provider · {result.actual_provider || "not recorded"} · Model · {result.actual_model || "not recorded"}</p>
+                              : <p className="text-muted-foreground">Provider and model identities were not recorded for this step.</p>}
                             {result.response
-                              ? <p className="max-h-24 overflow-auto whitespace-pre-wrap">Answer returned · {result.response.length > 600 ? `${result.response.slice(0, 600)}…` : result.response}</p>
+                              ? <div className="space-y-1">
+                                <p className="font-medium">Answer returned</p>
+                                <pre className="max-h-72 overflow-auto whitespace-pre-wrap rounded bg-muted/30 p-2 text-xs">{result.response}</pre>
+                              </div>
                               : <p>No natural-language answer was returned for this step.</p>}
+                            {!!result.sources?.length && <div className="space-y-1">
+                              <p className="font-medium">Sources ({result.source_count ?? result.sources.length} recorded)</p>
+                              <ul className="space-y-1">
+                                {result.sources.map((source, index) => <li key={index} className="break-all">
+                                  {source.title || "Untitled source"}{source.url ? ` — ${source.url}` : ""}
+                                </li>)}
+                              </ul>
+                              {(result.source_count ?? result.sources.length) > result.sources.length &&
+                                <p className="text-muted-foreground">Showing the first {result.sources.length} of {result.source_count} recorded source references.</p>}
+                            </div>}
+                            {!!result.citation_count && <p>Citations recorded · {result.citation_count}</p>}
                             {!!result.input_bindings?.length && <>
                               <p className="font-medium">Input binding receipts</p>
                               <ul className="space-y-1">
@@ -760,7 +784,11 @@ export default function SequencesPage() {
         <DialogContent className="max-h-[90vh] w-[95vw] max-w-[95vw] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{verifiedJobs ? jobs.find(job => job.id === previewId)?.name || "Job workflow" : "Job workflow"}</DialogTitle>
-            <DialogDescription>Saved sequence. Select a step to inspect its recorded configuration.</DialogDescription>
+            <DialogDescription>
+              Saved sequence, opened read-only. Select a step to inspect its recorded configuration, including
+              input bindings. Editing an existing workflow is not supported here; create or import a new job to
+              change steps, bindings or their order.
+            </DialogDescription>
           </DialogHeader>
           {verifiedJobs && previewId && (() => {
             const job = jobs.find(item => item.id === previewId);
