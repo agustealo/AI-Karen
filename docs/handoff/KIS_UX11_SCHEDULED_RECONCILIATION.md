@@ -85,13 +85,54 @@ Confirmed defects (live, owned data):
   first live attempt exercised the pre-change code and was discarded, then the
   probe was re-run against the updated mount.
 
-## NOT_RUN (next slices)
+## Second slice — consumed-occurrence reconciliation and deliverable classification
 
-- Full recurring-research journey: recurring-intent draft creation/resume,
-  duplicate-occurrence prevention beyond the schedule definition, model
-  refusal/empty-report classification as non-success, deliverable validation
-  before success, pause/cancel recovery, and the browser acceptance for the
-  new last-outcome surface.
-- Observation (not a defect): the API process starts one cron worker loop per
-  process (6 `worker.started` lines after restarts); claims fence duplicate
-  work, but a single-scheduler authority is worth confirming separately.
+Additional confirmed defect: an attempt that claimed an occurrence, consumed its
+idempotency key and then died before finalizing left the request row pointing at
+a task that was neither live (expired claim) nor terminal. Every retry raised
+`TaskExecutionRequestConflict` and the outer recovery could not read a terminal
+receipt (claim not null), so the occurrence could never run again — exactly the
+`TaskExecutionRequestConflict: Execution request already consumed or conflicts`
+reason recorded on JOBSACC-SIMPLE.
+
+Fix (`automation_repository`): `_reconcile_consumed_scheduled_request`
+classifies a consumed occurrence request against the referenced task attempt:
+
+- previous attempt live -> `busy` (no duplicate execution);
+- previous attempt terminal and claim-free -> `recoverable` (outer recovery
+  returns the durable terminal receipt; unchanged behaviour);
+- previous attempt neither live nor terminal (crashed/expired) -> the request
+  row is **recycled** to the new execution under the claim-fencing guard;
+- foreign target -> `conflict` (unchanged).
+
+`_consume_execution_request` now tolerates the row it just recycled instead of
+re-raising a spurious conflict, and manual/manual-UUID paths keep their previous
+strict reject behaviour.
+
+Deliverable classification audit: refusals, empty reports and gated runtime
+results are already recorded as `Failed` with explicit reasons
+(`runtime_execution_failed`, `runtime_gate`) and a `machine_verification`
+receipt; `Success` remains reviewer-only. A regression test was added for the
+empty-answer and gated cases (no reviewable success).
+
+### Verification (second slice)
+
+- `tests/services/automation` + automation authority: 274 passed, including the
+  new empty/gated delivery classification tests.
+- Live (disposable fixture reproducing the exact stuck signature — task
+  `Running` with an expired claim, consumed request pointing at it, schedule
+  due): the worker recycled the request to a new execution
+  (`ecbb2dcc… -> 78d969af…`), the task completed as `ReviewRequired` with no
+  error, and the schedule advanced to 2026-12-25 13:00 with `last_error` NULL.
+  No `TaskExecutionRequestConflict` occurred; fixture cleaned afterwards.
+
+### Remaining KIS-UX-11 scope (NOT_RUN)
+
+- Recurring-intent draft creation/resume surfaces: resolve missing essential
+  scheduling information conversationally, resume an existing draft, and
+  restore interrupted setup across sessions/models (chat draft recovery exists
+  and is untouched; the scheduling-specific resume flow is not implemented).
+- Duplicate-*occurrence* prevention beyond the deterministic occurrence key and
+  the new recycling rule (e.g. operator-facing replay recovery).
+- Browser acceptance for the schedule last-outcome surface.
+

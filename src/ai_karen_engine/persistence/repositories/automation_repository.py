@@ -670,6 +670,85 @@ class SqlAutomationRepository:
                 else None,
             )
 
+    async def _reconcile_consumed_scheduled_request(
+        self,
+        session: AsyncSession,
+        *,
+        tenant_id: str,
+        created_by: str,
+        idempotency_key: uuid.UUID,
+        target_id: str,
+        replacement_execution_id: Optional[str],
+    ) -> tuple[str, Optional[str]]:
+        """Classify a consumed scheduled-occurrence request.
+
+        Returns (outcome, consumed_execution_id):
+        - 'clear': nothing consumed; the caller may consume the key.
+        - 'recycled': the previous attempt is neither live nor terminal and the
+          request row was moved to the replacement execution.
+        - 'recoverable': a terminal claim-less attempt exists; the caller should
+          raise a conflict carrying its execution id so the outer recovery path
+          can read the durable terminal receipt.
+        - 'busy': another attempt still owns the occurrence, or the row moved
+          underneath this caller.
+        - 'conflict': a foreign target owns the key.
+        """
+        consumed = (await session.execute(text("""
+            SELECT target_type, target_id, execution_id
+            FROM public.automation_execution_requests
+            WHERE tenant_id = CAST(:tenant_id AS uuid)
+              AND created_by = CAST(:created_by AS uuid)
+              AND idempotency_key = CAST(:idempotency_key AS uuid)
+        """), {
+            "tenant_id": tenant_id, "created_by": created_by,
+            "idempotency_key": str(idempotency_key),
+        })).mappings().one_or_none()
+        if consumed is None:
+            return "clear", None
+        consumed_execution_id = str(consumed["execution_id"])
+        if (str(consumed["target_type"]), str(consumed["target_id"])) != ("Task", target_id):
+            return "conflict", None
+
+        state = (await session.execute(text("""
+            SELECT status,
+                   (claim_token IS NOT NULL
+                    AND claim_expires_at > clock_timestamp()) AS live
+            FROM public.automation_tasks
+            WHERE tenant_id = CAST(:tenant_id AS uuid)
+              AND created_by = CAST(:created_by AS uuid)
+              AND task_id = :task_id
+              AND execution_id = CAST(:execution_id AS uuid)
+        """), {
+            "tenant_id": tenant_id, "created_by": created_by,
+            "task_id": target_id, "execution_id": consumed_execution_id,
+        })).mappings().one_or_none()
+        if state is not None:
+            if state["live"]:
+                return "busy", consumed_execution_id
+            if str(state["status"]) in {"ReviewRequired", "Success", "Rejected", "Failed"}:
+                return "recoverable", consumed_execution_id
+        if not replacement_execution_id:
+            return "busy", consumed_execution_id
+
+        moved = (await session.execute(text("""
+            UPDATE public.automation_execution_requests
+            SET execution_id = CAST(:replacement AS uuid),
+                accepted_at = clock_timestamp()
+            WHERE tenant_id = CAST(:tenant_id AS uuid)
+              AND created_by = CAST(:created_by AS uuid)
+              AND idempotency_key = CAST(:idempotency_key AS uuid)
+              AND execution_id = CAST(:execution_id AS uuid)
+            RETURNING execution_id
+        """), {
+            "tenant_id": tenant_id, "created_by": created_by,
+            "idempotency_key": str(idempotency_key),
+            "execution_id": consumed_execution_id,
+            "replacement": replacement_execution_id,
+        })).scalar_one_or_none()
+        if moved is None:
+            return "busy", consumed_execution_id
+        return "recycled", consumed_execution_id
+
     async def read_scheduled_terminal_status(
         self, session: AsyncSession, *, tenant_id: str, created_by: str,
         occurrence_key: uuid.UUID, target_type: str, target_id: str,
@@ -752,6 +831,19 @@ class SqlAutomationRepository:
             "target_id": target_id, "execution_id": execution_id,
         })
         if accepted.scalar_one_or_none() is None:
+            # Our own recycled consumption from this transaction is not a
+            # conflict; only a foreign or concurrent winner is.
+            existing = (await session.execute(text("""
+                SELECT execution_id FROM public.automation_execution_requests
+                WHERE tenant_id = CAST(:tenant_id AS uuid)
+                  AND created_by = CAST(:created_by AS uuid)
+                  AND idempotency_key = CAST(:idempotency_key AS uuid)
+            """), {
+                "tenant_id": tenant_id, "created_by": created_by,
+                "idempotency_key": str(idempotency_key),
+            })).scalar_one_or_none()
+            if existing is not None and str(existing) == str(execution_id):
+                return
             # A racing request may have won after the earlier lookup.
             # Raising rolls back the target claim and its start evidence.
             await self._reject_consumed_execution_request(
@@ -800,10 +892,21 @@ class SqlAutomationRepository:
             if authorize_source is not None:
                 await authorize_source(session)
             if idempotency_key is not None:
-                await self._reject_consumed_execution_request(
-                    session, tenant_id=tenant_id, created_by=created_by,
-                    idempotency_key=idempotency_key, target_type="Task", target_id=task_id,
-                )
+                if authorize_source is not None and idempotency_key.version == 5:
+                    outcome, consumed_execution_id = await self._reconcile_consumed_scheduled_request(
+                        session, tenant_id=tenant_id, created_by=created_by,
+                        idempotency_key=idempotency_key, target_id=task_id,
+                        replacement_execution_id=token,
+                    )
+                    if outcome in {"recoverable", "busy"}:
+                        raise TaskExecutionRequestConflict(execution_id=consumed_execution_id)
+                    if outcome == "conflict":
+                        raise TaskExecutionRequestConflict()
+                else:
+                    await self._reject_consumed_execution_request(
+                        session, tenant_id=tenant_id, created_by=created_by,
+                        idempotency_key=idempotency_key, target_type="Task", target_id=task_id,
+                    )
             result = await session.execute(
                 text(
                     """
@@ -845,10 +948,24 @@ class SqlAutomationRepository:
             row = result.mappings().one_or_none()
             if row is None:
                 if idempotency_key is not None:
-                    await self._reject_consumed_execution_request(
-                        session, tenant_id=tenant_id, created_by=created_by,
-                        idempotency_key=idempotency_key, target_type="Task", target_id=task_id,
-                    )
+                    if authorize_source is not None and idempotency_key.version == 5:
+                        # We already reconciled this occurrence above; a failed
+                        # claim here is a busy task or a concurrent winner, not
+                        # a fresh conflict. Never recycle the row again.
+                        outcome, consumed_execution_id = await self._reconcile_consumed_scheduled_request(
+                            session, tenant_id=tenant_id, created_by=created_by,
+                            idempotency_key=idempotency_key, target_id=task_id,
+                            replacement_execution_id=None,
+                        )
+                        if outcome in {"recoverable", "busy", "recycled"}:
+                            raise TaskExecutionRequestConflict(execution_id=consumed_execution_id)
+                        if outcome == "conflict":
+                            raise TaskExecutionRequestConflict()
+                    else:
+                        await self._reject_consumed_execution_request(
+                            session, tenant_id=tenant_id, created_by=created_by,
+                            idempotency_key=idempotency_key, target_type="Task", target_id=task_id,
+                        )
                 return None
             # A target-row lock may have delayed the CAS past the source lease.
             # Revalidate the already locked source before consuming the request.
