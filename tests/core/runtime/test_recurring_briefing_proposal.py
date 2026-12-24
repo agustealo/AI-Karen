@@ -138,3 +138,92 @@ async def test_briefing_rejects_unverified_schedule_fields(monkeypatch, suffix):
     )
     assert not result.success
     assert not result.payload.get("automation_created", False)
+
+
+@pytest.mark.asyncio
+async def test_briefing_selector_recovered_when_decision_omits_it(monkeypatch):
+    """Live parity: an Intelligence-backed decision may drop the selector.
+
+    The same bounded expression that the deterministic router parses must still
+    stage the governed proposal instead of falling back to a generic ask.
+    """
+    from ai_karen_engine.services.automation import definitions
+
+    async def eligible(*args, **kwargs):
+        return ["researcher"]
+
+    def forbidden():
+        raise AssertionError("A proposal must not persist an automation")
+
+    monkeypatch.setattr(DirectCapabilityExecutor, "_discover_eligible_agents", staticmethod(eligible))
+    monkeypatch.setattr(definitions, "get_automation_definition_service", forbidden)
+    user_id, tenant_id = str(uuid4()), str(uuid4())
+    context = ChatExecutionContext(
+        user_id=user_id, tenant_id=tenant_id, session_id="briefing-recovery",
+        request_id="briefing-recovery-request", correlation_id="briefing-recovery-correlation",
+        conversation_id="briefing-recovery-conversation",
+        authenticated_user=UserData(user_id=user_id, tenant_id=tenant_id),
+    )
+    request = ChatExecutionRequest(
+        messages=[{"role": "user", "content": "I want a daily update about the latest news in Jamaica"}],
+        context=context,
+    )
+    decision = await _briefing_decision(request)
+    decision.recurring_briefing = None
+
+    class Meter:
+        async def consume_tool_call(self):
+            return True
+
+    result = await DirectCapabilityExecutor().execute(
+        request=request, decision=decision,
+        plan=SimpleNamespace(allowed_capabilities=["automation.create"]), meter=Meter(),
+        resolved_context={"timezone": "America/New_York"},
+    )
+    assert result.success
+    assert result.payload["status"] == "awaiting_confirmation"
+    assert result.payload["automation_created"] is False
+    assert result.payload["automation_proposal"]["objective"] == "Update about the latest news in Jamaica"
+    assert result.payload["automation_proposal"]["timezone_id"] == "America/New_York"
+
+
+@pytest.mark.asyncio
+async def test_briefing_ask_requests_only_the_missing_schedule_detail(monkeypatch):
+    """A recognized purpose is never re-asked for; only the gaps are."""
+    from ai_karen_engine.services.automation import definitions
+
+    async def eligible(*args, **kwargs):
+        return ["researcher"]
+
+    def forbidden():
+        raise AssertionError("A proposal must not persist an automation")
+
+    monkeypatch.setattr(DirectCapabilityExecutor, "_discover_eligible_agents", staticmethod(eligible))
+    monkeypatch.setattr(definitions, "get_automation_definition_service", forbidden)
+    user_id, tenant_id = str(uuid4()), str(uuid4())
+    context = ChatExecutionContext(
+        user_id=user_id, tenant_id=tenant_id, session_id="briefing-ask",
+        request_id="briefing-ask-request", correlation_id="briefing-ask-correlation",
+        conversation_id="briefing-ask-conversation",
+        authenticated_user=UserData(user_id=user_id, tenant_id=tenant_id),
+    )
+    request = ChatExecutionRequest(
+        messages=[{"role": "user", "content": "I want a daily update about the latest news in Jamaica"}],
+        context=context,
+    )
+
+    class Meter:
+        async def consume_tool_call(self):
+            return True
+
+    result = await DirectCapabilityExecutor().execute(
+        request=request, decision=await _briefing_decision(request),
+        plan=SimpleNamespace(allowed_capabilities=["automation.create"]), meter=Meter(),
+        resolved_context=None,
+    )
+    assert not result.success
+    assert result.payload.get("automation_created") is not True
+    text = result.text.replace("\n", " ")
+    assert "its purpose" not in text
+    assert "daily wall-clock time" in text
+    assert "IANA timezone" in text
