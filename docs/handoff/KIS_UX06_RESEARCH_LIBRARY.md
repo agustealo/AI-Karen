@@ -55,6 +55,38 @@ where they cannot. Production hold unchanged.
 
 ## NOT_RUN
 
-- Frontend library UI (save/open/rename/delete from the workspace), browser
-  acceptance, export, collections/organization, cross-model continuation and
-  revision comparison remain for the KIS-UX-06 frontend slice.
+- Browser UI acceptance (save/open/rename/delete clicked in a real session):
+  blocked by repeated renderer/daemon crashes on the heavy dev dashboard page
+  (`no close frame received or sent`, `Runtime.evaluate` IPC timeouts) after the
+  plugin recompile; deferred to KIS-UX-10. The same requests were proven at the
+  transport layer through the same-origin BFF (below).
+- Export, collections/organization, cross-model continuation and revision
+  comparison remain for follow-up slices.
+
+## Frontend slice (same release)
+
+- Canonical UI (`extensions/plugins/intelligent-search/ui`, mirrored byte-identical
+  into `plugin_repo/intelligent-search` and `free_plugins/essential/intelligent-search/ui`):
+  - `lib/researchLibrary.ts`: pure helpers — bounded default titles, save payload
+    built from the last completed request (never the draft form), restore that
+    rebuilds the response from the snapshot plus investigation identity, marks
+    `restored_from_library`/`restored_revision`, keeps `degraded` honest and falls
+    back to `auto` for unknown modes.
+  - `services/IntelligentSearchApi.ts`: list/save/get/rename/delete methods on the
+    existing client (no second API layer, no competing search hook).
+  - `hooks/useIntelligentSearch.ts`: `restoreInvestigation` installs the saved
+    evidence as the visible workspace state (clears stale flags, cancels in-flight
+    requests).
+  - `components/ResearchLibrary.tsx`: search, empty/error/retry states, open,
+    inline rename (updated-at guarded), delete; `IntelligentSearchPage.tsx` adds
+    Library + Save-to-library affordances with a bounded save receipt.
+- Verification: 6 new vitest (restore/degraded/unknown-mode/empty-snapshot/title
+  bounds) + 55 existing intelligent-search contract tests + 9 UI source-authority
+  backend tests passed; `tsc --noEmit` reports zero errors in touched files (the
+  only 8 errors are pre-existing missing `@fullcalendar/*` in local node_modules,
+  untouched by this slice).
+- Live transport proof through the BFF (`http://127.0.0.1:8010/api/plugins/search/
+  investigations`, bearer-auth ephemeral user): create 201 → list 200 → get 200 →
+  rename 200 → revision 201 (current_revision 2) → delete 200. Test principal and
+  rows cleaned afterwards.
+

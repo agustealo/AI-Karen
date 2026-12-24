@@ -233,6 +233,34 @@ export interface IntelligentSearchState {
   isResultsStale?: boolean;
 }
 
+export interface SavedInvestigationSummary {
+  id: string;
+  title: string;
+  query: string;
+  mode: string;
+  current_revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SavedInvestigationEvidence {
+  revision: number;
+  query: string;
+  mode: string;
+  snapshot: Partial<IntelligentSearchResponse> & Record<string, unknown>;
+  snapshot_bytes: number;
+  source_count: number;
+  citation_count: number;
+  degraded: boolean;
+  provider: string;
+  model: string;
+  created_at: string;
+}
+
+export interface SavedInvestigation extends SavedInvestigationSummary {
+  evidence: SavedInvestigationEvidence;
+}
+
 // Aliases for backward compatibility if needed, but primary naming is now IntelligentSearch
 export type WebSearchResponse = IntelligentSearchResponse;
 export type WebSearchOptions = IntelligentSearchOptions;
