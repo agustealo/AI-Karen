@@ -9,6 +9,16 @@ import { Textarea } from "@/components/ui/textarea";
 
 export type JobCondition = { source_step: number; field: string; equals: boolean };
 
+export type JobStepInputSource = { step: number; field: string; path?: string };
+
+/** Typed value a step consumes from an earlier step's output (mirrors the saved backend contract). */
+export type JobStepInput = {
+  name: string;
+  type: string;
+  source: JobStepInputSource;
+  required?: boolean;
+};
+
 export type WorkflowTask = {
   id: string;
   name: string;
@@ -16,13 +26,20 @@ export type WorkflowTask = {
   primaryAgent?: string;
   when?: JobCondition | null;
   else_task_id?: string | null;
+  inputs?: JobStepInput[];
+};
+
+export type TaskSchemaProperty = {
+  type?: string;
+  properties?: Record<string, TaskSchemaProperty>;
+  items?: TaskSchemaProperty;
 };
 
 export type LibraryTask = WorkflowTask & {
   description?: string;
   acceptanceCriteria?: string;
   primaryAgentInstructions?: string;
-  verificationContract?: { schema?: { required?: string[]; properties?: Record<string, { type?: string }> } };
+  verificationContract?: { schema?: { required?: string[]; properties?: Record<string, TaskSchemaProperty> } };
 };
 
 function booleanFields(task?: LibraryTask) {
@@ -32,23 +49,137 @@ function booleanFields(task?: LibraryTask) {
     schema.properties?.[field]?.type === "boolean") : [];
 }
 
-// Advisory editor checks only. JobService resolves and authorizes both tasks again.
+const MAX_STRUCTURED_PATH_SEGMENTS = 3;
+const MAX_STRUCTURED_PATHS = 32;
+const INPUT_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]*$/;
+export const MAX_STEP_INPUTS = 8;
+// Mirror of the saved backend binding rules: builtin fields fix the value type.
+const BINDING_FIELD_TYPES: Record<string, string> = { answer: "string", sources: "array", citations: "array" };
+const SUPPORTED_INPUT_TYPES = new Set(["string", "number", "boolean", "object", "array"]);
+
+function normalizeSchemaType(valueType?: string) {
+  if (!valueType) return null;
+  return valueType === "integer" ? "number" : valueType;
+}
+
+/** Resolve a structured binding path against a task's verification contract, mirroring the saved backend walk. */
+export function contractTypeAt(task: LibraryTask | undefined, path: string): string | null {
+  let node: TaskSchemaProperty | undefined = task?.verificationContract?.schema;
+  for (const part of path.split(".")) {
+    if (!node || !part) return null;
+    node = /^\d+$/.test(part) ? node.items : node.properties?.[part];
+  }
+  return node ? normalizeSchemaType(node.type) : null;
+}
+
+/** Structured fields a source task contract declares, as selectable typed paths. */
+export function structuredContractPaths(task?: LibraryTask): { path: string; type: string }[] {
+  const schema = task?.verificationContract?.schema;
+  const found: { path: string; type: string }[] = [];
+  const walk = (node: TaskSchemaProperty | undefined, prefix: string, depth: number) => {
+    if (!node?.properties || found.length >= MAX_STRUCTURED_PATHS || depth > MAX_STRUCTURED_PATH_SEGMENTS) return;
+    for (const [key, property] of Object.entries(node.properties)) {
+      if (found.length >= MAX_STRUCTURED_PATHS) return;
+      const path = prefix ? `${prefix}.${key}` : key;
+      const type = normalizeSchemaType(property.type);
+      if (type && SUPPORTED_INPUT_TYPES.has(type)) found.push({ path, type });
+      if (property.properties) walk(property, path, depth + 1);
+      if (property.items?.properties) walk(property.items, `${path}.0`, depth + 1);
+      else if (property.items) {
+        const itemType = normalizeSchemaType(property.items.type);
+        if (itemType && SUPPORTED_INPUT_TYPES.has(itemType)) found.push({ path: `${path}.0`, type: itemType });
+      }
+    }
+  };
+  walk(schema, "", 1);
+  return found;
+}
+
+function fieldLabel(field: string, path?: string) {
+  if (field === "answer") return "Answer";
+  if (field === "sources") return "Sources";
+  if (field === "citations") return "Citations";
+  if (field === "structured") return `structured · ${path || "?"}`;
+  return field;
+}
+
+/** Advisory checks only. JobService resolves and authorizes every binding again at save time. */
+export function inputProblemsForStep(
+  step: WorkflowTask, index: number, steps: WorkflowTask[], byId: Map<string, LibraryTask>,
+): string[] {
+  const inputs = step.inputs ?? [];
+  const problems: string[] = [];
+  if (inputs.length > MAX_STEP_INPUTS) {
+    problems.push(`At most ${MAX_STEP_INPUTS} input bindings are kept per step.`);
+  }
+  const seen = new Set<string>();
+  inputs.forEach((input, position) => {
+    const label = `Input ${input.name || position + 1}`;
+    if (!input.name || input.name.length > 64 || !INPUT_NAME_PATTERN.test(input.name)) {
+      problems.push(`${label} needs a name of letters, digits and underscores starting with a letter.`);
+    }
+    if (seen.has(input.name)) problems.push(`${label} repeats the name ${input.name}.`);
+    seen.add(input.name);
+    const source = input.source;
+    if (!source || !Number.isInteger(source.step) || source.step < 0 || source.step >= index) {
+      problems.push(`${label} must bind from an earlier step.`);
+      return;
+    }
+    if (steps[source.step]?.when) {
+      problems.push(`${label} cannot bind from a conditional step; its output depends on the branch.`);
+    }
+    if (!(source.field in BINDING_FIELD_TYPES) && source.field !== "structured") {
+      problems.push(`${label} binds from an output the runtime does not produce.`);
+      return;
+    }
+    if (source.field === "structured") {
+      if (!source.path) {
+        problems.push(`${label} needs a structured field path.`);
+      } else {
+        const declared = contractTypeAt(byId.get(steps[source.step]?.id), source.path);
+        if (!declared) {
+          problems.push(`${label} path is not declared by the source task contract.`);
+        } else if (declared !== input.type) {
+          problems.push(`${label} type ${input.type} does not match the declared ${declared}.`);
+        }
+      }
+    } else if (BINDING_FIELD_TYPES[source.field] !== input.type) {
+      problems.push(`${label} of ${source.field} must be ${BINDING_FIELD_TYPES[source.field]}.`);
+    }
+    if (input.type && !SUPPORTED_INPUT_TYPES.has(input.type)) {
+      problems.push(`${label} has an unsupported type.`);
+    }
+  });
+  return problems;
+}
+
+// Advisory editor checks only. JobService resolves and authorizes both tasks and bindings again.
 export function workflowIssues(steps: WorkflowTask[], library: LibraryTask[], qualified: boolean) {
   const byId = new Map(library.map(task => [task.id, task]));
   const unavailable = (id: string) => !byId.has(id) || !!byId.get(id)?.acceptanceCriteria?.trim();
   return steps.map((step, index) => {
     if (unavailable(step.id)) return "Remove this step. Its task is missing or requires human review.";
     const condition = step.when;
-    if (!condition) return null;
-    if (!qualified) return "Conditional execution is unavailable. Remove the condition or retry later.";
-    const source = steps[condition.source_step];
-    if (!source || condition.source_step >= index || source.when ||
-        !booleanFields(byId.get(source.id)).includes(condition.field)) {
-      return "Choose an earlier step with a required boolean output.";
+    if (condition) {
+      if (!qualified) return "Conditional execution is unavailable. Remove the condition or retry later.";
+      const source = steps[condition.source_step];
+      if (!source || condition.source_step >= index || source.when ||
+          !booleanFields(byId.get(source.id)).includes(condition.field)) {
+        return "Choose an earlier step with a required boolean output.";
+      }
+      if (!step.else_task_id || unavailable(step.else_task_id)) return "Choose an available task for the other outcome.";
     }
-    if (!step.else_task_id || unavailable(step.else_task_id)) return "Choose an available task for the other outcome.";
+    const inputProblems = inputProblemsForStep(step, index, steps, byId);
+    if (inputProblems.length) return inputProblems.join(" ");
     return null;
   });
+}
+
+function remapStepInputs(
+  inputs: JobStepInput[] | undefined, mapStep: (step: number) => number,
+): JobStepInput[] | undefined {
+  if (!inputs?.length) return inputs;
+  return inputs.map(input => ({ ...input, source: { ...input.source, step: mapStep(input.source.step) } }));
 }
 
 type Props = {
@@ -62,11 +193,14 @@ type Props = {
   conditionsEnabled?: boolean;
 };
 
-/** The canvas represents the JobService's ordered task references only. */
+/** The canvas represents the JobService's ordered task references and their typed input bindings. */
 export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRetry, readOnly = false, startLabel = "Manual start", conditionsEnabled = false }: Props) {
   const [selected, setSelected] = React.useState<number | null>(null);
   const [query, setQuery] = React.useState("");
   const [zoom, setZoom] = React.useState(1);
+  const [addingInput, setAddingInput] = React.useState(false);
+  const emptyDraft = { step: "", field: "", path: "", name: "", required: true };
+  const [inputDraft, setInputDraft] = React.useState(emptyDraft);
   const viewport = React.useRef<HTMLDivElement>(null);
   const stage = React.useRef<HTMLDivElement>(null);
   const active = selected === null ? undefined : tasks[selected];
@@ -74,19 +208,50 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
     [task.name, task.description, task.primaryAgent].some(value =>
       value?.toLowerCase().includes(query.trim().toLowerCase())));
 
+  React.useEffect(() => {
+    setAddingInput(false);
+    setInputDraft(emptyDraft);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected]);
+
   const byId = new Map(library.map(task => [task.id, task]));
   const definition = active && byId.get(active.id);
   const alternate = active?.else_task_id ? byId.get(active.else_task_id) : undefined;
   const issues = !readOnly && libraryState === "ready" ? workflowIssues(tasks, library, conditionsEnabled) : [];
   const sources = selected === null ? [] : tasks.flatMap((task, index) =>
     index < selected && !task.when && booleanFields(byId.get(task.id)).length ? [{ task, index, fields: booleanFields(byId.get(task.id)) }] : []);
-  const referenced = (index: number) => tasks.some(task => task.when?.source_step === index);
+  // Binding sources accept any earlier unconditional step: answer, sources,
+  // citations and contract-declared structured fields all flow to later steps.
+  const bindSources = selected === null ? [] : tasks.flatMap((task, index) =>
+    index < selected && !task.when ? [{ task, index }] : []);
+  const draftSourceIndex = inputDraft.step === "" ? -1 : Number(inputDraft.step);
+  const draftSourceTask = bindSources.find(item => item.index === draftSourceIndex)?.task;
+  const draftSourceDefinition = draftSourceTask ? byId.get(draftSourceTask.id) : undefined;
+  const draftStructuredPaths = draftSourceDefinition ? structuredContractPaths(draftSourceDefinition) : [];
+  const draftType = !inputDraft.field ? null
+    : inputDraft.field === "structured"
+      ? contractTypeAt(draftSourceDefinition, inputDraft.path)
+      : BINDING_FIELD_TYPES[inputDraft.field] ?? null;
+  const draftUsableType = !!draftType && SUPPORTED_INPUT_TYPES.has(draftType);
+  const draftNameValid = INPUT_NAME_PATTERN.test(inputDraft.name) && inputDraft.name.length <= 64 &&
+    !(active?.inputs ?? []).some(input => input.name === inputDraft.name);
+  const draftValid = inputDraft.step !== "" && !!inputDraft.field && draftUsableType &&
+    (inputDraft.field !== "structured" || (!!inputDraft.path && !!contractTypeAt(draftSourceDefinition, inputDraft.path))) &&
+    draftNameValid;
+  const referenced = (index: number) => tasks.some(task =>
+    task.when?.source_step === index || task.inputs?.some(input => input.source.step === index));
   const reorder = (order: number[]) => {
-    const next = order.map(oldIndex => {
-      const task = tasks[oldIndex];
-      return task.when ? { ...task, when: { ...task.when, source_step: order.indexOf(task.when.source_step) } } : task;
-    });
-    if (next.some((task, index) => task.when && (task.when.source_step < 0 || task.when.source_step >= index))) return false;
+    const next = order.map(oldIndex => ({
+      ...tasks[oldIndex],
+      when: tasks[oldIndex].when
+        ? { ...tasks[oldIndex].when!, source_step: order.indexOf(tasks[oldIndex].when!.source_step) }
+        : tasks[oldIndex].when,
+      inputs: remapStepInputs(tasks[oldIndex].inputs, step => order.indexOf(step)),
+    }));
+    const broken = next.some((task, index) =>
+      (task.when && (task.when.source_step < 0 || task.when.source_step >= index)) ||
+      task.inputs?.some(input => input.source.step < 0 || input.source.step >= index));
+    if (broken) return false;
     onChange(next);
     return true;
   };
@@ -116,12 +281,20 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
   const duplicate = () => {
     if (selected === null || !tasks[selected]) return;
     const next = [...tasks];
-    next.splice(selected + 1, 0, { ...tasks[selected] });
+    next.splice(selected + 1, 0, {
+      ...tasks[selected],
+      inputs: remapStepInputs(tasks[selected].inputs, step => step > selected ? step + 1 : step),
+    });
     for (let index = selected + 2; index < next.length; index++) {
-      const condition = next[index].when;
-      if (condition && condition.source_step > selected) {
-        next[index] = { ...next[index], when: { ...condition, source_step: condition.source_step + 1 } };
-      }
+      const task = next[index];
+      const condition = task.when;
+      next[index] = {
+        ...task,
+        when: condition && condition.source_step > selected
+          ? { ...condition, source_step: condition.source_step + 1 }
+          : condition,
+        inputs: remapStepInputs(task.inputs, step => step > selected ? step + 1 : step),
+      };
     }
     onChange(next);
     setSelected(selected + 1);
@@ -129,6 +302,30 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
   const updateCondition = (when: JobCondition | null) => {
     if (selected !== null) onChange(tasks.map((task, index) => index === selected ? { ...task, when, else_task_id: when ? task.else_task_id : null } : task));
   };
+  const removeInput = (name: string) => {
+    if (selected === null) return;
+    onChange(tasks.map((task, index) => index === selected
+      ? { ...task, inputs: (task.inputs ?? []).filter(input => input.name !== name) }
+      : task));
+  };
+  const saveInput = () => {
+    if (selected === null || !draftValid || !draftType) return;
+    const input: JobStepInput = {
+      name: inputDraft.name,
+      type: draftType,
+      required: inputDraft.required,
+      source: inputDraft.field === "structured"
+        ? { step: draftSourceIndex, field: "structured", path: inputDraft.path }
+        : { step: draftSourceIndex, field: inputDraft.field },
+    };
+    onChange(tasks.map((task, index) => index === selected
+      ? { ...task, inputs: [...(task.inputs ?? []), input] }
+      : task));
+    setAddingInput(false);
+    setInputDraft(emptyDraft);
+  };
+  const activeProblems = !readOnly && active && selected !== null
+    ? inputProblemsForStep(active, selected, tasks, byId) : [];
   const connector = <span aria-hidden="true" className="flex w-8 shrink-0 items-center text-muted-foreground"><span className="h-px flex-1 bg-current" /><ArrowRight className="-ml-1 h-3 w-3" /></span>;
 
   return (
@@ -136,7 +333,7 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
       <div className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3">
         <div>
           <h3 className="font-semibold">Workflow canvas</h3>
-          <p className="text-xs text-muted-foreground">{tasks.length ? `${tasks.length} steps · ${tasks.filter(step => step.when).length} conditions` : "Choose the first task to run."}</p>
+          <p className="text-xs text-muted-foreground">{tasks.length ? `${tasks.length} steps · ${tasks.filter(step => step.when).length} conditions · ${tasks.reduce((count, step) => count + (step.inputs?.length ?? 0), 0)} input bindings` : "Choose the first task to run."}</p>
         </div>
         <div className="flex items-center gap-1" aria-label="Canvas view controls">
           <Button type="button" variant="ghost" size="icon" aria-label="Zoom out" disabled={zoom <= 0.5} onClick={() => setZoom(z => Math.max(0.5, z - 0.1))}><Minus className="h-4 w-4" /></Button>
@@ -185,6 +382,7 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
                 <span className="mb-2 flex items-center gap-2 text-xs font-medium text-muted-foreground"><Layers className="h-4 w-4 text-primary" /> Step {index + 1}</span>
                 <span className="block break-words text-sm font-semibold">{task.name}</span>
                 {task.when && <span className="mt-2 block break-words border-t pt-2 text-xs">If step {task.when.source_step + 1} · {task.when.field} = {String(task.when.equals)}<span className="mt-1 block text-muted-foreground">Otherwise · {task.else_task_id ? byId.get(task.else_task_id)?.name || "Unavailable task" : "Choose a task"}</span></span>}
+                {!!task.inputs?.length && <span className="mt-2 block break-words border-t pt-2 text-xs">Uses {task.inputs.length} input{task.inputs.length === 1 ? "" : "s"} · {task.inputs.map(input => input.name).join(", ")}</span>}
                 <span className="mt-2 flex items-center gap-1 break-words text-xs text-muted-foreground"><Bot className="h-3 w-3 shrink-0" /> {task.primaryAgent || "Task default agent"}</span>
               </button>
             </React.Fragment>)}
@@ -213,6 +411,78 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
               onClick={() => onChange(tasks.map((step, index) => index === selected ? { ...step, instructions: undefined } : step))}>
               Use task defaults
             </Button>}
+            <div className="space-y-2">
+              <Label>Step inputs</Label>
+              {!!active.inputs?.length ? <ul className="space-y-2">
+                {active.inputs.map(input => <li key={input.name} className="break-words rounded-lg border bg-muted/30 p-2 text-xs">
+                  <span className="font-medium">{input.name}</span>
+                  <span className="text-muted-foreground"> · {input.type} · {input.required === false ? "optional" : "required"}</span>
+                  <span className="mt-1 block text-muted-foreground">← Step {input.source.step + 1} · {fieldLabel(input.source.field, input.source.path)}</span>
+                  {!readOnly && <Button type="button" variant="ghost" size="sm" className="mt-1 h-7 px-2" aria-label={`Remove input ${input.name}`} onClick={() => removeInput(input.name)}>
+                    <Trash2 className="mr-1 h-3 w-3" /> Remove input
+                  </Button>}
+                </li>)}
+              </ul> : <p className="text-xs text-muted-foreground">{readOnly
+                ? "No values are bound from earlier steps."
+                : "Bind an earlier step's output to pass data into this step."}</p>}
+              {activeProblems.length > 0 && <p role="alert" className="break-words text-xs font-medium text-destructive">{activeProblems.join(" ")}</p>}
+              {!readOnly && !addingInput && (active.inputs?.length ?? 0) < MAX_STEP_INPUTS &&
+                <Button type="button" variant="outline" size="sm" disabled={!bindSources.length}
+                  onClick={() => setAddingInput(true)}><Plus className="mr-1 h-3 w-3" /> Add input</Button>}
+              {!readOnly && !addingInput && (active.inputs?.length ?? 0) >= MAX_STEP_INPUTS &&
+                <p className="text-xs text-muted-foreground">This step already binds the maximum of {MAX_STEP_INPUTS} inputs.</p>}
+              {!readOnly && addingInput && <div className="space-y-2 rounded-lg border p-2">
+                <div className="space-y-1">
+                  <Label htmlFor="input-source-step">Bind from step</Label>
+                  <select id="input-source-step" className="w-full rounded-md border bg-background p-2 text-sm" value={inputDraft.step}
+                    onChange={e => setInputDraft({ ...emptyDraft, step: e.target.value, required: inputDraft.required, name: inputDraft.name })}>
+                    <option value="">Choose an earlier step</option>
+                    {bindSources.map(source => <option key={source.index} value={source.index}>Step {source.index + 1}: {source.task.name}</option>)}
+                  </select>
+                </div>
+                {inputDraft.step !== "" && <div className="space-y-1">
+                  <Label htmlFor="input-field">Step output</Label>
+                  <select id="input-field" className="w-full rounded-md border bg-background p-2 text-sm"
+                    value={inputDraft.field === "structured" ? `structured:${inputDraft.path}` : inputDraft.field}
+                    onChange={e => {
+                      const value = e.target.value;
+                      if (value.startsWith("structured:")) {
+                        setInputDraft({ ...inputDraft, field: "structured", path: value.slice("structured:".length) });
+                      } else {
+                        setInputDraft({ ...inputDraft, field: value, path: "" });
+                      }
+                    }}>
+                    <option value="">Choose an output</option>
+                    <option value="answer">Answer (text)</option>
+                    <option value="sources">Sources (list)</option>
+                    <option value="citations">Citations (list)</option>
+                    {!!draftStructuredPaths.length && <optgroup label="Structured fields">
+                      {draftStructuredPaths.map(item => <option key={item.path} value={`structured:${item.path}`}>{item.path} ({item.type})</option>)}
+                    </optgroup>}
+                  </select>
+                </div>}
+                {inputDraft.field !== "" && draftType && draftUsableType && <p className="text-xs text-muted-foreground">Value type · {draftType}</p>}
+                <div className="space-y-1">
+                  <Label htmlFor="input-name">Input name</Label>
+                  <Input id="input-name" maxLength={64} placeholder="e.g. evidence" value={inputDraft.name}
+                    aria-invalid={!inputDraft.name || draftNameValid ? undefined : true}
+                    onChange={e => setInputDraft({ ...inputDraft, name: e.target.value })} />
+                  <p className="text-xs text-muted-foreground">Letters, digits and underscores; starts with a letter.</p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input id="input-required" type="checkbox" checked={inputDraft.required}
+                    onChange={e => setInputDraft({ ...inputDraft, required: e.target.checked })} />
+                  <Label htmlFor="input-required" className="text-xs font-normal">Required — stop the job if this value is missing</Label>
+                </div>
+                {inputDraft.field !== "" && !draftUsableType && <p role="alert" className="text-xs font-medium text-destructive">Choose a declared structured field with a supported type.</p>}
+                {inputDraft.name !== "" && !draftNameValid && <p role="alert" className="text-xs font-medium text-destructive">This name is taken or invalid.</p>}
+                <div className="flex gap-1">
+                  <Button type="button" variant="outline" size="sm" disabled={!draftValid} onClick={saveInput}>Save input</Button>
+                  <Button type="button" variant="ghost" size="sm" onClick={() => { setAddingInput(false); setInputDraft(emptyDraft); }}>Cancel</Button>
+                </div>
+                {inputDraft.step !== "" && <p className="text-xs text-muted-foreground">The bound value flows into this step when the job runs; raw values are not stored.</p>}
+              </div>}
+            </div>
             {active.when && <div className="space-y-1 break-words rounded-lg border-l-2 border-primary bg-muted/40 p-3 text-xs">
               <p>When step {active.when.source_step + 1} returns <strong>{active.when.field} = {String(active.when.equals)}</strong>, run {active.name}.</p>
               <p>Otherwise run {alternate?.name || (active.else_task_id ? "the alternate task (details unavailable)" : "a task you choose below")}.</p>
@@ -254,7 +524,7 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
                 </select>
               </>}
               <p className="text-xs text-muted-foreground">{referenced(selected)
-                ? "A later condition depends on this step. Change that condition before removing or making this step conditional."
+                ? "A later step depends on this step through a condition or an input binding. Remove that dependency before changing this step."
                 : "Choose an earlier unconditional task with a required boolean output to branch."}</p>
             </div>}
             {!readOnly && !conditionsEnabled && <p className="text-xs text-muted-foreground">
@@ -266,7 +536,7 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
               <Button type="button" variant="outline" size="sm" onClick={duplicate}><CopyPlus className="mr-1 h-3 w-3" /> Duplicate</Button>
               <Button type="button" variant="ghost" size="sm" disabled={referenced(selected)} onClick={remove}><Trash2 className="mr-1 h-3 w-3" /> Remove</Button>
             </div>}
-          </> : <p className="text-sm text-muted-foreground">Select a step to inspect its instructions and position.</p>}
+          </> : <p className="text-sm text-muted-foreground">Select a step to inspect its instructions, inputs and position.</p>}
         </aside>
       </div>
     </section>
