@@ -9,6 +9,21 @@ import {
   weatherDetailRows,
   CapabilitySourceRow,
 } from '../services/capabilityPresentation';
+import {
+  buildExtractionCsv,
+  buildSourcesCsv,
+  exportFileName,
+} from '../services/researchLenses';
+
+function downloadCsv(fileName: string, csv: string) {
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = fileName;
+  anchor.click();
+  URL.revokeObjectURL(url);
+}
 
 interface CapabilityPresentationProps {
   response: IntelligentSearchResponse;
@@ -69,6 +84,13 @@ export function CapabilityPresentation({ response, onSelectSource }: CapabilityP
         <div className="flex items-center gap-2">
           <Table2 className="h-4 w-4 text-primary" aria-hidden="true" />
           <h3 className="text-lg font-semibold">Extracted fields</h3>
+          {buildExtractionCsv(response) && (
+            <button type="button" aria-label="Export extracted fields as CSV"
+              onClick={() => downloadCsv(exportFileName('fields', response.mode), buildExtractionCsv(response) as string)}
+              className="ml-auto inline-flex min-h-9 items-center rounded-lg border border-border/70 px-3 py-1 text-sm hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+              Export CSV
+            </button>
+          )}
         </div>
         <p className="text-xs text-muted-foreground">
           Deterministic extraction results. Missing values are shown as “Not found”; the backend never invents a field value.
@@ -126,6 +148,13 @@ export function CapabilityPresentation({ response, onSelectSource }: CapabilityP
       <div className="flex items-center gap-2">
         {presentation.icon}
         <h3 className="text-lg font-semibold">{presentation.heading}</h3>
+        {buildSourcesCsv(response) && (
+          <button type="button" aria-label="Export retrieved sources as CSV"
+            onClick={() => downloadCsv(exportFileName('sources', response.mode), buildSourcesCsv(response) as string)}
+            className="ml-auto inline-flex min-h-9 items-center rounded-lg border border-border/70 px-3 py-1 text-sm hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+            Export CSV
+          </button>
+        )}
       </div>
       {presentation.note && <p className="text-xs text-muted-foreground">{presentation.note}</p>}
       <SourceRowList rows={rows} onSelectSource={onSelectSource} />
