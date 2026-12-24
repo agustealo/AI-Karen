@@ -7,6 +7,9 @@ import { EvidenceGraphPanel } from './EvidenceGraphPanel';
 import { ResultsPanel, SourcesPanel, ExtractedDataPanel, InsightsPanel, DiagnosticsPanel } from './Panels';
 import { CapabilityPresentation, WeatherObservationDetails } from './CapabilityPresentation';
 import { ResearchFollowUp } from './ResearchFollowUp';
+import { TimelinePanel } from './TimelinePanel';
+import { ActivityPanel } from './ActivityPanel';
+import { hasEvidenceTimeline, buildObservedActivity } from '../services/researchLenses';
 
 interface ResultsWorkspaceProps {
   state: IntelligentSearchState;
@@ -33,10 +36,20 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
     setSelectedSourceUrl(null);
   }, [response?.query, response?.mode]);
   const validTabs = React.useMemo(
-    () => response?.evidenceGraph && !modeConfig.resultTabs.includes('graph')
-      ? [modeConfig.resultTabs[0], 'graph', ...modeConfig.resultTabs.slice(1)]
-      : modeConfig.resultTabs,
-    [modeConfig.resultTabs, response?.evidenceGraph],
+    () => {
+      const base = response?.evidenceGraph && !modeConfig.resultTabs.includes('graph')
+        ? [modeConfig.resultTabs[0], 'graph', ...modeConfig.resultTabs.slice(1)]
+        : modeConfig.resultTabs;
+      let tabs = [...base];
+      if (hasEvidenceTimeline(response) && !tabs.includes('timeline')) {
+        tabs = [tabs[0], 'timeline', ...tabs.slice(1)];
+      }
+      if (buildObservedActivity(response) && !tabs.includes('activity')) {
+        tabs = [...tabs, 'activity'];
+      }
+      return tabs;
+    },
+    [modeConfig.resultTabs, response],
   );
   const defaultTab = response?.mode === 'structured_extract' && response.extractedData &&
     Object.keys(response.extractedData).length > 0 ? 'extractedData' : 'results';
@@ -116,6 +129,10 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
         return <SourcesPanel response={response} selectedSourceUrl={selectedSourceUrl} onSelectSource={selectSource} />;
       case 'graph':
         return <EvidenceGraphPanel graph={response.evidenceGraph} />;
+      case 'timeline':
+        return <TimelinePanel response={response} onSelectSource={selectSource} />;
+      case 'activity':
+        return <ActivityPanel response={response} />;
       case 'extractedData':
         return <ExtractedDataPanel response={response} />;
       case 'insights':
