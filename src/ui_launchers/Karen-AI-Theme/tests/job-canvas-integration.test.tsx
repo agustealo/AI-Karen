@@ -126,7 +126,7 @@ it("saves typed input bindings with the job definition", async () => {
   })));
 });
 
-it("shows the last run record with binding receipts and honest outcomes", async () => {
+it("shows the last run record with provenance, full deliverables and honest outcomes", async () => {
   api.get.mockImplementation((path: string) => Promise.resolve(
     path === "/api/tasks/"
       ? [{ id: "research", name: "Research" }]
@@ -138,7 +138,13 @@ it("shows the last run record with binding receipts and honest outcomes", async 
           last_results: [{
             step: "Research", task_definition_id: "research", success: true, accepted: true,
             status: "degraded", degraded: true, degradation_reason: "provider_fallback",
-            response: "Usable answer from fallback engine",
+            response: "Fallback briefing. " + "Detail line. ".repeat(60),
+            actual_provider: "karen-local-engine", actual_model: "local-7b",
+            source_count: 2, citation_count: 3,
+            sources: [
+              { title: "Briefing notes", url: "https://example.com/notes" },
+              { title: "Archived report", url: "https://example.com/report" },
+            ],
             machine_verification: { status: "not_configured", independently_verified: false },
             input_bindings: [],
           }, {
@@ -155,12 +161,24 @@ it("shows the last run record with binding receipts and honest outcomes", async 
   const card = await screen.findByText("Saved job");
   expect(card).toBeTruthy();
   expect(screen.getByText("Last run record")).toBeTruthy();
+  expect(screen.getByText(/Runtime completion, schema verification and deliverable acceptance are separate outcomes/)).toBeTruthy();
   expect(screen.getByText(/A completed runtime step is not an accepted deliverable/)).toBeTruthy();
-  expect(screen.getByText(/Step 1: Research — accepted · degraded fallback \(provider_fallback\)/)).toBeTruthy();
+  // The answer is shown in full — no 600-character truncation of the deliverable.
+  const fullAnswer = ("Fallback briefing. " + "Detail line. ".repeat(60)).trimEnd();
+  const researchStep = screen.getByText(/Step 1: Research — accepted · degraded fallback \(provider_fallback\)/);
+  expect(researchStep).toBeTruthy();
+  fireEvent.click(researchStep);
+  expect(screen.getByText("Provider · karen-local-engine · Model · local-7b")).toBeTruthy();
+  expect(screen.getByText(fullAnswer)).toBeTruthy();
+  expect(screen.getByText("Sources (2 recorded)")).toBeTruthy();
+  expect(screen.getByText("Briefing notes — https://example.com/notes")).toBeTruthy();
+  expect(screen.getByText("Citations recorded · 3")).toBeTruthy();
   const writeStep = screen.getByText(/Step 2: Write — unsuccessful · machine verification failed/);
   expect(writeStep).toBeTruthy();
   fireEvent.click(writeStep);
   expect(screen.getByText("No natural-language answer was returned for this step.")).toBeTruthy();
+  // Steps without recorded provenance say so instead of inventing identities.
+  expect(screen.getByText("Provider and model identities were not recorded for this step.")).toBeTruthy();
   expect(screen.getByText(/topic \(string\) ← step 1 · answer · 4210 bytes · sha256 aaaaaaaaaaaa/)).toBeTruthy();
   expect(screen.getByText("Verification · schema mismatch")).toBeTruthy();
 });
