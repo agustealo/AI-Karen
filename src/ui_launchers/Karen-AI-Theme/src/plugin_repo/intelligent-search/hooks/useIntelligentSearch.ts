@@ -1,8 +1,9 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
-import { SearchModeId, IntelligentSearchOptions, IntelligentSearchState } from '../types';
+import { SearchModeId, IntelligentSearchOptions, IntelligentSearchState, SavedInvestigation } from '../types';
 import { useSearchPayload } from './useSearchPayload';
 import { IntelligentSearchApi } from '../services/IntelligentSearchApi';
 import { MODE_CONFIG } from '../configs/modeConfig';
+import { restoreInvestigationState } from '../services/researchLibrary';
 
 export function useIntelligentSearch() {
   const [state, setState] = useState<IntelligentSearchState>({
@@ -115,6 +116,22 @@ export function useIntelligentSearch() {
     }));
   }, [invalidatePending]);
 
+  const restoreInvestigation = useCallback((saved: SavedInvestigation) => {
+    invalidatePending();
+    const restored = restoreInvestigationState(saved);
+    setState((prev: IntelligentSearchState) => ({
+      ...prev,
+      mode: restored.mode,
+      query: restored.query,
+      options: {},
+      isLoading: false,
+      error: null,
+      response: restored.response,
+      completedSearch: restored.completedSearch,
+      isResultsStale: false,
+    }));
+  }, [invalidatePending]);
+
   const observedMode = state.response?.mode;
   const resultMode = typeof observedMode === 'string' &&
     Object.prototype.hasOwnProperty.call(MODE_CONFIG, observedMode)
@@ -133,5 +150,6 @@ export function useIntelligentSearch() {
     executeSearch,
     cancelSearch,
     resetSearch,
+    restoreInvestigation,
   };
 }

@@ -1,4 +1,4 @@
-import { PluginExecutionEnvelope, IntelligentSearchResponse, SearchEvidenceGraph, SearchResultItem, SearchDiagnostics, CrawlDiagnostics } from '../types';
+import { PluginExecutionEnvelope, IntelligentSearchResponse, SearchEvidenceGraph, SearchResultItem, SearchDiagnostics, CrawlDiagnostics, SavedInvestigation, SavedInvestigationSummary } from '../types';
 import { apiClient } from '@/lib/api';
 
 function isSearchResponse(value: unknown): value is IntelligentSearchResponse {
@@ -348,5 +348,59 @@ export const IntelligentSearchApi = {
     }
 
     return normalizeSearchResponse(response);
+  },
+  listInvestigations: async (search?: string): Promise<SavedInvestigationSummary[]> => {
+    const term = (search || '').trim();
+    const suffix = term ? `?search=${encodeURIComponent(term)}&limit=30` : '?limit=30';
+    const result = await apiClient.get<{ investigations?: SavedInvestigationSummary[] }>(
+      `/api/plugins/search/investigations${suffix}`
+    );
+    if (!result || !Array.isArray(result.investigations)) {
+      throw new Error('The research library returned an invalid list.');
+    }
+    return result.investigations.filter(
+      (item: SavedInvestigationSummary | undefined): item is SavedInvestigationSummary =>
+        Boolean(item) && typeof item?.id === 'string' && typeof item?.title === 'string',
+    );
+  },
+  saveInvestigation: async (input: {
+    title: string; query: string; mode: string; response: IntelligentSearchResponse;
+  }): Promise<SavedInvestigationSummary> => {
+    const result = await apiClient.post<{ investigation?: SavedInvestigationSummary }>(
+      '/api/plugins/search/investigations',
+      input,
+    );
+    if (!result?.investigation?.id) {
+      throw new Error('The investigation was not saved.');
+    }
+    return result.investigation;
+  },
+  getInvestigation: async (investigationId: string): Promise<SavedInvestigation> => {
+    const result = await apiClient.get<{ investigation?: SavedInvestigation }>(
+      `/api/plugins/search/investigations/${encodeURIComponent(investigationId)}`
+    );
+    const investigation = result?.investigation;
+    if (!investigation?.id || !investigation.evidence || typeof investigation.evidence.snapshot !== 'object') {
+      throw new Error('The saved investigation could not be restored.');
+    }
+    return investigation;
+  },
+  renameInvestigation: async (
+    investigationId: string, title: string, expectedUpdatedAt: string,
+  ): Promise<SavedInvestigationSummary> => {
+    const result = await apiClient.patch<{ investigation?: SavedInvestigationSummary }>(
+      `/api/plugins/search/investigations/${encodeURIComponent(investigationId)}`,
+      { title, expected_updated_at: expectedUpdatedAt },
+    );
+    if (!result?.investigation?.id) {
+      throw new Error('The investigation was not renamed.');
+    }
+    return result.investigation;
+  },
+  deleteInvestigation: async (investigationId: string): Promise<boolean> => {
+    const result = await apiClient.delete<{ deleted?: boolean }>(
+      `/api/plugins/search/investigations/${encodeURIComponent(investigationId)}`
+    );
+    return result?.deleted === true;
   },
 };
