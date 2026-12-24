@@ -481,7 +481,13 @@ def project_owned_history(
         if not isinstance(metadata, Mapping):
             raise UnreplayableHistory("invalid_message_metadata")
         attestation = attestations.get(identifier)
-        if _carries_rich_metadata(metadata) and attestation is None:
+        observed = (observed_activity or {}).get(identifier)
+        if attestation is None and (
+            _carries_rich_metadata(metadata)
+            or observed is not None
+            or "verified_citation_receipt_v1" in metadata
+            or metadata.get("presentation_replay_incomplete") is True
+        ):
             # Restoration is not coupled to execution attestation. A saved
             # message whose completed-run receipt is missing still restores as
             # canonical text; every execution artifact, receipt, action and
@@ -693,6 +699,10 @@ def project_owned_history(
             # Metadata labels alone are NOT attestation. Only exact message
             # identities committed with a completed ledger run qualify.
             attestation = attestations.get(identifier)
+            if attestation is None:
+                omitted_unattested_message_count += 1
+                messages.append({"id": identifier, "role": role, "content": content})
+                continue
             if (
                 role != "assistant"
                 or str(metadata.get("source")) != "chat_runtime"
