@@ -7,6 +7,7 @@ here.
 
 from __future__ import annotations
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import json
@@ -424,12 +425,33 @@ class AutomationDefinitionService:
         }
         if not record["taskName"]:
             raise AutomationDefinitionError("taskName is required")
-        return await self._repository.create_cron(
-            tenant_id=str(user.tenant_id),
+        # Equivalent ACTIVE schedules are duplicates: refuse to register a
+        # second one. Disabled copies remain allowed. The partial unique index
+        # backs this check against a concurrent race.
+        existing = await self._repository.find_equivalent_cron(
+            str(user.tenant_id),
             created_by=str(user.user_id),
-            record=record,
-            next_run_at=next_run_at,
+            job_type=job_type,
+            target_id=target_id,
+            action=action,
+            schedule=schedule,
+            timezone_id=zone.key,
         )
+        if existing:
+            raise AutomationDefinitionError(
+                "An equivalent active schedule already exists"
+            )
+        try:
+            return await self._repository.create_cron(
+                tenant_id=str(user.tenant_id),
+                created_by=str(user.user_id),
+                record=record,
+                next_run_at=next_run_at,
+            )
+        except IntegrityError as exc:
+            raise AutomationDefinitionError(
+                "An equivalent active schedule already exists"
+            ) from exc
 
     async def list_cron(self, *, user: UserData) -> List[Dict[str, Any]]:
         _require_identity(user)

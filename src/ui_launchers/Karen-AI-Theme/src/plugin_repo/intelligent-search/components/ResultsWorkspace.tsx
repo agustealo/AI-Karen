@@ -5,6 +5,11 @@ import { ModeConfigItem } from '../configs/modeConfig';
 import { LoadingState, EmptyState, ErrorState } from './UIStates';
 import { EvidenceGraphPanel } from './EvidenceGraphPanel';
 import { ResultsPanel, SourcesPanel, ExtractedDataPanel, InsightsPanel, DiagnosticsPanel } from './Panels';
+import { CapabilityPresentation, WeatherObservationDetails } from './CapabilityPresentation';
+import { ResearchFollowUp } from './ResearchFollowUp';
+import { TimelinePanel } from './TimelinePanel';
+import { ActivityPanel } from './ActivityPanel';
+import { hasEvidenceTimeline, buildObservedActivity } from '../services/researchLenses';
 
 interface ResultsWorkspaceProps {
   state: IntelligentSearchState;
@@ -31,10 +36,20 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
     setSelectedSourceUrl(null);
   }, [response?.query, response?.mode]);
   const validTabs = React.useMemo(
-    () => response?.evidenceGraph && !modeConfig.resultTabs.includes('graph')
-      ? [modeConfig.resultTabs[0], 'graph', ...modeConfig.resultTabs.slice(1)]
-      : modeConfig.resultTabs,
-    [modeConfig.resultTabs, response?.evidenceGraph],
+    () => {
+      const base = response?.evidenceGraph && !modeConfig.resultTabs.includes('graph')
+        ? [modeConfig.resultTabs[0], 'graph', ...modeConfig.resultTabs.slice(1)]
+        : modeConfig.resultTabs;
+      let tabs = [...base];
+      if (hasEvidenceTimeline(response) && !tabs.includes('timeline')) {
+        tabs = [tabs[0], 'timeline', ...tabs.slice(1)];
+      }
+      if (buildObservedActivity(response) && !tabs.includes('activity')) {
+        tabs = [...tabs, 'activity'];
+      }
+      return tabs;
+    },
+    [modeConfig.resultTabs, response],
   );
   const defaultTab = response?.mode === 'structured_extract' && response.extractedData &&
     Object.keys(response.extractedData).length > 0 ? 'extractedData' : 'results';
@@ -114,6 +129,10 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
         return <SourcesPanel response={response} selectedSourceUrl={selectedSourceUrl} onSelectSource={selectSource} />;
       case 'graph':
         return <EvidenceGraphPanel graph={response.evidenceGraph} />;
+      case 'timeline':
+        return <TimelinePanel response={response} onSelectSource={selectSource} />;
+      case 'activity':
+        return <ActivityPanel response={response} />;
       case 'extractedData':
         return <ExtractedDataPanel response={response} />;
       case 'insights':
@@ -214,6 +233,7 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
           <h3 className="mt-2 text-lg font-semibold text-foreground">{String(weatherData.location)}</h3>
           <p className="mt-2 text-3xl font-semibold text-foreground">{String(measuredTemperature)} °F</p>
           <p className="mt-2 text-sm text-muted-foreground">Provider timestamp: {String(weatherData.observed_at)} {typeof weatherData.timezone === 'string' ? weatherData.timezone : ''}</p>
+          <WeatherObservationDetails observation={weatherData as Record<string, unknown>} />
           <p className="mt-1 text-xs text-muted-foreground">Structured weather data, not an AI-generated forecast explanation.</p>
           {response.sources?.[0]?.url?.startsWith('https://') && (
             <a href={response.sources[0].url} target="_blank" rel="noopener noreferrer" className="mt-3 inline-block text-sm text-primary underline">
@@ -222,6 +242,8 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
           )}
         </section>
       )}
+      <CapabilityPresentation response={response} onSelectSource={selectSource} />
+      {hasEvidence && <ResearchFollowUp response={response} />}
 
       <div className={`relative grid min-h-[65vh] flex-1 grid-cols-1 gap-4 px-4 py-4 lg:px-6 lg:py-6 ${showResearchTools && showDetails ? 'lg:grid-cols-[minmax(0,1fr)_var(--detail-width)]' : ''}`}
         style={{ '--detail-width': `${detailsWidth}px` } as React.CSSProperties}>

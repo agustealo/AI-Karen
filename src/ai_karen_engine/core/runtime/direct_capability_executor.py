@@ -18,6 +18,7 @@ from ai_karen_engine.core.cortex.routing_intents import (
     ATTACHED_DOCUMENT_INTENT,
     parse_attached_document_command,
     parse_plugin_inspection_request,
+    parse_recurring_briefing_request,
     parse_research_handoff_question,
     parse_standalone_task_proposal_request,
 )
@@ -796,6 +797,13 @@ class DirectCapabilityExecutor:
         is_natural_or_plural_style = False
         prefix_frequency = ""
         briefing_request = getattr(decision, "recurring_briefing", None)
+        if briefing_request is None:
+            # Intelligence-backed routing can select automation.create without
+            # carrying the canonical selector (observed live for an expression
+            # the deterministic parser accepts). Recover it from the same
+            # bounded parser; proposal-only semantics are unchanged — this
+            # cannot authorize or schedule anything by itself.
+            briefing_request = parse_recurring_briefing_request(original)
         if briefing_request is not None:
             is_natural_or_plural_style = True
             prefix_frequency = briefing_request.frequency
@@ -1120,13 +1128,26 @@ class DirectCapabilityExecutor:
                     if eligible_agents
                     else ""
                 )
+                requested: List[str] = []
+                if "daily_task_purpose" in missing:
+                    requested.append("its purpose")
+                if "local_time" in missing:
+                    requested.append("a daily wall-clock time")
+                if "timezone_id" in missing:
+                    requested.append(
+                        "an IANA timezone (for example '07:00 in America/Detroit')"
+                    )
+                if "registered_agent" in missing:
+                    requested.append("a registered agent ID using 'using agent <id>'")
+                if not requested:
+                    requested.append("the remaining schedule detail")
                 prompt_text = (
-                    "To schedule this task, specify its purpose, a daily wall-clock "
-                    "time with an IANA timezone (for example '07:00 in "
-                    "America/Detroit'), and a registered agent ID using "
-                    "'using agent <id>'. The timezone is a scheduling preference, "
-                    f"not evidence of physical location.{agent_hint} "
-                    "No task was scheduled."
+                    "To schedule this task, specify "
+                    + ", ".join(requested)
+                    + ". The timezone is a scheduling preference, not evidence "
+                    "of physical location."
+                    + agent_hint
+                    + " No task was scheduled."
                 )
             return unavailable(
                 "automation_requirements_missing",

@@ -107,10 +107,15 @@ describe('Intelligent Search governed deep-crawl transport', () => {
 describe('Intelligent Search supported mode inputs', () => {
   const { buildPayload } = useSearchPayload();
 
-  it('preserves explicit weather location even with an empty free-text query', () => {
+  it('folds an explicit weather location into the query the provider parses', () => {
+    // The live weather provider resolves the location from the query text
+    // ("weather in Kingston, Jamaica"); a context-only location never reaches
+    // it, so the control must also produce a parseable query.
     expect(buildPayload('weather', '', { location: 'Detroit, MI' })).toEqual({
-      mode: 'weather', query: '', context: { location: 'Detroit, MI' },
+      mode: 'weather', query: 'weather in Detroit, MI', context: { location: 'Detroit, MI' },
     });
+    expect(buildPayload('weather', 'weekend plans', { location: 'Detroit, MI' }).query)
+      .toBe('weekend plans weather in Detroit, MI');
   });
 
   it('translates company name for an empty market research query', () => {

@@ -25,7 +25,7 @@ function RailUnavailable({ embedded = false }: { embedded?: boolean }) {
       data-testid="karen-copilot-rail-unverified"
       className={embedded
         ? "min-h-0 w-full p-3"
-        : "hidden h-full min-h-0 w-[21rem] shrink-0 overflow-y-auto border-l border-border/70 bg-background/45 p-4 xl:block 2xl:w-[22rem]"}>
+        : "hidden h-full min-h-0 w-[19rem] shrink-0 overflow-y-auto border-l border-border/70 bg-background/45 p-4 lg:block xl:w-[21rem] 2xl:w-[22rem]"}>
       <h2 className="text-sm font-semibold">Response context</h2>
       <p className="mt-3 text-sm text-muted-foreground">
         No backend-verified execution receipt is available for this response.
@@ -35,11 +35,35 @@ function RailUnavailable({ embedded = false }: { embedded?: boolean }) {
   );
 }
 
+const RIGHT_PANEL_STORAGE_KEY = "karen:right-panel-open";
+
 export function KarenCopilotVerifiedRail() {
   const responses = useKarenVerifiedResponseContext();
   const latestId = responses.at(-1)?.messageId ?? null;
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [desktopOpen, setDesktopOpen] = useState(true);
+  const [desktopOpen, setDesktopOpen] = useState<boolean>(() => {
+    try {
+      if (typeof window !== "undefined" && window.localStorage) {
+        const saved = window.localStorage.getItem(RIGHT_PANEL_STORAGE_KEY);
+        if (saved === "false") return false;
+        if (saved === "true") return true;
+      }
+    } catch {
+      // Ignore storage access errors in restricted contexts.
+    }
+    return true;
+  });
+
+  const setDesktopPanelOpen = (next: boolean) => {
+    setDesktopOpen(next);
+    try {
+      if (typeof window !== "undefined" && window.localStorage) {
+        window.localStorage.setItem(RIGHT_PANEL_STORAGE_KEY, String(next));
+      }
+    } catch {
+      // Ignore storage access errors in restricted contexts.
+    }
+  };
 
   // Reject stale selected IDs after canonical history refresh or account switch.
   // A null selection means always follow the most recent assistant response.
@@ -111,7 +135,7 @@ export function KarenCopilotVerifiedRail() {
   return (
     <>
       <details data-testid="karen-copilot-mobile-intelligence"
-        className="order-first w-full shrink-0 border-b border-border/70 bg-background/80 xl:hidden">
+        className="order-first w-full shrink-0 border-b border-border/70 bg-background/80 lg:hidden">
         <summary className="flex min-h-11 cursor-pointer items-center px-4 text-sm font-semibold focus-visible:outline-2 focus-visible:outline-ring">
           Response context
         </summary>
@@ -124,8 +148,8 @@ export function KarenCopilotVerifiedRail() {
       <aside aria-label="Response context panel"
         data-testid="karen-copilot-response-context"
         className={desktopOpen
-          ? "hidden h-full min-h-0 w-[21rem] shrink-0 overflow-y-auto border-l border-border/70 bg-background/45 xl:block 2xl:w-[22rem]"
-          : "hidden h-full min-h-0 w-11 shrink-0 border-l border-border/70 bg-background/45 xl:flex xl:flex-col xl:items-center xl:py-3"}>
+          ? "hidden h-full min-h-0 w-[19rem] shrink-0 overflow-y-auto border-l border-border/70 bg-background/45 lg:block xl:w-[21rem] 2xl:w-[22rem]"
+          : "hidden h-full min-h-0 w-11 shrink-0 border-l border-border/70 bg-background/45 lg:flex lg:flex-col lg:items-center lg:py-3"}>
         {desktopOpen ? (
           <>
             <div className="flex items-start justify-between gap-2 border-b border-border/60 px-4 py-3">
@@ -139,7 +163,7 @@ export function KarenCopilotVerifiedRail() {
                 type="button"
                 aria-expanded="true"
                 aria-label="Hide response context"
-                onClick={() => setDesktopOpen(false)}
+                onClick={() => setDesktopPanelOpen(false)}
                 className="rounded-md border border-border/70 px-2 py-1 text-xs font-medium text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
               >
                 Hide
@@ -159,7 +183,7 @@ export function KarenCopilotVerifiedRail() {
             aria-expanded="false"
             aria-label="Show response context"
             title="Show response context"
-            onClick={() => setDesktopOpen(true)}
+            onClick={() => setDesktopPanelOpen(true)}
             className="rounded-md border border-border/70 px-1.5 py-2 text-[11px] font-medium text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring [writing-mode:vertical-rl]"
           >
             Context

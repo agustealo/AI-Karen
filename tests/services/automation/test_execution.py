@@ -413,3 +413,56 @@ async def test_scheduled_source_rejection_never_reaches_runtime(monkeypatch, fre
             source_claim=execution.ScheduledSourceClaim("queue", "fixture", str(uuid4())),
         )
     assert repo.claims == [] and repo.request_keys == [] and repo.completed == []
+
+
+@pytest.mark.parametrize(
+    ("task", "expected"),
+    [
+        (None, execution.AutomationTargetNotFound),
+        ({"id": "task-a", "status": "ReviewRequired"}, execution.AutomationTaskAwaitingReview),
+        ({"id": "task-a", "status": "Running"}, execution.AutomationTaskBusy),
+        ({"id": "task-a", "status": "Pending"}, execution.AutomationTaskBusy),
+    ],
+)
+def test_claim_conflict_classifies_review_state_separately(task, expected):
+    error = execution.claim_busy_error(task)
+    assert isinstance(error, expected)
+    if expected is execution.AutomationTaskAwaitingReview:
+        assert "awaiting review" in str(error)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "answer", "expected_reason"),
+    [
+        (ChatExecutionStatus.OK, "   ", "runtime_execution_failed"),
+        (ChatExecutionStatus.GATE, "blocked by policy", "runtime_gate"),
+    ],
+)
+async def test_empty_or_gated_delivery_is_failed_not_reviewed(
+    monkeypatch, fresh_execution_principal, status, answer, expected_reason,
+):
+    """Refusals and empty reports are never recorded as reviewable success."""
+    repo = FakeRepository()
+
+    async def runtime(task, *, user, request_id=None, correlation_id=None):
+        return ChatExecutionResult(
+            answer=answer,
+            status=status,
+            metadata=ChatRuntimeMetadata(correlation_id=correlation_id or "corr"),
+        )
+
+    monkeypatch.setattr(execution, "execute_task_definition", runtime)
+    with pytest.raises(execution.AutomationExecutionError):
+        await execution._execute_scheduled_saved_task(
+            "task-a",
+            source_claim=execution.ScheduledSourceClaim("queue", "fixture", str(uuid4())),
+            occurrence_key=execution.legacy_queue_occurrence_key(
+                tenant_id="tenant-a", owner_id="user-a", item_id="fixture",
+            ),
+            user=UserData(user_id="user-a", tenant_id="tenant-a", roles=["user"]),
+            repository=repo,
+        )
+    record = repo.completed[-1]
+    assert record["status"] == "Failed"
+    assert record["lastError"] == expected_reason

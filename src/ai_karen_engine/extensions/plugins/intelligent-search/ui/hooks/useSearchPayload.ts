@@ -1,4 +1,5 @@
 import { SearchModeId, IntelligentSearchOptions } from '../types';
+import { foldWeatherLocation } from '../services/capabilityPresentation';
 
 // Consumer field names are translated once at the API boundary. The backend
 // handlers and runtime retain their existing snake_case strategy contract.
@@ -59,7 +60,9 @@ export function useSearchPayload() {
 
     const payload: Record<string, unknown> = {
       mode,
-      query,
+      query: mode === 'weather'
+        ? foldWeatherLocation(query, typeof options.location === 'string' ? options.location : undefined)
+        : query,
       context,
     };
 
