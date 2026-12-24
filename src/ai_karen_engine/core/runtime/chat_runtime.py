@@ -7008,7 +7008,8 @@ class ChatRuntime:
             logger.info(
                 "search_synthesis_skipped reason=model_call_budget_denied "
                 "model_calls=%s max_model_calls=%s",
-                meter.model_calls, decision.max_model_calls,
+                getattr(meter, "model_calls", "unknown"),
+                getattr(decision, "max_model_calls", "unknown"),
                 extra={"correlation_id": request.context.correlation_id},
             )
             return None
