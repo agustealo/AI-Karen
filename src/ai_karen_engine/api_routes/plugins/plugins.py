@@ -1343,4 +1343,182 @@ async def list_plugins_public(
         ) from exc
 
 
+class ResearchInvestigationCreateRequest(BaseModel):
+    """Consumer save of one authorized search result set."""
+
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(min_length=1, max_length=200)
+    query: str = Field(min_length=1, max_length=4000)
+    mode: str = Field(min_length=1, max_length=32)
+    response: Dict[str, Any]
+
+
+class ResearchInvestigationRenameRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(min_length=1, max_length=200)
+    expected_updated_at: datetime
+
+
+class ResearchInvestigationRevisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_revision: int = Field(ge=1)
+    response: Dict[str, Any]
+    query: Optional[str] = Field(default=None, min_length=1, max_length=4000)
+    mode: Optional[str] = Field(default=None, min_length=1, max_length=32)
+
+
+def _research_library_scope(current_user: Dict[str, Any]) -> tuple[str, str]:
+    user_id = str(current_user.get("user_id") or "").strip()
+    tenant_id = str(current_user.get("tenant_id") or "").strip()
+    if not user_id or not tenant_id or tenant_id in {"default", "dev-tenant"}:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authenticated tenant and user required",
+        )
+    return tenant_id, user_id
+
+
+def _research_library_error(exc: Exception) -> HTTPException:
+    from ai_karen_engine.persistence.repositories.research_investigation_repository import (
+        ResearchInvestigationConflict,
+        ResearchInvestigationNotFound,
+    )
+
+    if isinstance(exc, ResearchInvestigationNotFound):
+        return HTTPException(status_code=404, detail="Investigation not found")
+    if isinstance(exc, ResearchInvestigationConflict):
+        return HTTPException(status_code=409, detail="Investigation changed; reload and retry")
+    if isinstance(exc, PermissionError):
+        return HTTPException(status_code=403, detail="Research library access denied")
+    return HTTPException(status_code=422, detail="Investigation payload is invalid")
+
+
+@router.post("/search/investigations", status_code=201)
+async def create_research_investigation(
+    payload: ResearchInvestigationCreateRequest,
+    current_user: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Persist one investigation revision from an authorized search result set."""
+    tenant_id, user_id = _research_library_scope(current_user)
+    from ai_karen_engine.services.search.research_library import ResearchLibraryService
+
+    try:
+        investigation = await ResearchLibraryService().create(
+            tenant_id=tenant_id, owner_id=user_id, title=payload.title,
+            query=payload.query, mode=payload.mode, response=payload.response,
+        )
+    except Exception as exc:
+        logger.warning("research_investigation_create_failed %s", type(exc).__name__)
+        raise _research_library_error(exc) from exc
+    return {"investigation": investigation}
+
+
+@router.get("/search/investigations")
+async def list_research_investigations(
+    search: Optional[str] = Query(default=None, max_length=200),
+    limit: int = Query(default=30, ge=1, le=50),
+    current_user: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """List only investigations owned by the authenticated principal."""
+    tenant_id, user_id = _research_library_scope(current_user)
+    from ai_karen_engine.services.search.research_library import ResearchLibraryService
+
+    try:
+        investigations = await ResearchLibraryService().list(
+            tenant_id=tenant_id, owner_id=user_id, search=search, limit=limit,
+        )
+    except Exception as exc:
+        logger.warning("research_investigation_list_failed %s", type(exc).__name__)
+        raise _research_library_error(exc) from exc
+    return {"investigations": investigations, "total": len(investigations)}
+
+
+@router.get("/search/investigations/{investigation_id}")
+async def get_research_investigation(
+    investigation_id: str,
+    revision: Optional[int] = Query(default=None, ge=1),
+    current_user: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Restore one authorized investigation revision, including its evidence snapshot."""
+    tenant_id, user_id = _research_library_scope(current_user)
+    from ai_karen_engine.services.search.research_library import ResearchLibraryService
+
+    try:
+        investigation = await ResearchLibraryService().get(
+            tenant_id=tenant_id, owner_id=user_id,
+            investigation_id=investigation_id, revision=revision,
+        )
+    except Exception as exc:
+        logger.warning("research_investigation_get_failed %s", type(exc).__name__)
+        raise _research_library_error(exc) from exc
+    return {"investigation": investigation}
+
+
+@router.patch("/search/investigations/{investigation_id}")
+async def rename_research_investigation(
+    investigation_id: str,
+    payload: ResearchInvestigationRenameRequest,
+    current_user: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Revision-guarded title update; evidence is unchanged."""
+    tenant_id, user_id = _research_library_scope(current_user)
+    from ai_karen_engine.services.search.research_library import ResearchLibraryService
+
+    try:
+        investigation = await ResearchLibraryService().rename(
+            tenant_id=tenant_id, owner_id=user_id,
+            investigation_id=investigation_id, title=payload.title,
+            expected_updated_at=payload.expected_updated_at,
+        )
+    except Exception as exc:
+        logger.warning("research_investigation_rename_failed %s", type(exc).__name__)
+        raise _research_library_error(exc) from exc
+    return {"investigation": investigation}
+
+
+@router.delete("/search/investigations/{investigation_id}")
+async def delete_research_investigation(
+    investigation_id: str,
+    current_user: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Authorized owner deletion; revisions cascade in the same transaction."""
+    tenant_id, user_id = _research_library_scope(current_user)
+    from ai_karen_engine.services.search.research_library import ResearchLibraryService
+
+    try:
+        deleted = await ResearchLibraryService().delete(
+            tenant_id=tenant_id, owner_id=user_id,
+            investigation_id=investigation_id,
+        )
+    except Exception as exc:
+        logger.warning("research_investigation_delete_failed %s", type(exc).__name__)
+        raise _research_library_error(exc) from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    return {"deleted": True, "investigation_id": investigation_id}
+
+
+@router.post("/search/investigations/{investigation_id}/revisions", status_code=201)
+async def add_research_investigation_revision(
+    investigation_id: str,
+    payload: ResearchInvestigationRevisionRequest,
+    current_user: Dict[str, Any] = Depends(bypass_user_context_func),
+):
+    """Refresh a saved investigation as a new immutable revision."""
+    tenant_id, user_id = _research_library_scope(current_user)
+    from ai_karen_engine.services.search.research_library import ResearchLibraryService
+
+    try:
+        investigation = await ResearchLibraryService().refresh(
+            tenant_id=tenant_id, owner_id=user_id,
+            investigation_id=investigation_id,
+            expected_revision=payload.expected_revision,
+            response=payload.response, query=payload.query, mode=payload.mode,
+        )
+    except Exception as exc:
+        logger.warning("research_investigation_revision_failed %s", type(exc).__name__)
+        raise _research_library_error(exc) from exc
+    return {"investigation": investigation}
+
+
 __all__ = ["router", "public_router"]
