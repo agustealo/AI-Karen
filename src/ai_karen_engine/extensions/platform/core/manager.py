@@ -121,6 +121,22 @@ class ExtensionCoreManager:
                 "interaction_mode": "read_only",
                 "status": "declaration_only",
             }
+        task_provider = getattr(capabilities, "task_provider", None)
+        if task_provider is not None:
+            projection["task_provider"] = {
+                "version": str(task_provider.version),
+                "provider_id": str(task_provider.provider_id),
+                "deployment": str(task_provider.deployment),
+                "status": "declaration_only",
+            }
+        workflow_provider = getattr(capabilities, "workflow_provider", None)
+        if workflow_provider is not None:
+            projection["workflow_provider"] = {
+                "version": str(workflow_provider.version),
+                "provider_id": str(workflow_provider.provider_id),
+                "deployment": str(workflow_provider.deployment),
+                "status": "declaration_only",
+            }
         return projection
 
     @classmethod

@@ -439,6 +439,8 @@ class PluginKernel:
                 and plugin_id not in self._retirement_pending
                 and not self._is_uploaded_plugin(plugin_id)
                 and manifest.capabilities.communication_channel is None
+                and manifest.capabilities.task_provider is None
+                and manifest.capabilities.workflow_provider is None
                 and (manifest.rbac.default_enabled or self._explicitly_enabled(plugin_id))
                 and not (self.extensions_root / plugin_id / self.MANUAL_ENABLED_MARKER).is_symlink()
             )
@@ -575,7 +577,12 @@ class PluginKernel:
         ]
         required_permissions = self._declared_permissions(manifest)
         channel = manifest.capabilities.communication_channel
-        if channel is None:
+        task_provider = manifest.capabilities.task_provider
+        workflow_provider = manifest.capabilities.workflow_provider
+        is_specialized_automation = (
+            task_provider is not None or workflow_provider is not None
+        )
+        if channel is None and not is_specialized_automation:
             capabilities = [
                 ExtensionCapability(
                     id=self.EXECUTE_CAPABILITY,
@@ -591,7 +598,7 @@ class PluginKernel:
                     prompt_contract_id=manifest.prompt_files.contract_id,
                 )
             ]
-        else:
+        elif channel is not None:
             # Host-discovered transport contract, never generic plugin execute.
             # This remains disabled until a separate governed Gateway exists.
             capabilities = [
@@ -610,6 +617,52 @@ class PluginKernel:
                     provides_webhooks="webhook" in channel.ingress,
                 )
             ]
+        else:
+            # Host-discovered automation provider contracts; activation requires
+            # the governed Automation Gateway (KAS-EXT-02).
+            capabilities = []
+            if task_provider is not None:
+                capabilities.append(
+                    ExtensionCapability(
+                        id="task_provider",
+                        version=task_provider.version,
+                        required_permissions=required_permissions,
+                        required_roles=roles,
+                        risk_class=RiskClass.HIGH
+                        if task_provider.deployment == "remote"
+                        else RiskClass.MEDIUM,
+                        data_classification=DataClassification.CONFIDENTIAL,
+                        side_effect_level=SideEffectLevel.EXTERNAL
+                        if task_provider.deployment == "remote"
+                        else SideEffectLevel.WRITE,
+                        result_trust=ResultTrust.UNTRUSTED_EXTERNAL
+                        if task_provider.deployment == "remote"
+                        else ResultTrust.VERIFIED,
+                        requires_network=bool(manifest.permissions.network_access),
+                        requires_credentials=task_provider.authentication != "none",
+                    )
+                )
+            if workflow_provider is not None:
+                capabilities.append(
+                    ExtensionCapability(
+                        id="workflow_provider",
+                        version=workflow_provider.version,
+                        required_permissions=required_permissions,
+                        required_roles=roles,
+                        risk_class=RiskClass.HIGH
+                        if workflow_provider.deployment == "remote"
+                        else RiskClass.MEDIUM,
+                        data_classification=DataClassification.CONFIDENTIAL,
+                        side_effect_level=SideEffectLevel.EXTERNAL
+                        if workflow_provider.deployment == "remote"
+                        else SideEffectLevel.WRITE,
+                        result_trust=ResultTrust.UNTRUSTED_EXTERNAL
+                        if workflow_provider.deployment == "remote"
+                        else ResultTrust.VERIFIED,
+                        requires_network=bool(manifest.permissions.network_access),
+                        requires_credentials=workflow_provider.authentication != "none",
+                    )
+                )
 
         metadata = {
             "display_name": manifest.display_name,
@@ -621,11 +674,23 @@ class PluginKernel:
         }
         if channel is not None:
             metadata["communication_channel"] = channel.model_dump()
+        if task_provider is not None:
+            metadata["task_provider"] = task_provider.model_dump()
+        if workflow_provider is not None:
+            metadata["workflow_provider"] = workflow_provider.model_dump()
         origin_plugin_id = plugin_id or manifest.name
         trust_tier = (
             TrustTier.FIRST_PARTY
             if self._is_builtin_root() and not self._is_uploaded_plugin(origin_plugin_id)
             else TrustTier.UNTRUSTED
+        )
+        is_remote_automation = any(
+            decl is not None and decl.deployment == "remote"
+            for decl in (task_provider, workflow_provider)
+        )
+        needs_automation_creds = any(
+            decl is not None and decl.authentication != "none"
+            for decl in (task_provider, workflow_provider)
         )
         return RuntimeExtensionManifest(
             id=manifest.name,
@@ -640,25 +705,36 @@ class PluginKernel:
             tenant_scope=TenantScope.SINGLE,
             input_schema=schema,
             prompt_contract_id=manifest.prompt_files.contract_id,
-            enabled_by_default=manifest.rbac.default_enabled and channel is None,
+            enabled_by_default=(
+                manifest.rbac.default_enabled
+                and channel is None
+                and not is_specialized_automation
+            ),
             trusted_ui=False,
             trust_tier=trust_tier,
             isolation_mode=ExecutionIsolationMode.IN_PROCESS,
             metadata=metadata,
-            risk_class=RiskClass.HIGH if channel is not None else RiskClass.LOW,
+            risk_class=(
+                RiskClass.HIGH
+                if (channel is not None or is_remote_automation)
+                else (RiskClass.MEDIUM if is_specialized_automation else RiskClass.LOW)
+            ),
             data_classification=(
-                DataClassification.CONFIDENTIAL if channel is not None
+                DataClassification.CONFIDENTIAL
+                if (channel is not None or is_specialized_automation)
                 else DataClassification.PUBLIC
             ),
             side_effect_level=(
-                SideEffectLevel.EXTERNAL if channel is not None
-                else SideEffectLevel.NONE
+                SideEffectLevel.EXTERNAL
+                if (channel is not None or is_remote_automation)
+                else (SideEffectLevel.WRITE if is_specialized_automation else SideEffectLevel.NONE)
             ),
             requires_network=(
-                bool(manifest.permissions.network_access) if channel is not None
+                bool(manifest.permissions.network_access)
+                if (channel is not None or is_specialized_automation)
                 else False
             ),
-            requires_credentials=channel is not None,
+            requires_credentials=channel is not None or needs_automation_creds,
         )
 
     def get_catalog_manifest(self, plugin_id: str) -> Optional[CatalogExtensionManifest]:
@@ -806,6 +882,8 @@ class PluginKernel:
         if (
             capabilities.communication_channel is not None
             or capabilities.voice_modality is not None
+            or capabilities.task_provider is not None
+            or capabilities.workflow_provider is not None
         ):
             raise RuntimeError("Specialized plugin lifecycle authority required")
         state = registration.state
@@ -1029,6 +1107,13 @@ class PluginKernel:
         ):
             raise ValueError(
                 "Communication channel activation requires the governed Channel Gateway"
+            )
+        if any(
+            capability.id in {"task_provider", "workflow_provider"}
+            for capability in getattr(registration.manifest, "capabilities", ())
+        ):
+            raise ValueError(
+                "Automation provider activation requires the governed Automation Gateway"
             )
         marker = self.extensions_root / plugin_id / ".karen-manual-disabled"
         enabled_marker = self.extensions_root / plugin_id / self.MANUAL_ENABLED_MARKER

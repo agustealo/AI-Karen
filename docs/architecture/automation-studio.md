@@ -29,3 +29,34 @@ services/automation/job_templates.py owns the contract. Export (JobService.expor
 api_routes/automation/jobs.py adds GET /automation/jobs/{job_id}/template (owner-scoped export) and POST /automation/jobs/import-template (typed 400 codes for invalid, unsupported version, unsafe content and unresolved references; acceptance and authorization failures pass through unchanged). JobsPage adds an owner-scoped Export template download that verifies the returned document before saving it, and an Import template dialog that inspects the pasted or loaded document, presents the steps and conditions, collects the task mapping with exact-name defaults, blocks creation until every reference is mapped, and reports typed backend rejections without closing. Redistribution is file exchange; no template store, registry or execution path was added.
 
 Proof for this slice: 268 backend automation tests including 22 new template contracts (export allowlist and leak assertions, fail-closed export, version/kind/schema/secret-key rejection, gates passthrough, round trip) and 8 new HTTP admission tests; 2088 frontend tests including 6 new portability tests; TypeScript clean. Live browser import/export acceptance remains outstanding with the rest of the consumer journey; PRODUCTION_HOLD unchanged.
+
+
+## Typed input bindings & receipts · 2026-12-24 · KAS-02D (#1670)
+
+Merged on `main` (`19e69540efcc5679` — squash of PR `#1670`, final PR head `5998fded8440`). `JobDefinitionResponse` now surfaces `last_results: List[JobStepResultResponse]` (per-step `accepted`, `success`, `status`, `response`, `degraded`/`degradation_reason`, `actual_provider`/`actual_model`, bounded `sources`, `machine_verification`, and `input_bindings` receipts with hashes/sizes only — raw bound values never persist). `JobWorkflowCanvas.tsx` exposes typed step inputs from earlier unconditional steps, contract-declared structured path selection, advisory validation mirroring `job_bindings.py`, and fail-closed reorder/duplicate/removal protection. `JobsPage.tsx` saves step `inputs`, shows bindings read-only in workflow preview, and renders the last run record with explicit separation between runtime completion and deliverable acceptance.
+
+### Reconciled portability, security & runtime risks
+- **Portable template V1 (`karen.job-template.v1`):** `services/automation/job_templates.py` does not represent typed input bindings yet; exporting bound jobs is refused fail-closed until `KAS-02E` (`karen.job-template.v2`).
+- **Template secret guard limitation:** key-name scanning does not inspect free-text instruction/description values; redistribution requires an export preview and sensitive-content warnings before sharing.
+- **Provider persistence risk:** shared provider enablement can be lost across API container recreation (tracked separately from KAS UI work).
+- **Consumer qualification:** ordinary-user (non-super-admin) signed-in browser acceptance for `KAS-02D` remains `NOT_RUN`. `PRODUCTION_HOLD = true`.
+
+## Pluggable Automation Systems & Studio Roadmap · 2026-12-24 · KAS-EXT / KAS-UX
+
+Karen's native Task Management and Jobs services are transitioning to first-party extension providers behind versioned, provider-independent contracts (`src/ai_karen_engine/extensions/automation/contracts.py` and `ExtensionCapabilities.{task_provider,workflow_provider}`), reusing `PluginKernel` and `ExtensionCoreManager` without introducing a parallel plugin manager, registry, scheduler, or execution gate.
+
+| Slice | Responsibility | Status |
+| --- | --- | --- |
+| **KAS-EXT-01** | Audit extension architecture & establish automation provider contracts | In progress (this branch) |
+| **KAS-EXT-02** | Expose native Tasks and Jobs through first-party extension adapters | Pending |
+| **KAS-UX-01** | Provider-independent Automation Studio workspace transformation | Pending |
+| **KAS-UX-02** | Editable saved workflow lifecycle & revision protection | Pending |
+| **KAS-02E** | Portable workflow template V2 (provider-neutral + typed bindings) | Pending |
+| **KAS-03** | Registry-backed capability discovery | Pending |
+| **KAS-04** | Extension-contributed configuration inspectors | Pending |
+| **KAS-05** | Governed graph composition | Pending |
+| **KAS-06** | Specialized capability integrations (approval, channels, tools) | Pending |
+| **KAS-EXT-03** | Qualify a second real, locally hosted automation provider | Pending |
+| **KAS-07** | Normalized execution monitoring | Pending |
+| **KAS-08** | Provider-independent conversational composition | Pending |
+| **KAS-09** | Multi-provider consumer acceptance (`PRODUCTION_HOLD` unchanged) | Pending |
