@@ -52,7 +52,8 @@ Karen's native Task Management and Jobs services are transitioning to first-part
 | **KAS-UX-01** | Provider-independent Automation Studio workspace transformation | Merged (`#1686`, `98ee9004`) |
 | **KAS-UX-02** | Editable saved workflow lifecycle & revision protection | Merged (`#1687`, `c5409f45`) |
 | **KAS-UX-03** | Workspace transformation (single full-height canvas, toolbar, panels) | In progress (this branch) |
-| **KAS-EXT-02B** | Durable PostgreSQL provider selection & ownership resolution | Pending (next) |
+| **KAS-UX-03B** | JobsPage layout completion (dedicated browse/edit modes, unified toolbar, panels, responsive drawers) | Proposed (follows KAS-UX-03; canvas consolidation is not the full workspace transformation) |
+| **KAS-EXT-02B** | Durable PostgreSQL provider selection & ownership resolution | Pending (next; may proceed in parallel — no file overlap) |
 | **KAS-02E** | Portable workflow template V2 (provider-neutral + typed bindings) | Pending |
 | **KAS-03** | Registry-backed capability discovery | Pending |
 | **KAS-04** | Extension-contributed configuration inspectors | Pending |
