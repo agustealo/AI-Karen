@@ -22,15 +22,21 @@ type StepNodeData = {
   title: string;
   agent?: string;
   inputCount: number;
-  hasCondition: boolean;
+  inputNames: string[];
+  conditionSummary?: string;
   selected: boolean;
   readOnly: boolean;
+  onSelect?: (index: number) => void;
 };
 
 function StudioStepNode({ data }: NodeProps<Node<StepNodeData>>) {
   return (
-    <div
-      className={`w-[224px] min-h-[80px] rounded-[10px] border bg-card p-3 text-left shadow-sm transition-colors ${
+    <button
+      type="button"
+      aria-pressed={data.selected}
+      aria-label={`Step ${data.stepIndex + 1}: ${data.title}`}
+      onClick={() => data.onSelect?.(data.stepIndex)}
+      className={`w-[224px] min-h-[80px] rounded-[10px] border bg-card p-3 text-left shadow-sm transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary ${
         data.selected
           ? "border-primary ring-2 ring-primary/25"
           : "border-border hover:border-primary/50"
@@ -59,12 +65,12 @@ function StudioStepNode({ data }: NodeProps<Node<StepNodeData>>) {
           <div className="mt-1.5 flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
             {data.inputCount > 0 && (
               <span className="rounded bg-muted px-1.5 py-0.5">
-                {data.inputCount} {data.inputCount === 1 ? "input" : "inputs"}
+                Uses {data.inputCount} {data.inputCount === 1 ? "input" : "inputs"} · {data.inputNames.join(", ")}
               </span>
             )}
-            {data.hasCondition && (
+            {data.conditionSummary && (
               <span className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5">
-                <Flag className="h-2.5 w-2.5" /> conditional
+                <Flag className="h-2.5 w-2.5" /> {data.conditionSummary}
               </span>
             )}
           </div>
@@ -75,7 +81,7 @@ function StudioStepNode({ data }: NodeProps<Node<StepNodeData>>) {
         position={Position.Right}
         className="!h-3 !w-3 !border-2 !border-background !bg-primary"
       />
-    </div>
+    </button>
   );
 }
 
@@ -87,27 +93,35 @@ export function StudioGraphCanvas({
   onSelectStep,
   readOnly = false,
   supportsGraphPositions = false,
+  startLabel = "Manual start",
 }: {
   tasks: WorkflowTask[];
   selectedIndex: number;
   onSelectStep?: (index: number) => void;
   readOnly?: boolean;
   supportsGraphPositions?: boolean;
+  startLabel?: string;
 }) {
   const { nodes, edges } = useMemo(() => {
     const builtNodes: Node<StepNodeData>[] = tasks.map((task, idx) => ({
       id: `step-${idx}`,
       type: "studioStep",
       position: { x: idx * 272 + 24, y: task.when ? 132 : 48 },
+      width: 224,
+      height: 80,
       draggable: supportsGraphPositions && !readOnly,
       data: {
         stepIndex: idx,
         title: task.name,
         agent: task.primaryAgent,
         inputCount: task.inputs?.length ?? 0,
-        hasCondition: Boolean(task.when),
+        inputNames: (task.inputs ?? []).map((input) => input.name),
+        conditionSummary: task.when
+          ? `If step ${task.when.source_step + 1} · ${task.when.field} = ${String(task.when.equals)}`
+          : undefined,
         selected: idx === selectedIndex,
         readOnly,
+        onSelect: onSelectStep,
       },
     }));
 
@@ -146,11 +160,14 @@ export function StudioGraphCanvas({
 
   return (
     <div
-      className="relative h-[320px] w-full overflow-hidden rounded-lg border border-border bg-background"
-      style={{ width: "100%", height: 320 }}
+      className="relative min-h-[520px] w-full flex-1 overflow-hidden rounded-lg border border-border bg-background lg:h-[calc(100vh-18rem)]"
+      style={{ width: "100%", minHeight: 520, height: "100%" }}
       data-testid="studio-graph-canvas"
     >
       <div className="pointer-events-none absolute left-3 top-2 z-10 flex flex-wrap gap-2 text-[11px] text-muted-foreground">
+        <span className="rounded border border-border bg-card/90 px-2 py-0.5 font-medium text-foreground">
+          {startLabel}
+        </span>
         {!supportsGraphPositions && (
           <span className="rounded border border-border bg-card/90 px-2 py-0.5">
             Ordered sequence projection
@@ -162,6 +179,11 @@ export function StudioGraphCanvas({
           </span>
         )}
       </div>
+      {!tasks.length && (
+        <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-6 text-center text-sm text-muted-foreground">
+          Add a capability from the library to begin.
+        </div>
+      )}
       <ReactFlow
         nodes={nodes}
         edges={edges}
