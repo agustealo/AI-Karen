@@ -296,6 +296,67 @@ class GenerativePresentationDeclaration(BaseModel):
         return value
 
 
+class TaskProviderDeclaration(BaseModel):
+    """Versioned task-provider manifest declaration; never grants execution."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: str = Field(default="1.0.0", pattern=SEMVER_PATTERN)
+    provider_id: str = Field(min_length=1, max_length=80, pattern=r"^[a-z][a-z0-9_-]*$")
+    deployment: str = Field(default="local")
+    authentication: str = Field(default="none")
+    supports_create: bool = False
+    supports_read: bool = True
+    supports_update: bool = False
+    supports_delete: bool = False
+    supports_search: bool = False
+
+    @field_validator("deployment")
+    @classmethod
+    def validate_deployment(cls, value: str) -> str:
+        if value not in {"builtin", "local", "remote"}:
+            raise ValueError("Unsupported task provider deployment mode")
+        return value
+
+    @field_validator("authentication")
+    @classmethod
+    def validate_authentication(cls, value: str) -> str:
+        if value not in {"none", "token", "oauth2", "hmac", "session"}:
+            raise ValueError("Unsupported task provider authentication mode")
+        return value
+
+
+class WorkflowProviderDeclaration(BaseModel):
+    """Versioned workflow-provider manifest declaration; never grants execution."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: str = Field(default="1.0.0", pattern=SEMVER_PATTERN)
+    provider_id: str = Field(min_length=1, max_length=80, pattern=r"^[a-z][a-z0-9_-]*$")
+    deployment: str = Field(default="local")
+    authentication: str = Field(default="none")
+    supports_create: bool = False
+    supports_edit: bool = False
+    supports_execute: bool = False
+    supports_scheduling: bool = False
+    supports_typed_bindings: bool = False
+    supports_human_approval: bool = False
+
+    @field_validator("deployment")
+    @classmethod
+    def validate_deployment(cls, value: str) -> str:
+        if value not in {"builtin", "local", "remote"}:
+            raise ValueError("Unsupported workflow provider deployment mode")
+        return value
+
+    @field_validator("authentication")
+    @classmethod
+    def validate_authentication(cls, value: str) -> str:
+        if value not in {"none", "token", "oauth2", "hmac", "session"}:
+            raise ValueError("Unsupported workflow provider authentication mode")
+        return value
+
+
 class ExtensionCapabilities(BaseModel):
     """Extension capability declarations."""
 
@@ -306,6 +367,8 @@ class ExtensionCapabilities(BaseModel):
     communication_channel: Optional[CommunicationChannelDeclaration] = None
     voice_modality: Optional[VoiceModalityDeclaration] = None
     generative_presentations: Optional[GenerativePresentationDeclaration] = None
+    task_provider: Optional[TaskProviderDeclaration] = None
+    workflow_provider: Optional[WorkflowProviderDeclaration] = None
     prompt_first: bool = True
     allowed_prompt_overrides: List[str] = Field(default_factory=list)
 
@@ -758,6 +821,8 @@ __all__ = [
     "ExtensionPromptFiles",
     "ExtensionCapabilities",
     "CommunicationChannelDeclaration",
+    "TaskProviderDeclaration",
+    "WorkflowProviderDeclaration",
     "ExtensionDependencies",
     "ExtensionPermissions",
     "ExtensionResources",
