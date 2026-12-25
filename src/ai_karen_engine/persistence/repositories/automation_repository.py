@@ -15,7 +15,7 @@ import re
 import uuid
 from datetime import datetime, time as clock_time, timezone
 from zoneinfo import ZoneInfo
-from typing import Any, Dict, List, Optional, Awaitable, Callable
+from typing import Any, Dict, List, Mapping, Optional, Awaitable, Callable
 
 from sqlalchemy import text
 
