@@ -48,8 +48,12 @@ Karen's native Task Management and Jobs services are transitioning to first-part
 | Slice | Responsibility | Status |
 | --- | --- | --- |
 | **KAS-EXT-01** | Audit extension architecture & establish automation provider contracts | Merged (`#1684`) |
-| **KAS-EXT-02** | Expose native Tasks and Jobs through first-party extension adapters | In progress (this branch) |
-| **KAS-UX-01** | Provider-independent Automation Studio workspace transformation | Pending |
+| **KAS-EXT-02** | Expose native Tasks and Jobs through first-party extension adapters | Merged (`#1685`, `c2702072`) |
+| **KAS-UX-01** | Provider-independent Automation Studio workspace transformation | In progress (this branch) |
+
+### Recorded KAS-EXT-02 durability gate
+- `AutomationGateway` currently holds tenant provider selections in memory (`src/ai_karen_engine/extensions/automation/gateway.py`); selections revert on restart and diverge across workers.
+- A durable PostgreSQL-backed selection store (`supabase/migrations`) must land before any non-native provider becomes selectable, and `KAS-UX-01` must **not** expose a persistence-implying provider-switching control while the store is volatile.
 | **KAS-UX-02** | Editable saved workflow lifecycle & revision protection | Pending |
 | **KAS-02E** | Portable workflow template V2 (provider-neutral + typed bindings) | Pending |
 | **KAS-03** | Registry-backed capability discovery | Pending |
