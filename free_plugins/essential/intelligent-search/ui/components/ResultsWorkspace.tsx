@@ -28,18 +28,40 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
   const [containerRef, containerWidth] = useContainerWidth<HTMLDivElement>();
   const showRail = containerWidth >= RAIL_MIN_WIDTH;
   const showInspector = containerWidth >= INSPECTOR_MIN_WIDTH;
+  const inspectorRef = React.useRef<HTMLElement | null>(null);
+  const triggerRef = React.useRef<HTMLElement | null>(null);
+  const [announcement, setAnnouncement] = useState('');
 
   const response = state.response;
   const selectSource = React.useCallback((url: string | null) => {
-    setSelectedSourceUrl(url);
     if (url) {
-      // Citations and source actions open the canonical evidence inspector.
+      triggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      // KIS-UX-12D: every citation or source selection opens the inspector.
+      setShowDetails(true);
       setActiveTab('sources');
     }
+    setSelectedSourceUrl(url);
   }, []);
   React.useEffect(() => {
     setSelectedSourceUrl(null);
   }, [response?.query, response?.mode]);
+  React.useEffect(() => {
+    if (!selectedSourceUrl) return;
+    const selected = (response?.sources ?? []).find(source => source.url === selectedSourceUrl);
+    setAnnouncement(`Evidence inspector opened for ${selected?.title || 'the selected source'}`);
+    inspectorRef.current?.focus();
+  }, [selectedSourceUrl, response]);
+  const closeInspector = React.useCallback(() => {
+    setSelectedSourceUrl(null);
+    setShowDetails(false);
+    if (triggerRef.current && document.contains(triggerRef.current)) triggerRef.current.focus();
+  }, []);
+  const handleInspectorKeyDown = React.useCallback((event: React.KeyboardEvent) => {
+    if (event.key === 'Escape') {
+      event.stopPropagation();
+      closeInspector();
+    }
+  }, [closeInspector]);
   const validTabs = React.useMemo(
     () => {
       const base = response?.evidenceGraph && !modeConfig.resultTabs.includes('graph')
@@ -174,8 +196,72 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
     </nav>
   );
 
+  const selectedMeta = selectedSourceItem
+    ? (selectedSourceItem as unknown as {
+        title?: string; url?: string; domain?: string; evidence_level?: string;
+        publishedDate?: string; content?: string; snippet?: string;
+      })
+    : null;
+
+  const inspectorBody = selectedMeta ? (
+    <div className="space-y-3 rounded-xl border border-border/60 bg-background/60 p-4">
+      <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Selected source</p>
+      <h3 className="text-sm font-semibold leading-5 text-foreground">{selectedMeta.title || 'Untitled source'}</h3>
+      <dl className="space-y-1 text-xs text-muted-foreground">
+        {selectedMeta.domain && <div><dt className="inline">Domain: </dt><dd className="inline break-all">{selectedMeta.domain}</dd></div>}
+        {selectedMeta.evidence_level && <div><dt className="inline">Evidence: </dt><dd className="inline">{selectedMeta.evidence_level}</dd></div>}
+        {selectedMeta.publishedDate && <div><dt className="inline">Published: </dt><dd className="inline">{selectedMeta.publishedDate}</dd></div>}
+      </dl>
+      <p className="max-h-56 overflow-auto whitespace-pre-wrap break-words text-sm leading-6 text-muted-foreground">
+        {selectedMeta.content || selectedMeta.snippet || 'No retrieved preview available.'}
+      </p>
+      {selectedMeta.url && (
+        <a href={selectedMeta.url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-sm text-primary underline underline-offset-2">
+          Open source <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
+        </a>
+      )}
+      <button type="button" onClick={closeInspector} className="block text-xs text-muted-foreground underline underline-offset-2">Clear selection</button>
+    </div>
+  ) : (
+    <div className="rounded-xl border border-border/60 bg-background/60 p-4">
+      <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+        Featured preview
+      </p>
+      <div className="mt-3 space-y-3">
+        <div className="flex items-start justify-between gap-3">
+          <div className="space-y-1">
+            <p className="text-xs uppercase tracking-wide text-muted-foreground">
+              {featuredItem?.domain || featuredItem?.url ? 'Live source' : 'Summary'}
+            </p>
+            <h3 className="text-sm font-semibold leading-5 text-foreground">
+              {featuredItem?.title || 'Latest crawl excerpt'}
+            </h3>
+          </div>
+          {featuredHref && (
+            <a
+              href={featuredHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-border/60 bg-card/80 text-muted-foreground transition-colors hover:border-primary/30 hover:text-primary"
+              aria-label="Open featured source"
+            >
+              <ArrowUpRight className="h-4 w-4" />
+            </a>
+          )}
+        </div>
+
+        <div className="max-h-56 overflow-auto rounded-lg border border-border/60 bg-card/80 px-3 py-2">
+          <p className="whitespace-pre-wrap break-words text-sm leading-6 text-muted-foreground">
+            {featuredPreview}
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+
   return (
     <div className="flex min-h-0 flex-1 flex-col rounded-xl border border-border/60 bg-card">
+      <p role="status" className="sr-only">{announcement}</p>
       <div className="flex min-h-14 flex-wrap items-center justify-between gap-3 border-b border-border/60 px-4">
         <div className="flex flex-wrap items-center gap-3">
           <h2 className="text-base font-semibold">Search evidence</h2>
@@ -292,53 +378,34 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
         </div>
 
         {showInspector && showDetails && (
-          <aside id="evidence-inspector" aria-label="Evidence inspector" style={{ width: `${detailsWidth}px` }} className="shrink-0 overflow-y-auto border-l border-border/60 p-4">
+          <aside id="evidence-inspector" ref={inspectorRef} tabIndex={-1} onKeyDown={handleInspectorKeyDown} aria-label="Evidence inspector" style={{ width: `${detailsWidth}px` }} className="shrink-0 overflow-y-auto border-l border-border/60 p-4 focus:outline-none">
             <div className="space-y-4">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="text-sm font-semibold">Evidence inspector</h2>
-                <button type="button" onClick={() => setShowDetails(false)} aria-label="Hide details" className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border/60 text-muted-foreground hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+                <button type="button" onClick={closeInspector} aria-label="Hide details" className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border/60 text-muted-foreground hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
                   <X className="h-4 w-4" />
                 </button>
               </div>
               <label className="flex items-center gap-2 text-xs text-muted-foreground">Details width<input aria-label="Details width" type="range" min={240} max={360} step={8} value={detailsWidth} onChange={event => setDetailsWidth(Number(event.target.value))} className="min-w-0 flex-1" /></label>
-              <div className="rounded-xl border border-border/60 bg-background/60 p-4">
-                <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                  Featured preview
-                </p>
-                <div className="mt-3 space-y-3">
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="space-y-1">
-                      <p className="text-xs uppercase tracking-wide text-muted-foreground">
-                        {featuredItem?.domain || featuredItem?.url ? 'Live source' : 'Summary'}
-                      </p>
-                      <h3 className="text-sm font-semibold leading-5 text-foreground">
-                        {featuredItem?.title || 'Latest crawl excerpt'}
-                      </h3>
-                    </div>
-                    {featuredHref && (
-                      <a
-                        href={featuredHref}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-border/60 bg-card/80 text-muted-foreground transition-colors hover:border-primary/30 hover:text-primary"
-                        aria-label="Open featured source"
-                      >
-                        <ArrowUpRight className="h-4 w-4" />
-                      </a>
-                    )}
-                  </div>
-
-                  <div className="max-h-56 overflow-auto rounded-lg border border-border/60 bg-card/80 px-3 py-2">
-                    <p className="whitespace-pre-wrap break-words text-sm leading-6 text-muted-foreground">
-                      {featuredPreview}
-                    </p>
-                  </div>
-                </div>
-              </div>
+              {inspectorBody}
             </div>
           </aside>
         )}
       </div>
+
+      {selectedSourceUrl && !showInspector && (
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/40 sm:items-center sm:p-4" role="presentation">
+          <div ref={inspectorRef as React.RefObject<HTMLDivElement>} role="dialog" aria-modal="true" aria-label="Evidence inspector" tabIndex={-1} onKeyDown={handleInspectorKeyDown} className="max-h-[85vh] w-full max-w-lg overflow-y-auto rounded-t-2xl border border-border/60 bg-card p-5 focus:outline-none sm:rounded-2xl">
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold">Evidence inspector</h2>
+              <button type="button" onClick={closeInspector} aria-label="Close evidence inspector" className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border/60 text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            {inspectorBody}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
