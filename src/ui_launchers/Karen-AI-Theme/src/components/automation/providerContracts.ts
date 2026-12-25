@@ -53,7 +53,7 @@ export type AutomationProviderState =
 export const DEFAULT_WORKFLOW_CAPABILITIES: WorkflowCapabilitySet = {
   supports_create: true,
   supports_read: true,
-  supports_edit: false,
+  supports_edit: true,
   supports_validate: true,
   supports_import: true,
   supports_export: true,

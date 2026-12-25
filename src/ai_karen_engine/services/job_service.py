@@ -36,6 +36,8 @@ from ai_karen_engine.services.automation.claim_lease import (
 from ai_karen_engine.persistence.repositories.automation_repository import (
     SqlAutomationRepository,
     JobReferenceRecoveryRequired,
+    JobRevisionConflictError,
+    compute_job_revision,
     get_automation_repository,
     job_machine_verification_receipt,
 )
@@ -251,15 +253,9 @@ class JobService:
             raise JobBusyError("Interrupted claim changed or is not eligible for abandonment")
         return result
 
-    async def create_job(
-        self,
-        job_data: Dict[str, Any],
-        *,
-        user_context: Any,
+    async def _normalize_job_payload(
+        self, job_data: Dict[str, Any], *, user: UserData
     ) -> Dict[str, Any]:
-        self._assert_legacy_cutover()
-        user = self._user(user_context)
-
         from ai_karen_engine.auth.rbac_middleware import (
             Permission, get_rbac_manager,
         )
@@ -334,20 +330,58 @@ class JobService:
                 **({"inputs": step_inputs} if step_inputs else {}),
                 **({"when": condition, "else_task_id": alternate} if condition is not None else {}),
             })
-
-        record = {
-            "id": f"job_{uuid.uuid4().hex[:12]}",
+        return {
             "name": name,
             "description": description,
             "tasks": normalized_tasks,
             "trigger": str(job_data.get("trigger") or "Manual Run"),
         }
+
+    async def create_job(
+        self,
+        job_data: Dict[str, Any],
+        *,
+        user_context: Any,
+    ) -> Dict[str, Any]:
+        self._assert_legacy_cutover()
+        user = self._user(user_context)
+        normalized = await self._normalize_job_payload(job_data, user=user)
+        record = {"id": f"job_{uuid.uuid4().hex[:12]}", **normalized}
         created = await self._repository.create_job(
             tenant_id=str(user.tenant_id),
             created_by=str(user.user_id),
             record=record,
         )
+        if "revision" not in created:
+            created["revision"] = compute_job_revision(created)
         return await self._hydrate_job(created, user=user)
+
+    async def update_job(
+        self,
+        job_id: str,
+        job_data: Dict[str, Any],
+        *,
+        expected_revision: str,
+        user_context: Any,
+    ) -> Dict[str, Any]:
+        self._assert_legacy_cutover()
+        user = self._user(user_context)
+        revision = str(expected_revision or "").strip()
+        if not revision:
+            raise ValueError("expected_revision is required")
+        normalized = await self._normalize_job_payload(job_data, user=user)
+        updated = await self._repository.update_job(
+            job_id,
+            str(user.tenant_id),
+            created_by=str(user.user_id),
+            expected_revision=revision,
+            updates=normalized,
+        )
+        if updated is None:
+            raise JobNotFoundError("Job not found")
+        if "revision" not in updated:
+            updated["revision"] = compute_job_revision(updated)
+        return await self._hydrate_job(updated, user=user)
 
     async def delete_job(self, job_id: str, *, user_context: Any) -> bool:
         self._assert_legacy_cutover()

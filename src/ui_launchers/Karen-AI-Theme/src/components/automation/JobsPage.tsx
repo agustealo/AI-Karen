@@ -94,6 +94,7 @@ interface Job {
   tasks?: JobTask[];
   trigger?: string;
   status?: string;
+  revision?: string | null;
   created_at?: string;
   last_acceptance_failure?: "JobReviewRequired" | "JobVerificationFailed" | "JobVerificationContractInvalid" | null;
   last_results?: JobStepResult[] | null;
@@ -145,6 +146,11 @@ export default function SequencesPage() {
   const [importOpen, setImportOpen] = React.useState(false);
   const [providerState, setProviderState] = React.useState<AutomationProviderState>({ status: "loading" });
   const [studioJob, setStudioJob] = React.useState<Job | null>(null);
+  const [editName, setEditName] = React.useState("");
+  const [editDescription, setEditDescription] = React.useState("");
+  const [editTasks, setEditTasks] = React.useState<WorkflowTask[]>([]);
+  const [savingEdit, setSavingEdit] = React.useState(false);
+  const [editConflict, setEditConflict] = React.useState<string | null>(null);
   const evidenceRevision = React.useRef(0);
   const [evidence, setEvidence] = React.useState<{
     scope: ApiPrincipalScope; jobId: string; loading: boolean;
@@ -535,6 +541,73 @@ export default function SequencesPage() {
   const taskProviderInfo = activeTaskProvider(providerState);
   const workflowProviderInfo = activeWorkflowProvider(providerState);
 
+  const openJobInStudio = (job: Job) => {
+    setStudioJob(job);
+    setEditName(job.name);
+    setEditDescription(job.description);
+    setEditTasks(jobTasksToWorkflow(job));
+    setEditConflict(null);
+    setErrorMsg("");
+  };
+
+  const canEditStudioJob = Boolean(
+    studioJob &&
+      activeCapabilities.supports_edit &&
+      studioJob.revision &&
+      studioJob.status !== "Running" &&
+      studioJob.status !== "Abandoned"
+  );
+
+  const isStudioEditDirty = Boolean(
+    canEditStudioJob &&
+      studioJob &&
+      (editName !== studioJob.name ||
+        editDescription !== studioJob.description ||
+        JSON.stringify(editTasks) !== JSON.stringify(jobTasksToWorkflow(studioJob)))
+  );
+
+  const invalidEditSteps =
+    !editTasks.length ||
+    workflowIssues(editTasks, visibleTasks, conditionsQualified).some(Boolean);
+
+  const handleSaveStudioEdit = async () => {
+    if (!studioJob || !canEditStudioJob || !studioJob.revision || invalidEditSteps) return;
+    setSavingEdit(true);
+    setEditConflict(null);
+    setErrorMsg("");
+    try {
+      const updated = (await apiClient.put(`/api/automation/jobs/${studioJob.id}`, {
+        name: editName.trim(),
+        description: editDescription.trim(),
+        trigger: studioJob.trigger || "Manual Run",
+        expected_revision: studioJob.revision,
+        tasks: editTasks.map((task) => ({
+          task_id: task.id,
+          instructions: task.instructions,
+          ...(task.inputs?.length ? { inputs: task.inputs } : {}),
+          ...(task.when ? { when: task.when, else_task_id: task.else_task_id } : {}),
+        })),
+      })) as Job;
+      setStudioJob(updated);
+      setEditName(updated.name);
+      setEditDescription(updated.description);
+      setEditTasks(jobTasksToWorkflow(updated));
+      await fetchJobs();
+    } catch (err) {
+      const status = (err as { status?: number } | null)?.status;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (status === 409 || msg.includes("409") || msg.includes("revision")) {
+        setEditConflict(
+          "This workflow was modified elsewhere or is currently running. Reload the latest version before saving."
+        );
+      } else {
+        setErrorMsg(`Failed to save workflow changes: ${msg}`);
+      }
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
   return (
     <>
       <div className="karen-automation karen-automation-workflow space-y-6">
@@ -587,26 +660,68 @@ export default function SequencesPage() {
         )}
 
         {studioJob ? (
-          <section aria-label="Read-only workflow studio" className="space-y-3">
+          <section aria-label={canEditStudioJob ? "Editable workflow studio" : "Read-only workflow studio"} className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/40 px-4 py-2.5 text-sm">
-              <div>
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="font-semibold">{studioJob.name}</span>
-                <span className="ml-2 text-xs text-muted-foreground">
-                  Read-only workflow — in-place editing arrives in KAS-UX-02.
-                </span>
+                {isStudioEditDirty && <Badge variant="secondary">Unsaved changes</Badge>}
+                {!canEditStudioJob && (
+                  <span className="text-xs text-muted-foreground">
+                    {studioJob.status === "Running" || studioJob.status === "Abandoned"
+                      ? "Read-only while execution is active or unreconciled."
+                      : "Read-only workflow — editing is unavailable for this provider or revision."}
+                  </span>
+                )}
               </div>
-              <Badge variant="outline">Read-only</Badge>
+              <Badge variant="outline">{canEditStudioJob ? `Revision ${studioJob.revision}` : "Read-only"}</Badge>
             </div>
+            {editConflict && (
+              <Alert variant="destructive">
+                <AlertTitle>Revision conflict</AlertTitle>
+                <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                  <span>{editConflict}</span>
+                  <Button type="button" variant="outline" size="sm" onClick={() => void fetchJobs().then(() => setStudioJob(null))}>
+                    Reload latest
+                  </Button>
+                </AlertDescription>
+              </Alert>
+            )}
+            {canEditStudioJob && (
+              <div className="grid gap-4 rounded-xl border bg-card p-4 md:grid-cols-2">
+                <div className="space-y-1.5">
+                  <Label htmlFor="edit-job-name">Job name</Label>
+                  <Input id="edit-job-name" value={editName} onChange={(e) => setEditName(e.target.value)} />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="edit-job-desc">Description</Label>
+                  <Textarea id="edit-job-desc" rows={2} value={editDescription} onChange={(e) => setEditDescription(e.target.value)} />
+                </div>
+              </div>
+            )}
             <JobWorkflowCanvas
-              tasks={jobTasksToWorkflow(studioJob)}
+              tasks={canEditStudioJob ? editTasks : jobTasksToWorkflow(studioJob)}
               library={visibleTasks}
               libraryState={isTasksLoading || isAuthLoading ? "loading" : verifiedTasks ? "ready" : "unavailable"}
-              readOnly
+              readOnly={!canEditStudioJob}
               capabilities={activeCapabilities}
               conditionsEnabled={conditionsQualified}
-              onChange={() => {}}
+              onChange={(next) => { if (canEditStudioJob) setEditTasks(next); }}
               onRetry={() => void fetchTasks()}
             />
+            {canEditStudioJob && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs text-muted-foreground">
+                  Saving updates this workflow in place without altering existing schedules.
+                </span>
+                <Button
+                  type="button"
+                  onClick={() => void handleSaveStudioEdit()}
+                  disabled={savingEdit || !isStudioEditDirty || !editName.trim() || !editDescription.trim() || invalidEditSteps}
+                >
+                  {savingEdit ? "Saving changes…" : "Save changes"}
+                </Button>
+              </div>
+            )}
           </section>
         ) : (
         <section aria-label="New workflow studio" className="space-y-4">
@@ -682,7 +797,7 @@ export default function SequencesPage() {
                           <Download className="h-4 w-4" />
                         </Button>
                         <Button variant="ghost" size="sm" aria-label={`Open ${job.name} in Studio`}
-                          onClick={() => setStudioJob(job)}>Open in Studio</Button>
+                          onClick={() => openJobInStudio(job)}>Open in Studio</Button>
                         <Button variant="ghost" size="icon" aria-label={`View workflow ${job.name}`}
                           onClick={() => setPreviewId(job.id)}><Network className="h-4 w-4" /></Button>
                         <Button variant="ghost" size="icon" aria-label={`Run job ${job.name}`}

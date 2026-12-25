@@ -215,6 +215,25 @@ def _task_row(row: Any) -> Dict[str, Any]:
     }
 
 
+class JobRevisionConflictError(RuntimeError):
+    """Raised when editing a job with a stale revision or active execution claim."""
+
+
+def compute_job_revision(data: Mapping[str, Any]) -> str:
+    updated_at = data.get("updated_at")
+    updated_iso = updated_at.isoformat() if hasattr(updated_at, "isoformat") else str(updated_at or "")
+    payload = {
+        "updated_at": updated_iso,
+        "name": str(data.get("name") or ""),
+        "description": str(data.get("description") or ""),
+        "tasks": list(data.get("tasks") or []),
+        "trigger": str(data.get("trigger") or "Manual Run"),
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:16]
+
+
 def _job_row(row: Any) -> Dict[str, Any]:
     data = dict(row)
     return {
@@ -229,6 +248,7 @@ def _job_row(row: Any) -> Dict[str, Any]:
         "last_error": data.get("last_error"),
         "created_at": data["created_at"],
         "updated_at": data["updated_at"],
+        "revision": compute_job_revision(data),
         "created_by": str(data["created_by"]),
         "tenant_id": str(data["tenant_id"]),
     }
@@ -1515,6 +1535,73 @@ class SqlAutomationRepository:
                 {"tenant_id": tenant_id, "created_by": created_by},
             )
             return [_job_row(row) for row in result.mappings().all()]
+
+    async def update_job(
+        self,
+        job_id: str,
+        tenant_id: str,
+        *,
+        created_by: str,
+        expected_revision: str,
+        updates: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        async with async_transaction_scope(tenant_id, user_id=created_by) as session:
+            row = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT * FROM public.automation_jobs
+                        WHERE job_id = :job_id
+                          AND tenant_id = CAST(:tenant_id AS uuid)
+                          AND created_by = CAST(:created_by AS uuid)
+                        FOR UPDATE
+                        """
+                    ),
+                    {"job_id": job_id, "tenant_id": tenant_id, "created_by": created_by},
+                )
+            ).mappings().one_or_none()
+            if row is None:
+                return None
+            if row["status"] == "Running" or any(
+                row[key] is not None
+                for key in ("claim_token", "claim_expires_at", "abandoned_execution_id")
+            ):
+                raise JobRevisionConflictError(
+                    "Cannot edit a job while an execution attempt is active or unreconciled"
+                )
+            current_revision = compute_job_revision(row)
+            if current_revision != expected_revision:
+                raise JobRevisionConflictError(
+                    "Job was modified elsewhere; reload before saving"
+                )
+            updated = (
+                await session.execute(
+                    text(
+                        """
+                        UPDATE public.automation_jobs
+                        SET name = :name,
+                            description = :description,
+                            tasks = CAST(:tasks AS jsonb),
+                            trigger = :trigger,
+                            updated_at = now()
+                        WHERE job_id = :job_id
+                          AND tenant_id = CAST(:tenant_id AS uuid)
+                          AND created_by = CAST(:created_by AS uuid)
+                        RETURNING *
+                        """
+                    ),
+                    {
+                        "job_id": job_id,
+                        "tenant_id": tenant_id,
+                        "created_by": created_by,
+                        "name": updates["name"],
+                        "description": updates["description"],
+                        "tasks": json.dumps(updates.get("tasks") or []),
+                        "trigger": updates.get("trigger", row["trigger"]),
+                    },
+                )
+            ).mappings().one()
+            return _job_row(updated)
 
     async def delete_job(self, job_id: str, tenant_id: str, *, created_by: str) -> bool:
         async with async_transaction_scope(tenant_id, user_id=created_by) as session:
