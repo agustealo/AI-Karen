@@ -193,7 +193,7 @@ async def test_native_workflow_provider_projects_bindings_and_receipts():
 
     caps = provider.capabilities()
     assert caps.supports_typed_bindings is True
-    assert caps.supports_edit is False
+    assert caps.supports_edit is True
     assert caps.supports_human_approval is False
 
     descriptors = await provider.discover_capabilities(connection=conn, user=user)
@@ -208,7 +208,7 @@ async def test_native_workflow_provider_projects_bindings_and_receipts():
     workflows = await provider.list_workflows(connection=conn, user=user)
     assert len(workflows) == 1
     wf = workflows[0]
-    assert wf.read_only is True
+    assert wf.read_only is False
     assert wf.nodes[1].inputs[0].source_node_id == "step-0"
     assert wf.edges[0].source_node_id == "step-0"
     assert wf.edges[0].target_node_id == "step-1"
@@ -220,10 +220,24 @@ async def test_native_workflow_provider_projects_bindings_and_receipts():
     assert receipt.actual_provider == "ollama"
     assert receipt.binding_receipts[0].sha256 == "b" * 64
 
-    with pytest.raises(AutomationUnsupportedOperationError):
-        await provider.update_workflow(
-            connection=conn, workflow_id="job-1", definition=wf, user=user
-        )
+    job_service.update_job = AsyncMock(
+        return_value={
+            "id": "job-1",
+            "name": "Jamaica Briefing v2",
+            "description": "Two-step briefing",
+            "steps": [
+                {"task_definition_id": "t-research", "task_name": "Research"},
+            ],
+        }
+    )
+    updated_wf = await provider.update_workflow(
+        connection=conn,
+        workflow_id="job-1",
+        definition=wf,
+        user=user,
+        expected_revision="rev-1",
+    )
+    assert updated_wf.name == "Jamaica Briefing v2"
     with pytest.raises(AutomationUnsupportedOperationError):
         await provider.cancel_execution(connection=conn, run_id="run-1")
 

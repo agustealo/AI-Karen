@@ -2,12 +2,16 @@ import React from "react";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const api = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }));
+const api = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), put: vi.fn() }));
 vi.mock("@/lib/useAuth", () => ({
   default: () => ({ isAuthenticated: true, isLoading: false, user: { tenant_id: "tenant-1", user_id: "user-1" } }),
 }));
 vi.mock("@/lib/api", () => ({
-  apiClient: { get: (...args: unknown[]) => api.get(...args), post: (...args: unknown[]) => api.post(...args) },
+  apiClient: {
+    get: (...args: unknown[]) => api.get(...args),
+    post: (...args: unknown[]) => api.post(...args),
+    put: (...args: unknown[]) => api.put(...args),
+  },
   captureApiPrincipalScope: () => null,
   isCurrentApiPrincipalScope: () => false,
 }));
@@ -107,7 +111,85 @@ describe("KAS-UX-01 StudioGraphCanvas & provider contracts", () => {
     // Open saved job read-only in Studio
     fireEvent.click(screen.getByRole("button", { name: "Open Morning Briefing in Studio" }));
     await waitFor(() => {
-      expect(screen.getByText(/Read-only workflow — in-place editing arrives in KAS-UX-02/)).toBeTruthy();
+      expect(screen.getByText(/Read-only workflow/)).toBeTruthy();
+    });
+  });
+
+  it("edits a saved job in place with expected_revision and surfaces 409 conflicts", async () => {
+    api.get.mockImplementation((path: string) => {
+      if (path === "/api/automation/providers") {
+        return Promise.resolve({
+          selection: {
+            tenant_id: "tenant-1",
+            task_provider_id: "karen-tasks",
+            workflow_provider_id: "karen-jobs",
+            scheduler_provider_id: "karen-scheduler",
+            editor_id: "karen-studio",
+            revision: 1,
+          },
+          providers: [
+            {
+              provider_id: "karen-tasks",
+              kind: "task_management",
+              display_name: "Karen Tasks",
+              deployment: "builtin",
+              first_party: true,
+              enabled: true,
+              status: "active",
+              capabilities: { supports_read: true },
+            },
+            {
+              provider_id: "karen-jobs",
+              kind: "workflow_automation",
+              display_name: "Karen Jobs",
+              deployment: "builtin",
+              first_party: true,
+              enabled: true,
+              status: "active",
+              capabilities: {
+                supports_create: true,
+                supports_read: true,
+                supports_edit: true,
+                supports_typed_bindings: true,
+                supports_conditional_branching: true,
+                supports_graph_positions: false,
+              },
+            },
+          ],
+        });
+      }
+      if (path === "/api/tasks/") return Promise.resolve([{ id: "t1", name: "Research" }]);
+      if (path === "/api/automation/stats/") return Promise.resolve({ conditionContractsQualified: true });
+      return Promise.resolve([
+        {
+          id: "job-1",
+          name: "Morning Briefing",
+          description: "Daily",
+          revision: "rev-abc123",
+          status: "Pending",
+          tasks: [{ task_id: "t1", name: "Research" }],
+        },
+      ]);
+    });
+    api.put.mockRejectedValueOnce(Object.assign(new Error("409 conflict"), { status: 409 }));
+
+    render(<JobsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open Morning Briefing in Studio" }));
+    expect(await screen.findByText("Revision rev-abc123")).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("Job name"), { target: { value: "Updated Briefing" } });
+    expect(screen.getByText("Unsaved changes")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+
+    await waitFor(() => {
+      expect(api.put).toHaveBeenCalledWith(
+        "/api/automation/jobs/job-1",
+        expect.objectContaining({
+          name: "Updated Briefing",
+          expected_revision: "rev-abc123",
+        })
+      );
+      expect(screen.getByText("Revision conflict")).toBeTruthy();
     });
   });
 });

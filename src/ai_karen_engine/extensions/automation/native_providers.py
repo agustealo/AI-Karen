@@ -130,7 +130,7 @@ def _job_to_normalized(job: Mapping[str, Any], *, provider_id: str) -> Normalize
         nodes=tuple(nodes),
         edges=tuple(edges),
         revision=1,
-        read_only=True,
+        read_only=False,
         schema_version="1.0.0",
     )
 
@@ -258,7 +258,7 @@ class KarenNativeWorkflowProvider:
         return WorkflowCapabilitySet(
             supports_create=True,
             supports_read=True,
-            supports_edit=False,
+            supports_edit=True,
             supports_validate=True,
             supports_import=True,
             supports_export=True,
@@ -377,10 +377,59 @@ class KarenNativeWorkflowProvider:
         workflow_id: str,
         definition: NormalizedWorkflowDefinition,
         user: Optional[UserData] = None,
+        expected_revision: Optional[str] = None,
     ) -> NormalizedWorkflowDefinition:
-        raise AutomationUnsupportedOperationError(
-            "karen-jobs does not yet support in-place workflow editing (scheduled for KAS-UX-02)"
+        principal = _require_user(user, connection=connection)
+        revision = str(expected_revision or definition.revision or "").strip()
+        steps = [
+            {
+                "task_id": str(
+                    node.config.get("task_definition_id")
+                    or node.capability_id.removeprefix("karen.task.")
+                ),
+                **(
+                    {"instructions": node.config["instructions"]}
+                    if node.config.get("instructions") is not None
+                    else {}
+                ),
+                **(
+                    {
+                        "inputs": [
+                            {
+                                "name": binding.name,
+                                "source": {
+                                    "step": int(binding.source_node_id.removeprefix("step-")),
+                                    "field": binding.field,
+                                    **(
+                                        {"path": binding.path}
+                                        if binding.path is not None
+                                        else {}
+                                    ),
+                                },
+                                "type": binding.value_type,
+                                "required": binding.required,
+                            }
+                            for binding in node.inputs
+                        ]
+                    }
+                    if node.inputs
+                    else {}
+                ),
+            }
+            for node in definition.nodes
+        ]
+        updated = await self._jobs.update_job(
+            workflow_id,
+            {
+                "name": definition.name,
+                "description": definition.description,
+                "tasks": steps,
+                "trigger": "Manual Run",
+            },
+            expected_revision=revision,
+            user_context=principal,
         )
+        return _job_to_normalized(updated, provider_id=self.provider_id)
 
     async def validate_workflow(
         self,

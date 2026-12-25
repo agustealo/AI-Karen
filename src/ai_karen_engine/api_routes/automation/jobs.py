@@ -21,6 +21,7 @@ from ai_karen_engine.services.job_service import (
     JobConditionsNotQualified,
     JobNotFoundError,
     JobReviewRequired,
+    JobRevisionConflictError,
     JobReferenceRecoveryRequired,
     JobVerificationFailed,
     JobVerificationContractInvalid,
@@ -186,10 +187,15 @@ class JobStepResultResponse(BaseModel):
     )
 
 
+class JobUpdateRequest(JobDefinitionRequest):
+    expected_revision: str = Field(..., min_length=1, max_length=128)
+
+
 class JobDefinitionResponse(JobDefinitionRequest):
     id: str
     created_at: datetime
     status: str = "Pending"
+    revision: Optional[str] = None
     last_acceptance_failure: Optional[Literal[
         "JobReviewRequired", "JobVerificationFailed", "JobVerificationContractInvalid",
     ]] = None
@@ -256,6 +262,45 @@ async def create_job(
             extra={"user_id": user.user_id, "tenant_id": user.tenant_id},
         )
         raise HTTPException(status_code=500, detail="Failed to create job") from exc
+
+
+@router.put("/{job_id}", response_model=JobDefinitionResponse)
+async def update_job(
+    job_id: str,
+    request: JobUpdateRequest,
+    user: UserData = Depends(get_current_user),
+    job_service: JobService = Depends(get_job_service),
+):
+    try:
+        payload = request.dict(exclude={"expected_revision"})
+        record = await job_service.update_job(
+            job_id,
+            payload,
+            expected_revision=request.expected_revision,
+            user_context=user,
+        )
+        return JobDefinitionResponse(**record)
+    except JobNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Job not found") from exc
+    except JobRevisionConflictError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "job_revision_conflict", "message": str(exc)},
+        ) from exc
+    except LegacyAutomationMigrationRequired as exc:
+        raise _migration_required(exc) from exc
+    except (JobReviewRequired, JobConditionsNotQualified, JobVerificationContractInvalid) as exc:
+        raise _acceptance_error(exc) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Job update not authorized") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "automation.jobs.update.failed",
+            extra={"job_id": job_id, "user_id": user.user_id, "tenant_id": user.tenant_id},
+        )
+        raise HTTPException(status_code=500, detail="Failed to update job") from exc
 
 
 @router.get("/", response_model=List[JobDefinitionResponse])
