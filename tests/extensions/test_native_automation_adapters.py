@@ -1,0 +1,284 @@
+"""KAS-EXT-02: Native Tasks/Jobs adapters and governed Automation Gateway."""
+
+from __future__ import annotations
+
+import uuid
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from ai_karen_engine.api_routes.automation.providers import router as providers_router
+from ai_karen_engine.auth.models import UserData
+from ai_karen_engine.auth.session import get_current_user
+from ai_karen_engine.extensions.automation import (
+    AutomationGateway,
+    AutomationProviderKind,
+    AutomationUnsupportedOperationError,
+    KarenNativeTaskProvider,
+    KarenNativeWorkflowProvider,
+)
+
+
+def _user(*, role: str = "user") -> UserData:
+    return UserData(
+        user_id="user-1",
+        username="klocal",
+        email="klocal@example.invalid",
+        roles=[role],
+        tenant_id="tenant-1",
+        is_active=True,
+        is_verified=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_native_task_provider_delegates_and_fails_closed():
+    task_service = MagicMock()
+    task_service.list_tasks = AsyncMock(
+        return_value=[
+            {
+                "id": "task-1",
+                "name": "Morning Research",
+                "description": "Gather latest news",
+                "status": "ready",
+                "primaryAgent": "research",
+                "taskType": "research",
+                "requiresHumanReview": False,
+                "outputVerificationContract": {"type": "object"},
+            }
+        ]
+    )
+    task_service.get_task = AsyncMock(
+        return_value={
+            "id": "task-1",
+            "name": "Morning Research",
+            "description": "Gather latest news",
+            "status": "ready",
+        }
+    )
+    task_service.create_task = AsyncMock(
+        return_value={
+            "id": "task-2",
+            "name": "Synthesize",
+            "description": "Write brief",
+            "status": "ready",
+        }
+    )
+    task_service.delete_task = AsyncMock(return_value=None)
+
+    gateway = AutomationGateway(native_tasks=KarenNativeTaskProvider(task_service))
+    conn = gateway.connection_for(
+        tenant_id="tenant-1",
+        provider_id="karen-tasks",
+        kind=AutomationProviderKind.TASK_MANAGEMENT,
+    )
+    provider = gateway.native_task_provider()
+    caps = provider.capabilities()
+    assert caps.supports_create is True
+    assert caps.supports_read is True
+    assert caps.supports_update is False
+    assert caps.supports_search is True
+
+    user = _user()
+    listed = await provider.list_tasks(connection=conn, user=user)
+    assert len(listed) == 1
+    assert listed[0].task_id == "task-1"
+    assert listed[0].provider_id == "karen-tasks"
+    assert listed[0].metadata["has_verification_contract"] is True
+
+    found = await provider.search_tasks(connection=conn, query="news", user=user)
+    assert [t.task_id for t in found] == ["task-1"]
+    assert await provider.search_tasks(connection=conn, query="nomatch", user=user) == ()
+
+    created = await provider.create_task(
+        connection=conn, payload={"name": "Synthesize"}, user=user
+    )
+    assert created.task_id == "task-2"
+
+    with pytest.raises(AutomationUnsupportedOperationError):
+        await provider.update_task(
+            connection=conn, task_id="task-1", payload={}, user=user
+        )
+
+    with pytest.raises(PermissionError):
+        await provider.list_tasks(connection=conn, user=None)
+
+
+@pytest.mark.asyncio
+async def test_native_workflow_provider_projects_bindings_and_receipts():
+    task_service = MagicMock()
+    task_service.list_tasks = AsyncMock(
+        return_value=[
+            {
+                "id": "t-research",
+                "name": "Research",
+                "description": "Collect sources",
+                "requiresHumanReview": False,
+                "outputVerificationContract": {"required_fields": ["summary"]},
+            },
+            {
+                "id": "t-review",
+                "name": "Sensitive Action",
+                "description": "Needs approval",
+                "requiresHumanReview": True,
+            },
+        ]
+    )
+
+    job_service = MagicMock()
+    job_service.list_jobs = AsyncMock(
+        return_value=[
+            {
+                "id": "job-1",
+                "name": "Jamaica Briefing",
+                "description": "Two-step briefing",
+                "steps": [
+                    {"task_definition_id": "t-research", "task_name": "Research"},
+                    {
+                        "task_definition_id": "t-synth",
+                        "task_name": "Synthesize",
+                        "inputs": [
+                            {
+                                "name": "research_answer",
+                                "source_step": 0,
+                                "field": "answer",
+                                "type": "string",
+                                "required": True,
+                            }
+                        ],
+                    },
+                ],
+            }
+        ]
+    )
+    req_id = str(uuid.uuid4())
+    job_service.execute_job = AsyncMock(
+        return_value={
+            "execution_request_id": req_id,
+            "status": "completed",
+            "results": [
+                {
+                    "status": "completed",
+                    "accepted": True,
+                    "degraded": False,
+                    "actual_provider": "ollama",
+                    "actual_model": "qwen2.5-coder:1.5b",
+                    "response": "Briefing ready.",
+                    "input_bindings": [
+                        {
+                            "name": "research_answer",
+                            "source_step": 0,
+                            "field": "answer",
+                            "type": "string",
+                            "sha256": "b" * 64,
+                            "bytes": 128,
+                            "required": True,
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+
+    provider = KarenNativeWorkflowProvider(job_service=job_service, task_service=task_service)
+    gateway = AutomationGateway(native_workflows=provider)
+    conn = gateway.connection_for(
+        tenant_id="tenant-1",
+        provider_id="karen-jobs",
+        kind=AutomationProviderKind.WORKFLOW_AUTOMATION,
+    )
+    user = _user()
+
+    caps = provider.capabilities()
+    assert caps.supports_typed_bindings is True
+    assert caps.supports_edit is False
+    assert caps.supports_human_approval is False
+
+    descriptors = await provider.discover_capabilities(connection=conn, user=user)
+    assert [d.capability_id for d in descriptors] == [
+        "karen.task.t-research",
+        "karen.task.t-review",
+    ]
+    assert descriptors[0].supported is True
+    assert descriptors[1].requires_approval is True
+    assert descriptors[1].supported is False
+
+    workflows = await provider.list_workflows(connection=conn, user=user)
+    assert len(workflows) == 1
+    wf = workflows[0]
+    assert wf.read_only is True
+    assert wf.nodes[1].inputs[0].source_node_id == "step-0"
+    assert wf.edges[0].source_node_id == "step-0"
+    assert wf.edges[0].target_node_id == "step-1"
+
+    receipt = await provider.execute_workflow(
+        connection=conn, workflow_id="job-1", execution_request_id=req_id, user=user
+    )
+    assert receipt.accepted is True
+    assert receipt.actual_provider == "ollama"
+    assert receipt.binding_receipts[0].sha256 == "b" * 64
+
+    with pytest.raises(AutomationUnsupportedOperationError):
+        await provider.update_workflow(
+            connection=conn, workflow_id="job-1", definition=wf, user=user
+        )
+    with pytest.raises(AutomationUnsupportedOperationError):
+        await provider.cancel_execution(connection=conn, run_id="run-1")
+
+
+def test_gateway_selection_rejects_unqualified_providers_and_routes_enforce_rbac():
+    gateway = AutomationGateway()
+    providers = gateway.list_providers(
+        catalog_extensions=[
+            {
+                "display_name": "n8n",
+                "capabilities": {
+                    "workflow_provider": {
+                        "provider_id": "n8n-workflows",
+                        "deployment": "remote",
+                        "status": "declaration_only",
+                    }
+                },
+            }
+        ]
+    )
+    assert [p.provider_id for p in providers] == [
+        "karen-tasks",
+        "karen-jobs",
+        "n8n-workflows",
+    ]
+    assert providers[2].enabled is False
+
+    with pytest.raises(ValueError, match="not active or enabled"):
+        gateway.update_selection(
+            tenant_id="tenant-1",
+            workflow_provider_id="n8n-workflows",
+        )
+
+    app = FastAPI()
+    app.include_router(providers_router, prefix="/api")
+
+    app.dependency_overrides[get_current_user] = lambda: _user(role="user")
+    client = TestClient(app)
+
+    resp = client.get("/api/automation/providers")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["selection"]["task_provider_id"] == "karen-tasks"
+    assert body["selection"]["workflow_provider_id"] == "karen-jobs"
+
+    forbidden = client.put(
+        "/api/automation/providers/selection",
+        json={"workflow_provider_id": "karen-jobs"},
+    )
+    assert forbidden.status_code == 403
+
+    app.dependency_overrides[get_current_user] = lambda: _user(role="admin")
+    allowed = client.put(
+        "/api/automation/providers/selection",
+        json={"workflow_provider_id": "karen-jobs"},
+    )
+    assert allowed.status_code == 200
+    assert allowed.json()["migrated_existing_records"] is False

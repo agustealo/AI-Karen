@@ -1,0 +1,475 @@
+"""First-party extension adapters for Karen's native Tasks and Jobs services.
+
+These adapters wrap ``AutomationDefinitionService`` and ``JobService`` behind the
+provider-independent ``TaskProviderAdapter`` and ``WorkflowProviderAdapter``
+contracts without introducing a second database store, scheduler, or executor.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Mapping, Optional
+
+from ai_karen_engine.auth.models import UserData
+from ai_karen_engine.extensions.automation.contracts import (
+    AutomationCapabilityCategory,
+    AutomationCapabilityDescriptor,
+    AutomationProviderConnection,
+    AutomationUnsupportedOperationError,
+    NormalizedExecutionReceipt,
+    NormalizedTaskRecord,
+    NormalizedWorkflowBinding,
+    NormalizedWorkflowDefinition,
+    NormalizedWorkflowEdge,
+    NormalizedWorkflowNode,
+    TaskCapabilitySet,
+    WorkflowBindingReceipt,
+    WorkflowCapabilitySet,
+)
+from ai_karen_engine.services.automation.definitions import (
+    AutomationDefinitionService,
+    AutomationNotFoundError,
+    get_automation_definition_service,
+)
+from ai_karen_engine.services.job_service import JobService, get_job_service
+
+
+def _require_user(user: Optional[UserData], *, connection: AutomationProviderConnection) -> UserData:
+    if not isinstance(user, UserData) or not str(user.user_id or "").strip():
+        raise PermissionError("Authenticated UserData is required for native automation provider")
+    if str(user.tenant_id or "") != str(connection.tenant_id):
+        raise PermissionError("Tenant mismatch between user and automation provider connection")
+    return user
+
+
+def _task_to_normalized(task: Mapping[str, Any], *, provider_id: str) -> NormalizedTaskRecord:
+    return NormalizedTaskRecord(
+        task_id=str(task["id"]),
+        provider_id=provider_id,
+        title=str(task.get("name") or task.get("id") or "Untitled task")[:240],
+        description=str(task.get("description") or "")[:4000],
+        status=str(task.get("status") or "ready")[:64],
+        owner_scope="user",
+        metadata={
+            "primary_agent": task.get("primaryAgent"),
+            "task_type": task.get("taskType"),
+            "requires_human_review": bool(task.get("requiresHumanReview", False)),
+            "has_verification_contract": task.get("outputVerificationContract") is not None,
+        },
+    )
+
+
+def _job_to_normalized(job: Mapping[str, Any], *, provider_id: str) -> NormalizedWorkflowDefinition:
+    steps = list(job.get("steps") or [])
+    nodes: list[NormalizedWorkflowNode] = []
+    edges: list[NormalizedWorkflowEdge] = []
+    for idx, step in enumerate(steps):
+        if not isinstance(step, Mapping):
+            continue
+        node_id = f"step-{idx}"
+        task_id = str(step.get("task_definition_id") or "")
+        raw_inputs = list(step.get("inputs") or [])
+        bindings = tuple(
+            NormalizedWorkflowBinding(
+                name=str(item["name"]),
+                source_node_id=f"step-{int(item['source_step'])}",
+                field=str(item["field"]),
+                path=str(item["path"]) if item.get("path") is not None else None,
+                value_type=str(item.get("type") or "string"),
+                required=bool(item.get("required", True)),
+            )
+            for item in raw_inputs
+            if isinstance(item, Mapping)
+            and item.get("name")
+            and item.get("source_step") is not None
+            and item.get("field")
+        )
+        nodes.append(
+            NormalizedWorkflowNode(
+                node_id=node_id,
+                capability_id=f"karen.task.{task_id}" if task_id else "karen.task",
+                title=str(step.get("task_name") or f"Step {idx + 1}")[:240],
+                provider_id=provider_id,
+                config={
+                    "task_definition_id": task_id,
+                    "instructions": step.get("instructions"),
+                    "condition_source_step": step.get("condition_source_step"),
+                    "condition_field": step.get("condition_field"),
+                    "else_task_definition_id": step.get("else_task_definition_id"),
+                },
+                inputs=bindings,
+            )
+        )
+        if idx > 0:
+            cond_source = step.get("condition_source_step")
+            cond_field = step.get("condition_field")
+            if cond_source is not None and cond_field:
+                edges.append(
+                    NormalizedWorkflowEdge(
+                        edge_id=f"edge-cond-{int(cond_source)}-{idx}",
+                        source_node_id=f"step-{int(cond_source)}",
+                        target_node_id=node_id,
+                        condition_field=str(cond_field)[:64],
+                        label=f"if {cond_field}",
+                    )
+                )
+            else:
+                edges.append(
+                    NormalizedWorkflowEdge(
+                        edge_id=f"edge-seq-{idx - 1}-{idx}",
+                        source_node_id=f"step-{idx - 1}",
+                        target_node_id=node_id,
+                    )
+                )
+    return NormalizedWorkflowDefinition(
+        workflow_id=str(job["id"]),
+        provider_id=provider_id,
+        name=str(job.get("name") or job.get("id") or "Untitled workflow")[:240],
+        description=str(job.get("description") or "")[:4000],
+        nodes=tuple(nodes),
+        edges=tuple(edges),
+        revision=1,
+        read_only=True,
+        schema_version="1.0.0",
+    )
+
+
+class KarenNativeTaskProvider:
+    """First-party TaskProviderAdapter backed by AutomationDefinitionService."""
+
+    provider_id = "karen-tasks"
+
+    def __init__(self, service: Optional[AutomationDefinitionService] = None) -> None:
+        self._service = service or get_automation_definition_service()
+
+    def capabilities(self) -> TaskCapabilitySet:
+        return TaskCapabilitySet(
+            supports_create=True,
+            supports_read=True,
+            supports_update=False,
+            supports_delete=True,
+            supports_search=True,
+            supports_acceptance_criteria=True,
+            supports_subagents=True,
+            supports_verification_contracts=True,
+        )
+
+    async def validate_config(self, settings: Mapping[str, Any]) -> None:
+        return None
+
+    async def health(self, *, connection: AutomationProviderConnection) -> Mapping[str, Any]:
+        return {
+            "provider_id": self.provider_id,
+            "deployment": "builtin",
+            "healthy": True,
+            "enabled": bool(connection.enabled),
+        }
+
+    async def list_tasks(
+        self,
+        *,
+        connection: AutomationProviderConnection,
+        user: Optional[UserData] = None,
+    ) -> tuple[NormalizedTaskRecord, ...]:
+        principal = _require_user(user, connection=connection)
+        rows = await self._service.list_tasks(user=principal)
+        return tuple(_task_to_normalized(row, provider_id=self.provider_id) for row in rows)
+
+    async def get_task(
+        self,
+        *,
+        connection: AutomationProviderConnection,
+        task_id: str,
+        user: Optional[UserData] = None,
+    ) -> Optional[NormalizedTaskRecord]:
+        principal = _require_user(user, connection=connection)
+        try:
+            row = await self._service.get_task(task_id, user=principal)
+        except AutomationNotFoundError:
+            return None
+        return _task_to_normalized(row, provider_id=self.provider_id)
+
+    async def create_task(
+        self,
+        *,
+        connection: AutomationProviderConnection,
+        payload: Mapping[str, Any],
+        user: Optional[UserData] = None,
+    ) -> NormalizedTaskRecord:
+        principal = _require_user(user, connection=connection)
+        created = await self._service.create_task(dict(payload), user=principal)
+        return _task_to_normalized(created, provider_id=self.provider_id)
+
+    async def update_task(
+        self,
+        *,
+        connection: AutomationProviderConnection,
+        task_id: str,
+        payload: Mapping[str, Any],
+        user: Optional[UserData] = None,
+    ) -> NormalizedTaskRecord:
+        raise AutomationUnsupportedOperationError(
+            "karen-tasks does not yet support in-place task updates"
+        )
+
+    async def delete_task(
+        self,
+        *,
+        connection: AutomationProviderConnection,
+        task_id: str,
+        user: Optional[UserData] = None,
+    ) -> None:
+        principal = _require_user(user, connection=connection)
+        await self._service.delete_task(task_id, user=principal)
+
+    async def search_tasks(
+        self,
+        *,
+        connection: AutomationProviderConnection,
+        query: str,
+        user: Optional[UserData] = None,
+    ) -> tuple[NormalizedTaskRecord, ...]:
+        needle = str(query or "").strip().lower()
+        tasks = await self.list_tasks(connection=connection, user=user)
+        if not needle:
+            return tasks
+        return tuple(
+            task
+            for task in tasks
+            if needle in task.title.lower() or needle in task.description.lower()
+        )
+
+
+class KarenNativeWorkflowProvider:
+    """First-party WorkflowProviderAdapter backed by JobService."""
+
+    provider_id = "karen-jobs"
+
+    def __init__(
+        self,
+        job_service: Optional[JobService] = None,
+        task_service: Optional[AutomationDefinitionService] = None,
+    ) -> None:
+        self._jobs = job_service or get_job_service()
+        self._tasks = task_service or get_automation_definition_service()
+
+    def capabilities(self) -> WorkflowCapabilitySet:
+        return WorkflowCapabilitySet(
+            supports_create=True,
+            supports_read=True,
+            supports_edit=False,
+            supports_validate=True,
+            supports_import=True,
+            supports_export=True,
+            supports_execute=True,
+            supports_cancel=False,
+            supports_resume=False,
+            supports_scheduling=True,
+            supports_human_approval=False,
+            supports_typed_bindings=True,
+            supports_conditional_branching=True,
+            supports_graph_positions=False,
+        )
+
+    async def discover_capabilities(
+        self,
+        *,
+        connection: AutomationProviderConnection,
+        user: Optional[UserData] = None,
+    ) -> tuple[AutomationCapabilityDescriptor, ...]:
+        principal = _require_user(user, connection=connection)
+        tasks = await self._tasks.list_tasks(user=principal)
+        descriptors: list[AutomationCapabilityDescriptor] = []
+        for task in tasks:
+            task_id = str(task["id"])
+            contract = task.get("outputVerificationContract")
+            descriptors.append(
+                AutomationCapabilityDescriptor(
+                    capability_id=f"karen.task.{task_id}",
+                    category=AutomationCapabilityCategory.ACTION,
+                    display_name=str(task.get("name") or task_id)[:120],
+                    description=str(task.get("description") or "")[:512],
+                    input_schema={"type": "object", "properties": {"instructions": {"type": "string"}}},
+                    output_schema=dict(contract) if isinstance(contract, Mapping) else {},
+                    requires_approval=bool(task.get("requiresHumanReview", False)),
+                    supported=not bool(task.get("requiresHumanReview", False)),
+                )
+            )
+        return tuple(descriptors)
+
+    async def validate_config(self, settings: Mapping[str, Any]) -> None:
+        return None
+
+    async def health(self, *, connection: AutomationProviderConnection) -> Mapping[str, Any]:
+        return {
+            "provider_id": self.provider_id,
+            "deployment": "builtin",
+            "healthy": True,
+            "enabled": bool(connection.enabled),
+        }
+
+    async def list_workflows(
+        self,
+        *,
+        connection: AutomationProviderConnection,
+        user: Optional[UserData] = None,
+    ) -> tuple[NormalizedWorkflowDefinition, ...]:
+        principal = _require_user(user, connection=connection)
+        jobs = await self._jobs.list_jobs(principal)
+        return tuple(_job_to_normalized(job, provider_id=self.provider_id) for job in jobs)
+
+    async def get_workflow(
+        self,
+        *,
+        connection: AutomationProviderConnection,
+        workflow_id: str,
+        user: Optional[UserData] = None,
+    ) -> Optional[NormalizedWorkflowDefinition]:
+        principal = _require_user(user, connection=connection)
+        job = await self._jobs.get_job(workflow_id, principal)
+        return _job_to_normalized(job, provider_id=self.provider_id) if job is not None else None
+
+    async def create_workflow(
+        self,
+        *,
+        connection: AutomationProviderConnection,
+        definition: NormalizedWorkflowDefinition,
+        user: Optional[UserData] = None,
+    ) -> NormalizedWorkflowDefinition:
+        principal = _require_user(user, connection=connection)
+        steps = []
+        for node in definition.nodes:
+            cfg = node.config
+            step_payload: dict[str, Any] = {
+                "task_definition_id": str(cfg.get("task_definition_id") or node.capability_id.removeprefix("karen.task.")),
+            }
+            if cfg.get("instructions") is not None:
+                step_payload["instructions"] = cfg["instructions"]
+            if node.inputs:
+                step_payload["inputs"] = [
+                    {
+                        "name": binding.name,
+                        "source_step": int(binding.source_node_id.removeprefix("step-")),
+                        "field": binding.field,
+                        **({"path": binding.path} if binding.path is not None else {}),
+                        "type": binding.value_type,
+                        "required": binding.required,
+                    }
+                    for binding in node.inputs
+                ]
+            steps.append(step_payload)
+        created = await self._jobs.create_job(
+            {
+                "name": definition.name,
+                "description": definition.description,
+                "steps": steps,
+                "trigger": "Manual Run",
+            },
+            user_context=principal,
+        )
+        return _job_to_normalized(created, provider_id=self.provider_id)
+
+    async def update_workflow(
+        self,
+        *,
+        connection: AutomationProviderConnection,
+        workflow_id: str,
+        definition: NormalizedWorkflowDefinition,
+        user: Optional[UserData] = None,
+    ) -> NormalizedWorkflowDefinition:
+        raise AutomationUnsupportedOperationError(
+            "karen-jobs does not yet support in-place workflow editing (scheduled for KAS-UX-02)"
+        )
+
+    async def validate_workflow(
+        self,
+        *,
+        connection: AutomationProviderConnection,
+        definition: NormalizedWorkflowDefinition,
+    ) -> tuple[str, ...]:
+        errors: list[str] = []
+        if not definition.nodes:
+            errors.append("Workflow must contain at least one step")
+        seen_ids: set[str] = set()
+        for idx, node in enumerate(definition.nodes):
+            seen_ids.add(node.node_id)
+            for binding in node.inputs:
+                if binding.source_node_id not in seen_ids or binding.source_node_id == node.node_id:
+                    errors.append(
+                        f"Step {idx + 1} binding '{binding.name}' must reference an earlier step"
+                    )
+        return tuple(errors)
+
+    async def execute_workflow(
+        self,
+        *,
+        connection: AutomationProviderConnection,
+        workflow_id: str,
+        execution_request_id: str,
+        user: Optional[UserData] = None,
+    ) -> NormalizedExecutionReceipt:
+        principal = _require_user(user, connection=connection)
+        request_uuid = uuid.UUID(execution_request_id)
+        if request_uuid.version != 4:
+            raise ValueError("A UUIDv4 execution_request_id is required")
+        result = await self._jobs.execute_job(
+            workflow_id, principal, idempotency_key=request_uuid
+        )
+        step_results = list(result.get("results") or result.get("last_results") or [])
+        last_step = step_results[-1] if step_results and isinstance(step_results[-1], Mapping) else {}
+        receipts = tuple(
+            WorkflowBindingReceipt(
+                name=str(item["name"]),
+                source_node_id=f"step-{int(item['source_step'])}",
+                field=str(item["field"]),
+                path=str(item["path"]) if item.get("path") is not None else None,
+                value_type=str(item.get("type") or "string"),
+                sha256=str(item["sha256"]),
+                bytes=int(item["bytes"]),
+                required=bool(item["required"]),
+            )
+            for item in (last_step.get("input_bindings") or [])
+            if isinstance(item, Mapping)
+        )
+        return NormalizedExecutionReceipt(
+            run_id=str(result.get("execution_request_id") or execution_request_id),
+            workflow_id=workflow_id,
+            provider_id=self.provider_id,
+            status=str(result.get("status") or last_step.get("status") or "unknown")[:64],
+            accepted=last_step.get("accepted") if isinstance(last_step.get("accepted"), bool) else None,
+            degraded=bool(last_step.get("degraded", False)),
+            degradation_reason=last_step.get("degradation_reason"),
+            actual_provider=last_step.get("actual_provider"),
+            actual_model=last_step.get("actual_model"),
+            output_text=last_step.get("response"),
+            binding_receipts=receipts,
+            error_code=result.get("error_code"),
+            error_message=result.get("error"),
+            recorded_at=datetime.now(timezone.utc),
+        )
+
+    async def cancel_execution(
+        self,
+        *,
+        connection: AutomationProviderConnection,
+        run_id: str,
+    ) -> NormalizedExecutionReceipt:
+        raise AutomationUnsupportedOperationError(
+            "karen-jobs does not yet support mid-run workflow cancellation"
+        )
+
+    async def get_execution_receipt(
+        self,
+        *,
+        connection: AutomationProviderConnection,
+        run_id: str,
+        user: Optional[UserData] = None,
+    ) -> Optional[NormalizedExecutionReceipt]:
+        return None
+
+
+__all__ = [
+    "KarenNativeTaskProvider",
+    "KarenNativeWorkflowProvider",
+]
