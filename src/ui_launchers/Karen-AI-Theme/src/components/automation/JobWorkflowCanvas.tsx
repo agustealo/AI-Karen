@@ -2,6 +2,8 @@
 
 import React from "react";
 import { ArrowLeft, ArrowRight, Bot, CirclePlay, CopyPlus, Flag, Layers, Maximize2, Minus, Plus, Search, Trash2 } from "lucide-react";
+import { DEFAULT_WORKFLOW_CAPABILITIES, type WorkflowCapabilitySet } from "@/components/automation/providerContracts";
+import { StudioGraphCanvas } from "@/components/automation/StudioGraphCanvas";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -222,10 +224,11 @@ type Props = {
   readOnly?: boolean;
   startLabel?: string;
   conditionsEnabled?: boolean;
+  capabilities?: WorkflowCapabilitySet;
 };
 
-/** The canvas represents the JobService's ordered task references and their typed input bindings. */
-export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRetry, readOnly = false, startLabel = "Manual start", conditionsEnabled = false }: Props) {
+/** The canvas represents the selected workflow provider's ordered steps and typed input bindings. */
+export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRetry, readOnly = false, startLabel = "Manual start", conditionsEnabled = false, capabilities = DEFAULT_WORKFLOW_CAPABILITIES }: Props) {
   const [selected, setSelected] = React.useState<number | null>(null);
   const [query, setQuery] = React.useState("");
   const [zoom, setZoom] = React.useState(1);
@@ -355,6 +358,8 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
     setAddingInput(false);
     setInputDraft(emptyDraft);
   };
+  const effectiveConditionsEnabled = conditionsEnabled && capabilities.supports_conditional_branching;
+  const typedBindingsSupported = capabilities.supports_typed_bindings;
   const activeProblems = !readOnly && active && selected !== null
     ? inputProblemsForStep(active, selected, tasks, byId) : [];
   const connector = <span aria-hidden="true" className="flex w-8 shrink-0 items-center text-muted-foreground"><span className="h-px flex-1 bg-current" /><ArrowRight className="-ml-1 h-3 w-3" /></span>;
@@ -381,17 +386,17 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
             viewport.current?.querySelectorAll<HTMLButtonElement>("button")[index]?.focus();
           }}>Step {index + 1} · {issue}</button>)}
       </div>}
-      <div className={readOnly ? "grid min-w-0 xl:grid-cols-[minmax(0,1fr)_16rem]" : "grid min-w-0 lg:grid-cols-[13rem_minmax(0,1fr)] xl:grid-cols-[13rem_minmax(0,1fr)_16rem]"}>
+      <div className={readOnly ? "grid min-w-0 xl:grid-cols-[minmax(0,1fr)_360px]" : "grid min-w-0 lg:grid-cols-[272px_minmax(0,1fr)] xl:grid-cols-[272px_minmax(0,1fr)_360px]"}>
         {!readOnly && <aside className="min-w-0 space-y-3 border-b p-4 lg:border-b-0 lg:border-r">
-          <h4 className="flex items-center gap-2 text-sm font-semibold"><Layers className="h-4 w-4" /> Task library</h4>
+          <h4 className="flex items-center gap-2 text-sm font-semibold"><Layers className="h-4 w-4" /> Capability &amp; task library</h4>
           <div className="relative">
             <Search className="absolute left-2.5 top-3 h-4 w-4 text-muted-foreground" />
             <Input aria-label="Search task library" placeholder="Search tasks" className="pl-8" value={query} onChange={e => setQuery(e.target.value)} />
           </div>
           {libraryState === "loading" ? <p role="status" className="text-sm text-muted-foreground">Loading tasks…</p> :
             libraryState === "unavailable" ? <div className="space-y-2"><p role="status" className="text-sm">Task library unavailable.</p><Button type="button" variant="outline" size="sm" onClick={onRetry}>Retry</Button></div> :
-            matches.length === 0 ? <p className="text-sm text-muted-foreground">{query ? "No matching tasks." : "Create a task in Task Management first."}</p> :
-            <div className="max-h-72 space-y-2 overflow-y-auto">
+            matches.length === 0 ? <p className="text-sm text-muted-foreground">{query ? "No matching tasks." : "No saved capabilities available yet."}</p> :
+            <div className="max-h-96 space-y-2 overflow-y-auto">
               {matches.map(task => <div key={task.id} className="rounded-lg border bg-background p-2.5">
                 <p className="break-words text-sm font-medium">{task.name}</p>
                 {task.primaryAgent && <p className="break-words text-xs text-muted-foreground">{task.primaryAgent}</p>}
@@ -403,24 +408,33 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
               </div>)}
             </div>}
         </aside>}
-        <div ref={viewport} className="min-h-64 min-w-0 overflow-auto bg-muted/30 p-4" style={{ backgroundImage: "radial-gradient(hsl(var(--muted-foreground) / 0.22) 1px, transparent 1px)", backgroundSize: "20px 20px" }}>
-          <div ref={stage} className="flex min-h-56 w-max items-center py-6" style={{ zoom }}>
-            <div className="flex items-center gap-2 rounded-full border bg-background px-3 py-2 text-xs font-medium"><CirclePlay className="h-4 w-4 text-primary" /> {startLabel}</div>
-            {tasks.map((task, index) => <React.Fragment key={`${task.id}-${index}`}>
+        <div className="min-w-0 space-y-3 bg-muted/30 p-4">
+          <StudioGraphCanvas
+            tasks={tasks}
+            selectedIndex={selected ?? -1}
+            onSelectStep={(idx) => setSelected(idx)}
+            readOnly={readOnly}
+            supportsGraphPositions={capabilities.supports_graph_positions}
+          />
+          <div ref={viewport} className="min-w-0 overflow-auto rounded-lg border bg-background/70 px-3 py-2" style={{ backgroundImage: "radial-gradient(hsl(var(--muted-foreground) / 0.22) 1px, transparent 1px)", backgroundSize: "20px 20px" }}>
+            <div ref={stage} className="flex w-max items-center py-2" style={{ zoom }}>
+              <div className="flex items-center gap-2 rounded-full border bg-background px-3 py-2 text-xs font-medium"><CirclePlay className="h-4 w-4 text-primary" /> {startLabel}</div>
+              {tasks.map((task, index) => <React.Fragment key={`${task.id}-${index}`}>
+                {connector}
+                <button type="button" aria-pressed={selected === index} aria-label={`Step ${index + 1}: ${task.name}`} onClick={() => setSelected(index)}
+                  className={`w-44 shrink-0 rounded-xl border bg-background p-3 text-left shadow-sm transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary ${selected === index ? "border-primary ring-2 ring-primary/30" : "hover:border-primary/60"}`}>
+                  <span className="mb-2 flex items-center gap-2 text-xs font-medium text-muted-foreground"><Layers className="h-4 w-4 text-primary" /> Step {index + 1}</span>
+                  <span className="block break-words text-sm font-semibold">{task.name}</span>
+                  {task.when && <span className="mt-2 block break-words border-t pt-2 text-xs">If step {task.when.source_step + 1} · {task.when.field} = {String(task.when.equals)}<span className="mt-1 block text-muted-foreground">Otherwise · {task.else_task_id ? byId.get(task.else_task_id)?.name || "Unavailable task" : "Choose a task"}</span></span>}
+                  {!!task.inputs?.length && <span className="mt-2 block break-words border-t pt-2 text-xs">Uses {task.inputs.length} input{task.inputs.length === 1 ? "" : "s"} · {task.inputs.map(input => input.name).join(", ")}</span>}
+                  <span className="mt-2 flex items-center gap-1 break-words text-xs text-muted-foreground"><Bot className="h-3 w-3 shrink-0" /> {task.primaryAgent || "Task default agent"}</span>
+                </button>
+              </React.Fragment>)}
               {connector}
-              <button type="button" aria-pressed={selected === index} aria-label={`Step ${index + 1}: ${task.name}`} onClick={() => setSelected(index)}
-                className={`w-44 shrink-0 rounded-xl border bg-background p-3 text-left shadow-sm transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary ${selected === index ? "border-primary ring-2 ring-primary/30" : "hover:border-primary/60"}`}>
-                <span className="mb-2 flex items-center gap-2 text-xs font-medium text-muted-foreground"><Layers className="h-4 w-4 text-primary" /> Step {index + 1}</span>
-                <span className="block break-words text-sm font-semibold">{task.name}</span>
-                {task.when && <span className="mt-2 block break-words border-t pt-2 text-xs">If step {task.when.source_step + 1} · {task.when.field} = {String(task.when.equals)}<span className="mt-1 block text-muted-foreground">Otherwise · {task.else_task_id ? byId.get(task.else_task_id)?.name || "Unavailable task" : "Choose a task"}</span></span>}
-                {!!task.inputs?.length && <span className="mt-2 block break-words border-t pt-2 text-xs">Uses {task.inputs.length} input{task.inputs.length === 1 ? "" : "s"} · {task.inputs.map(input => input.name).join(", ")}</span>}
-                <span className="mt-2 flex items-center gap-1 break-words text-xs text-muted-foreground"><Bot className="h-3 w-3 shrink-0" /> {task.primaryAgent || "Task default agent"}</span>
-              </button>
-            </React.Fragment>)}
-            {connector}
-            <div className="flex items-center gap-2 rounded-full border bg-background px-3 py-2 text-xs font-medium"><Flag className="h-4 w-4 text-muted-foreground" /> End</div>
+              <div className="flex items-center gap-2 rounded-full border bg-background px-3 py-2 text-xs font-medium"><Flag className="h-4 w-4 text-muted-foreground" /> End</div>
+            </div>
+            {!tasks.length && <p className="pb-2 text-center text-sm text-muted-foreground">Add a capability from the library to begin.</p>}
           </div>
-          {!tasks.length && <p className="pb-2 text-center text-sm text-muted-foreground">Add a saved task from the library to begin.</p>}
         </div>
         <aside aria-label="Step inspector" className="min-w-0 space-y-3 border-t p-4 xl:border-l xl:border-t-0">
           <h4 className="text-sm font-semibold">Step inspector</h4>
@@ -457,12 +471,14 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
                 ? "No values are bound from earlier steps."
                 : "Bind an earlier step's output to pass data into this step."}</p>}
               {activeProblems.length > 0 && <p role="alert" className="break-words text-xs font-medium text-destructive">{activeProblems.join(" ")}</p>}
-              {!readOnly && !addingInput && (active.inputs?.length ?? 0) < MAX_STEP_INPUTS &&
+              {!readOnly && typedBindingsSupported && !addingInput && (active.inputs?.length ?? 0) < MAX_STEP_INPUTS &&
                 <Button type="button" variant="outline" size="sm" disabled={!bindSources.length}
                   onClick={() => setAddingInput(true)}><Plus className="mr-1 h-3 w-3" /> Add input</Button>}
-              {!readOnly && !addingInput && (active.inputs?.length ?? 0) >= MAX_STEP_INPUTS &&
+              {!readOnly && typedBindingsSupported && !addingInput && (active.inputs?.length ?? 0) >= MAX_STEP_INPUTS &&
                 <p className="text-xs text-muted-foreground">This step already binds the maximum of {MAX_STEP_INPUTS} inputs.</p>}
-              {!readOnly && addingInput && <div className="space-y-2 rounded-lg border p-2">
+              {!readOnly && !typedBindingsSupported &&
+                <p className="text-xs text-muted-foreground">Typed step input bindings are not supported by the active provider.</p>}
+              {!readOnly && typedBindingsSupported && addingInput && <div className="space-y-2 rounded-lg border p-2">
                 <div className="space-y-1">
                   <Label htmlFor="input-source-step">Bind from step</Label>
                   <select id="input-source-step" className="w-full rounded-md border bg-background p-2 text-sm" value={inputDraft.step}
@@ -527,9 +543,9 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
               {alternate?.primaryAgent && <p>Alternate agent · {alternate.primaryAgent}</p>}
               <p>Missing or invalid output stops the job.</p>
               {!readOnly && active.instructions?.trim() && <p className="font-semibold">Your override applies to both tasks.</p>}
-              {!readOnly && !conditionsEnabled && <Button type="button" variant="outline" size="sm" onClick={() => updateCondition(null)}>Remove condition</Button>}
+              {!readOnly && !effectiveConditionsEnabled && <Button type="button" variant="outline" size="sm" onClick={() => updateCondition(null)}>Remove condition</Button>}
             </div>}
-            {!readOnly && conditionsEnabled && <div className="space-y-2 rounded-lg border p-2">
+            {!readOnly && effectiveConditionsEnabled && <div className="space-y-2 rounded-lg border p-2">
               <Label htmlFor="condition-source">Run condition</Label>
               <select id="condition-source" className="w-full rounded-md border bg-background p-2 text-sm"
                 disabled={referenced(selected) || (!sources.length && !active.when)} value={active.when ? String(active.when.source_step) : ""}

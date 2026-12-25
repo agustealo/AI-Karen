@@ -14,6 +14,7 @@ import { Workflow, PlusCircle, Trash2, Info, Play, Bot, Network, CalendarClock, 
 import { JobScheduleDialog } from "@/components/automation/JobScheduleDialog";
 import { JobTemplateImportDialog } from "@/components/automation/JobTemplateImportDialog";
 import { JobWorkflowCanvas, workflowIssues, type WorkflowTask, type JobCondition, type JobStepInput, type LibraryTask } from "@/components/automation/JobWorkflowCanvas";
+import { activeTaskProvider, activeWorkflowProvider, fetchAutomationProviders, workflowCapabilitiesFor, type AutomationProviderState } from "@/components/automation/providerContracts";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -109,6 +110,18 @@ interface JobTask {
   inputs?: JobStepInput[] | null;
 }
 
+function jobTasksToWorkflow(job: Job): WorkflowTask[] {
+  return (job.tasks || []).map((task, index) => ({
+    id: task.task_id || `unavailable-${index}`,
+    name: task.name || "Unavailable task",
+    instructions: task.instructions || "",
+    primaryAgent: task.primaryAgent || undefined,
+    when: task.when,
+    else_task_id: task.else_task_id,
+    inputs: task.inputs && task.inputs.length ? task.inputs : undefined,
+  }));
+}
+
 type Task = LibraryTask;
 /**
  * @file SequencesPage.tsx
@@ -130,6 +143,8 @@ export default function SequencesPage() {
   const [pendingExports, setPendingExports] = React.useState<ReadonlySet<string>>(new Set());
   const [templateNotice, setTemplateNotice] = React.useState<{ scope: ApiPrincipalScope; message: string } | null>(null);
   const [importOpen, setImportOpen] = React.useState(false);
+  const [providerState, setProviderState] = React.useState<AutomationProviderState>({ status: "loading" });
+  const [studioJob, setStudioJob] = React.useState<Job | null>(null);
   const evidenceRevision = React.useRef(0);
   const [evidence, setEvidence] = React.useState<{
     scope: ApiPrincipalScope; jobId: string; loading: boolean;
@@ -503,15 +518,66 @@ export default function SequencesPage() {
   };
 
 
+  React.useEffect(() => {
+    let active = true;
+    if (!isAuthenticated) {
+      setProviderState({ status: "denied", reason: "Sign in to inspect automation providers." });
+      return;
+    }
+    setProviderState({ status: "loading" });
+    void fetchAutomationProviders().then((next) => {
+      if (active) setProviderState(next);
+    });
+    return () => { active = false; };
+  }, [isAuthenticated, principal]);
+
+  const activeCapabilities = workflowCapabilitiesFor(providerState);
+  const taskProviderInfo = activeTaskProvider(providerState);
+  const workflowProviderInfo = activeWorkflowProvider(providerState);
+
   return (
     <>
       <div className="karen-automation karen-automation-workflow space-y-6">
         <AutomationWorkflowHeader
           icon={Workflow}
-          section="SEQUENCE WORKFLOWS"
-          title="Jobs"
-          description="Orchestrate multiple tasks into a single persistent workflow."
+          section="AUTOMATION STUDIO"
+          title="Automation Studio"
+          description="Compose, inspect, and monitor provider-governed workflows."
         />
+
+        <div
+          aria-label="Automation Studio workspace toolbar"
+          className="flex min-h-[56px] flex-wrap items-center justify-between gap-3 rounded-xl border bg-card px-4 py-2 shadow-sm"
+        >
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {providerState.status === "ready" ? (
+              <>
+                <Badge variant="outline">
+                  Tasks: {taskProviderInfo?.display_name ?? providerState.data.selection.task_provider_id}
+                </Badge>
+                <Badge variant="outline">
+                  Workflows: {workflowProviderInfo?.display_name ?? providerState.data.selection.workflow_provider_id}
+                </Badge>
+                <span className="text-muted-foreground">
+                  {workflowProviderInfo?.first_party ? "First-party" : "Extension"} · {workflowProviderInfo?.status ?? "active"}
+                </span>
+              </>
+            ) : providerState.status === "denied" ? (
+              <span data-testid="automation-provider-status" className="text-muted-foreground">{providerState.reason}</span>
+            ) : providerState.status === "unavailable" ? (
+              <span data-testid="automation-provider-status" className="text-muted-foreground">{providerState.reason}</span>
+            ) : (
+              <span data-testid="automation-provider-status" className="text-muted-foreground">Checking automation providers…</span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            {studioJob && (
+              <Button type="button" variant="outline" size="sm" onClick={() => setStudioJob(null)}>
+                New workflow draft
+              </Button>
+            )}
+          </div>
+        </div>
         
         {errorMsg && (
           <Alert variant="destructive">
@@ -520,35 +586,55 @@ export default function SequencesPage() {
           </Alert>
         )}
 
-        <Card className="karen-automation-card">
-          <CardHeader>
-            <CardTitle>Create job</CardTitle>
-            <CardDescription>Compose a sequence of saved tasks. Saving creates a manual job; it does not schedule or run it.</CardDescription>
-          </CardHeader>
-          <fieldset disabled={creatingOwners.has(principal)} className="min-w-0">
-          <CardContent className="space-y-4">
-            <div className="grid gap-4 md:grid-cols-2">
-              <div className="space-y-1.5">
-                <Label htmlFor="job-name">Job name</Label>
-                <Input id="job-name" placeholder="e.g. Daily content pipeline" value={formOwner === principal ? jobName : ""} onChange={e => setJobName(e.target.value)} />
+        {studioJob ? (
+          <section aria-label="Read-only workflow studio" className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/40 px-4 py-2.5 text-sm">
+              <div>
+                <span className="font-semibold">{studioJob.name}</span>
+                <span className="ml-2 text-xs text-muted-foreground">
+                  Read-only workflow — in-place editing arrives in KAS-UX-02.
+                </span>
               </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="job-desc">Description</Label>
-                <Textarea id="job-desc" rows={2} placeholder="Describe the goal of this job." value={formOwner === principal ? jobDescription : ""} onChange={e => setJobDescription(e.target.value)} />
-              </div>
+              <Badge variant="outline">Read-only</Badge>
             </div>
+            <JobWorkflowCanvas
+              tasks={jobTasksToWorkflow(studioJob)}
+              library={visibleTasks}
+              libraryState={isTasksLoading || isAuthLoading ? "loading" : verifiedTasks ? "ready" : "unavailable"}
+              readOnly
+              capabilities={activeCapabilities}
+              conditionsEnabled={conditionsQualified}
+              onChange={() => {}}
+              onRetry={() => void fetchTasks()}
+            />
+          </section>
+        ) : (
+        <section aria-label="New workflow studio" className="space-y-4">
+          <div className="grid gap-4 rounded-xl border bg-card p-4 md:grid-cols-2">
+            <div className="space-y-1.5">
+              <Label htmlFor="job-name">Job name</Label>
+              <Input id="job-name" placeholder="e.g. Daily content pipeline" value={formOwner === principal ? jobName : ""} onChange={e => setJobName(e.target.value)} />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="job-desc">Description</Label>
+              <Textarea id="job-desc" rows={2} placeholder="Describe the goal of this job." value={formOwner === principal ? jobDescription : ""} onChange={e => setJobDescription(e.target.value)} />
+            </div>
+          </div>
+          <fieldset disabled={creatingOwners.has(principal)} className="min-w-0 space-y-4">
             <JobWorkflowCanvas key={principal} tasks={visibleJobTasks} library={visibleTasks} conditionsEnabled={conditionsQualified}
+              capabilities={activeCapabilities}
               libraryState={isTasksLoading || isAuthLoading ? "loading" : verifiedTasks ? "ready" : "unavailable"}
               onRetry={() => void fetchTasks()}
               onChange={next => { if (principalRef.current === principal && formOwner === principal && verifiedTasks) setNewJobTasks(next); }} />
-          </CardContent>
-          <CardFooter>
-            <Button onClick={() => void handleCreateJob()} disabled={!principal || !verifiedTasks || formOwner !== principal || !visibleJobTasks.length || !jobName.trim() || !jobDescription.trim() || invalidSteps || creatingOwners.has(principal)}>
-              <PlusCircle className="mr-2 h-4 w-4" /> {creatingOwners.has(principal) ? "Saving…" : "Save job definition"}
-            </Button>
-          </CardFooter>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs text-muted-foreground">Saving creates a manual workflow; it does not schedule or run it.</span>
+              <Button onClick={() => void handleCreateJob()} disabled={!principal || !verifiedTasks || formOwner !== principal || !visibleJobTasks.length || !jobName.trim() || !jobDescription.trim() || invalidSteps || creatingOwners.has(principal)}>
+                <PlusCircle className="mr-2 h-4 w-4" /> {creatingOwners.has(principal) ? "Saving…" : "Save job definition"}
+              </Button>
+            </div>
           </fieldset>
-        </Card>
+        </section>
+        )}
 
         <div className="min-w-0">
           {/* Job List */}
@@ -595,6 +681,8 @@ export default function SequencesPage() {
                           onClick={() => void handleExportTemplate(job)}>
                           <Download className="h-4 w-4" />
                         </Button>
+                        <Button variant="ghost" size="sm" aria-label={`Open ${job.name} in Studio`}
+                          onClick={() => setStudioJob(job)}>Open in Studio</Button>
                         <Button variant="ghost" size="icon" aria-label={`View workflow ${job.name}`}
                           onClick={() => setPreviewId(job.id)}><Network className="h-4 w-4" /></Button>
                         <Button variant="ghost" size="icon" aria-label={`Run job ${job.name}`}
@@ -794,11 +882,8 @@ export default function SequencesPage() {
             const job = jobs.find(item => item.id === previewId);
             if (!job) return null;
             return <JobWorkflowCanvas key={job.id} readOnly startLabel={job.trigger || "Start"}
-              tasks={(job.tasks || []).map((task, index) => ({
-                id: task.task_id || `unavailable-${index}`, name: task.name || "Unavailable task",
-                instructions: task.instructions || "", primaryAgent: task.primaryAgent || undefined, when: task.when, else_task_id: task.else_task_id,
-                inputs: task.inputs && task.inputs.length ? task.inputs : undefined,
-              }))}
+              tasks={jobTasksToWorkflow(job)}
+              capabilities={activeCapabilities}
               library={visibleTasks} libraryState={verifiedTasks ? "ready" : "unavailable"} onChange={() => {}} onRetry={() => {}} />;
           })()}
         </DialogContent>
