@@ -396,6 +396,7 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
             readOnly={readOnly}
             supportsGraphPositions={capabilities.supports_graph_positions}
             startLabel={startLabel}
+            libraryById={byId}
           />
         </div>
         <aside aria-label="Step inspector" className="min-w-0 space-y-3 border-t p-4 xl:border-l xl:border-t-0">
