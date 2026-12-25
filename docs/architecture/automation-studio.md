@@ -47,8 +47,8 @@ Karen's native Task Management and Jobs services are transitioning to first-part
 
 | Slice | Responsibility | Status |
 | --- | --- | --- |
-| **KAS-EXT-01** | Audit extension architecture & establish automation provider contracts | In progress (this branch) |
-| **KAS-EXT-02** | Expose native Tasks and Jobs through first-party extension adapters | Pending |
+| **KAS-EXT-01** | Audit extension architecture & establish automation provider contracts | Merged (`#1684`) |
+| **KAS-EXT-02** | Expose native Tasks and Jobs through first-party extension adapters | In progress (this branch) |
 | **KAS-UX-01** | Provider-independent Automation Studio workspace transformation | Pending |
 | **KAS-UX-02** | Editable saved workflow lifecycle & revision protection | Pending |
 | **KAS-02E** | Portable workflow template V2 (provider-neutral + typed bindings) | Pending |
