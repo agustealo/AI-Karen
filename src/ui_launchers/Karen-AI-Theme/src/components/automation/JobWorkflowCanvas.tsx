@@ -1,7 +1,7 @@
 "use client";
 
 import React from "react";
-import { ArrowLeft, ArrowRight, Bot, CirclePlay, CopyPlus, Flag, Layers, Maximize2, Minus, Plus, Search, Trash2 } from "lucide-react";
+import { ArrowLeft, ArrowRight, CopyPlus, Layers, Plus, Search, Trash2 } from "lucide-react";
 import { DEFAULT_WORKFLOW_CAPABILITIES, type WorkflowCapabilitySet } from "@/components/automation/providerContracts";
 import { StudioGraphCanvas } from "@/components/automation/StudioGraphCanvas";
 import { Button } from "@/components/ui/button";
@@ -231,12 +231,9 @@ type Props = {
 export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRetry, readOnly = false, startLabel = "Manual start", conditionsEnabled = false, capabilities = DEFAULT_WORKFLOW_CAPABILITIES }: Props) {
   const [selected, setSelected] = React.useState<number | null>(null);
   const [query, setQuery] = React.useState("");
-  const [zoom, setZoom] = React.useState(1);
   const [addingInput, setAddingInput] = React.useState(false);
   const emptyDraft = { step: "", field: "", path: "", name: "", required: true };
   const [inputDraft, setInputDraft] = React.useState(emptyDraft);
-  const viewport = React.useRef<HTMLDivElement>(null);
-  const stage = React.useRef<HTMLDivElement>(null);
   const active = selected === null ? undefined : tasks[selected];
   const matches = library.filter(task =>
     [task.name, task.description, task.primaryAgent].some(value =>
@@ -293,7 +290,6 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
     if (task.acceptanceCriteria?.trim()) return;
     onChange([...tasks, { id: task.id, name: task.name, primaryAgent: task.primaryAgent }]);
     setSelected(tasks.length);
-    requestAnimationFrame(() => viewport.current?.scrollTo?.({ left: viewport.current.scrollWidth, behavior: "smooth" }));
   };
   const move = (offset: number) => {
     if (selected === null || selected + offset < 0 || selected + offset >= tasks.length) return;
@@ -305,12 +301,6 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
     if (selected === null || referenced(selected)) return;
     const order = tasks.map((_, index) => index).filter(index => index !== selected);
     if (reorder(order)) setSelected(order.length ? Math.min(selected, order.length - 1) : null);
-  };
-  const fit = () => {
-    if (!viewport.current || !stage.current) return;
-    const width = stage.current.offsetWidth;
-    if (width) setZoom(Math.max(0.5, Math.min(1, (viewport.current.clientWidth - 24) / width)));
-    viewport.current.scrollLeft = 0;
   };
   const duplicate = () => {
     if (selected === null || !tasks[selected]) return;
@@ -362,7 +352,6 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
   const typedBindingsSupported = capabilities.supports_typed_bindings;
   const activeProblems = !readOnly && active && selected !== null
     ? inputProblemsForStep(active, selected, tasks, byId) : [];
-  const connector = <span aria-hidden="true" className="flex w-8 shrink-0 items-center text-muted-foreground"><span className="h-px flex-1 bg-current" /><ArrowRight className="-ml-1 h-3 w-3" /></span>;
 
   return (
     <section aria-label="Workflow editor" className="overflow-hidden rounded-xl border bg-card shadow-sm">
@@ -371,20 +360,11 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
           <h3 className="font-semibold">Workflow canvas</h3>
           <p className="text-xs text-muted-foreground">{tasks.length ? `${tasks.length} steps · ${tasks.filter(step => step.when).length} conditions · ${tasks.reduce((count, step) => count + (step.inputs?.length ?? 0), 0)} input bindings` : "Choose the first task to run."}</p>
         </div>
-        <div className="flex items-center gap-1" aria-label="Canvas view controls">
-          <Button type="button" variant="ghost" size="icon" aria-label="Zoom out" disabled={zoom <= 0.5} onClick={() => setZoom(z => Math.max(0.5, z - 0.1))}><Minus className="h-4 w-4" /></Button>
-          <span className="w-12 text-center text-xs tabular-nums">{Math.round(zoom * 100)}%</span>
-          <Button type="button" variant="ghost" size="icon" aria-label="Zoom in" disabled={zoom >= 1.5} onClick={() => setZoom(z => Math.min(1.5, z + 0.1))}><Plus className="h-4 w-4" /></Button>
-          <Button type="button" variant="outline" size="sm" onClick={fit}><Maximize2 className="mr-1 h-4 w-4" /> Fit</Button>
-        </div>
       </div>
       {issues.some(Boolean) && <div aria-label="Steps needing attention" className="space-y-1 border-b bg-muted/40 px-4 py-2">
         {issues.map((issue, index) => issue && <button key={index} type="button"
           className="block text-left text-sm underline underline-offset-4"
-          onClick={() => {
-            setSelected(index);
-            viewport.current?.querySelectorAll<HTMLButtonElement>("button")[index]?.focus();
-          }}>Step {index + 1} · {issue}</button>)}
+          onClick={() => setSelected(index)}>Step {index + 1} · {issue}</button>)}
       </div>}
       <div className={readOnly ? "grid min-w-0 xl:grid-cols-[minmax(0,1fr)_360px]" : "grid min-w-0 lg:grid-cols-[272px_minmax(0,1fr)] xl:grid-cols-[272px_minmax(0,1fr)_360px]"}>
         {!readOnly && <aside className="min-w-0 space-y-3 border-b p-4 lg:border-b-0 lg:border-r">
@@ -408,33 +388,16 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
               </div>)}
             </div>}
         </aside>}
-        <div className="min-w-0 space-y-3 bg-muted/30 p-4">
+        <div className="flex min-w-0 flex-col bg-muted/30 p-4">
           <StudioGraphCanvas
             tasks={tasks}
             selectedIndex={selected ?? -1}
             onSelectStep={(idx) => setSelected(idx)}
             readOnly={readOnly}
             supportsGraphPositions={capabilities.supports_graph_positions}
+            startLabel={startLabel}
+            libraryById={byId}
           />
-          <div ref={viewport} className="min-w-0 overflow-auto rounded-lg border bg-background/70 px-3 py-2" style={{ backgroundImage: "radial-gradient(hsl(var(--muted-foreground) / 0.22) 1px, transparent 1px)", backgroundSize: "20px 20px" }}>
-            <div ref={stage} className="flex w-max items-center py-2" style={{ zoom }}>
-              <div className="flex items-center gap-2 rounded-full border bg-background px-3 py-2 text-xs font-medium"><CirclePlay className="h-4 w-4 text-primary" /> {startLabel}</div>
-              {tasks.map((task, index) => <React.Fragment key={`${task.id}-${index}`}>
-                {connector}
-                <button type="button" aria-pressed={selected === index} aria-label={`Step ${index + 1}: ${task.name}`} onClick={() => setSelected(index)}
-                  className={`w-44 shrink-0 rounded-xl border bg-background p-3 text-left shadow-sm transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary ${selected === index ? "border-primary ring-2 ring-primary/30" : "hover:border-primary/60"}`}>
-                  <span className="mb-2 flex items-center gap-2 text-xs font-medium text-muted-foreground"><Layers className="h-4 w-4 text-primary" /> Step {index + 1}</span>
-                  <span className="block break-words text-sm font-semibold">{task.name}</span>
-                  {task.when && <span className="mt-2 block break-words border-t pt-2 text-xs">If step {task.when.source_step + 1} · {task.when.field} = {String(task.when.equals)}<span className="mt-1 block text-muted-foreground">Otherwise · {task.else_task_id ? byId.get(task.else_task_id)?.name || "Unavailable task" : "Choose a task"}</span></span>}
-                  {!!task.inputs?.length && <span className="mt-2 block break-words border-t pt-2 text-xs">Uses {task.inputs.length} input{task.inputs.length === 1 ? "" : "s"} · {task.inputs.map(input => input.name).join(", ")}</span>}
-                  <span className="mt-2 flex items-center gap-1 break-words text-xs text-muted-foreground"><Bot className="h-3 w-3 shrink-0" /> {task.primaryAgent || "Task default agent"}</span>
-                </button>
-              </React.Fragment>)}
-              {connector}
-              <div className="flex items-center gap-2 rounded-full border bg-background px-3 py-2 text-xs font-medium"><Flag className="h-4 w-4 text-muted-foreground" /> End</div>
-            </div>
-            {!tasks.length && <p className="pb-2 text-center text-sm text-muted-foreground">Add a capability from the library to begin.</p>}
-          </div>
         </div>
         <aside aria-label="Step inspector" className="min-w-0 space-y-3 border-t p-4 xl:border-l xl:border-t-0">
           <h4 className="text-sm font-semibold">Step inspector</h4>
