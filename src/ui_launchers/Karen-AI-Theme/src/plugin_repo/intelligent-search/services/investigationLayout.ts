@@ -1,5 +1,5 @@
 /**
- * KIS-UX-12H: investigation geometry is derived from the space the workspace
+ * KIS-UX-12H/I: investigation geometry is derived from the space the workspace
  * actually has. Breakpoints are not hand-tuned constants; every region that is
  * rendered contributes its own requirement to the decision.
  *
@@ -7,6 +7,12 @@
  *   navigation rail   224px
  *   reading column    >= 540px of text, 24px padding per side, 768px maximum
  *   evidence inspector 240-360px, 288px default
+ *
+ * KIS-UX-12I: the inspector width is clamped to the space that is actually
+ * available *before* the inline arrangement is chosen. Dragging the resize
+ * control can therefore never make the pane disappear mid-interaction; when
+ * the workspace itself cannot host an inline pane the inspector is presented
+ * as the modal dialog instead.
  */
 export const INVESTIGATION_LAYOUT = {
   railWidth: 224,
@@ -25,22 +31,41 @@ export const CENTRE_MIN_WIDTH =
 /** The narrowest container that can hold the rail beside a full reading column. */
 export const RAIL_MIN_WIDTH = INVESTIGATION_LAYOUT.railWidth + CENTRE_MIN_WIDTH;
 
+/** The narrowest container that can host the smallest inline inspector too. */
+export const INLINE_INSPECTOR_MIN_WIDTH = RAIL_MIN_WIDTH + INVESTIGATION_LAYOUT.inspectorMinWidth;
+
 export interface InvestigationLayout {
   /** The rail is shown only when the reading column keeps its minimum width. */
   showRail: boolean;
-  /** The inspector is shown only when rail + reading column + this width fit. */
+  /** True when an inline inspector still leaves the reading minimum intact. */
   showInspector: boolean;
   /** Text width the reading column really receives after padding. */
   readingWidth: number;
-  /** The inspector width the decision was made against (clamped 240-360). */
+  /** Effective inline inspector width after clamping to the available space. */
   inspectorWidth: number;
+  /** Largest inspector width this container can host without shrinking text. */
+  maxInspectorWidth: number;
 }
 
-export function clampInspectorWidth(width: number): number {
+export function clampInspectorWidth(
+  width: number,
+  maxInspectorWidth: number = INVESTIGATION_LAYOUT.inspectorMaxWidth,
+): number {
   if (!Number.isFinite(width)) return INVESTIGATION_LAYOUT.inspectorDefaultWidth;
-  return Math.min(
-    INVESTIGATION_LAYOUT.inspectorMaxWidth,
-    Math.max(INVESTIGATION_LAYOUT.inspectorMinWidth, Math.round(width)),
+  const ceiling = Math.max(INVESTIGATION_LAYOUT.inspectorMinWidth, maxInspectorWidth);
+  return Math.min(ceiling, Math.max(INVESTIGATION_LAYOUT.inspectorMinWidth, Math.round(width)));
+}
+
+/**
+ * The widest the inspector may become in this container while the reading
+ * column keeps 540px of text. Never below the directive minimum.
+ */
+export function maxInspectorWidthFor(containerWidth: number): number {
+  const width = Number.isFinite(containerWidth) ? containerWidth : 0;
+  const available = Math.floor(width - RAIL_MIN_WIDTH);
+  return Math.max(
+    INVESTIGATION_LAYOUT.inspectorMinWidth,
+    Math.min(INVESTIGATION_LAYOUT.inspectorMaxWidth, available),
   );
 }
 
@@ -54,14 +79,17 @@ export function deriveInvestigationLayout(
   requestedInspectorWidth: number = INVESTIGATION_LAYOUT.inspectorDefaultWidth,
 ): InvestigationLayout {
   const width = Number.isFinite(containerWidth) && containerWidth > 0 ? containerWidth : 0;
-  const inspectorWidth = clampInspectorWidth(requestedInspectorWidth);
   const showRail = width >= RAIL_MIN_WIDTH;
+  const showInspector = width >= INLINE_INSPECTOR_MIN_WIDTH;
+  const maxInspectorWidth = maxInspectorWidthFor(width);
+  const inspectorWidth = showInspector
+    ? clampInspectorWidth(requestedInspectorWidth, maxInspectorWidth)
+    : clampInspectorWidth(requestedInspectorWidth);
   const railAllowance = showRail ? INVESTIGATION_LAYOUT.railWidth : 0;
-  const showInspector = width >= RAIL_MIN_WIDTH + inspectorWidth;
   const inspectorAllowance = showInspector ? inspectorWidth : 0;
   const readingWidth = Math.max(
     0,
     width - railAllowance - inspectorAllowance - INVESTIGATION_LAYOUT.centrePadding * 2,
   );
-  return { showRail, showInspector, readingWidth, inspectorWidth };
+  return { showRail, showInspector, readingWidth, inspectorWidth, maxInspectorWidth };
 }

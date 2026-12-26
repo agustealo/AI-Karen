@@ -12,7 +12,7 @@ import { ActivityPanel } from './ActivityPanel';
 import { hasEvidenceTimeline, buildObservedActivity } from '../services/researchLenses';
 import { useContainerWidth } from '../hooks/useContainerWidth';
 import { useDialogFocusTrap } from '../hooks/useDialogFocusTrap';
-import { INVESTIGATION_LAYOUT, clampInspectorWidth, deriveInvestigationLayout } from '../services/investigationLayout';
+import { INVESTIGATION_LAYOUT, deriveInvestigationLayout } from '../services/investigationLayout';
 
 interface ResultsWorkspaceProps {
   state: IntelligentSearchState;
@@ -27,12 +27,10 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
   const [containerRef, containerWidth] = useContainerWidth<HTMLDivElement>();
   // KIS-UX-12H: the arrangement is a function of the measured container and the
   // inspector width the user has actually chosen — never a fixed pixel cutoff.
-  const { showRail, showInspector } = deriveInvestigationLayout(containerWidth, detailsWidth);
+  const { showRail, showInspector, inspectorWidth, maxInspectorWidth } = deriveInvestigationLayout(containerWidth, detailsWidth);
   const inspectorRef = React.useRef<HTMLElement | null>(null);
   const triggerRef = React.useRef<HTMLElement | null>(null);
   const [announcement, setAnnouncement] = useState('');
-  const inspectorIsModal = Boolean(selectedSourceUrl) && !showInspector;
-  useDialogFocusTrap(inspectorRef, inspectorIsModal);
 
   const response = state.response;
   const selectSource = React.useCallback((url: string | null) => {
@@ -65,6 +63,8 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
       closeInspector();
     }
   }, [closeInspector]);
+  const inspectorIsModal = Boolean(selectedSourceUrl) && !showInspector;
+  useDialogFocusTrap(inspectorRef, inspectorIsModal, closeInspector);
   const validTabs = React.useMemo(
     () => {
       const base = response?.evidenceGraph && !modeConfig.resultTabs.includes('graph')
@@ -389,7 +389,7 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
         </div>
 
         {showInspector && showDetails && (
-          <aside id="evidence-inspector" ref={inspectorRef} tabIndex={-1} onKeyDown={handleInspectorKeyDown} aria-label="Evidence inspector" style={{ width: `${clampInspectorWidth(detailsWidth)}px` }} className="shrink-0 overflow-y-auto border-l border-border/60 p-4 focus:outline-none" data-region="evidence-inspector">
+          <aside id="evidence-inspector" ref={inspectorRef} tabIndex={-1} onKeyDown={handleInspectorKeyDown} aria-label="Evidence inspector" style={{ width: `${inspectorWidth}px` }} className="shrink-0 overflow-y-auto border-l border-border/60 p-4 focus:outline-none" data-region="evidence-inspector">
             <div className="space-y-4">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="text-sm font-semibold">Evidence inspector</h2>
@@ -397,7 +397,7 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
                   <X className="h-4 w-4" />
                 </button>
               </div>
-              <label className="flex items-center gap-2 text-xs text-muted-foreground">Details width<input aria-label="Details width" type="range" min={INVESTIGATION_LAYOUT.inspectorMinWidth} max={INVESTIGATION_LAYOUT.inspectorMaxWidth} step={8} value={clampInspectorWidth(detailsWidth)} onChange={event => setDetailsWidth(Number(event.target.value))} className="min-w-0 flex-1" /></label>
+              <label className="flex items-center gap-2 text-xs text-muted-foreground">Details width<input aria-label="Details width" type="range" min={INVESTIGATION_LAYOUT.inspectorMinWidth} max={maxInspectorWidth} step={8} value={inspectorWidth} onChange={event => setDetailsWidth(Number(event.target.value))} className="min-w-0 flex-1" /></label>
               {inspectorBody}
             </div>
           </aside>

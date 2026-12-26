@@ -1,3 +1,20 @@
+/* Locally bundled faces (SIL OFL 1.1; licenses in public/fonts). Latin subset,
+   no runtime CDN. Non-latin glyphs fall back to the application stack. */
+@font-face {
+  font-family: 'Manrope';
+  src: url('/fonts/manrope-latin-var.woff2') format('woff2');
+  font-weight: 200 800;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Inter';
+  src: url('/fonts/inter-latin-var.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
@@ -54,9 +71,7 @@
     --sidebar-primary-foreground: 0 0% 100%;
 
     --font-sans: "Avenir Next", "Segoe UI Variable", "Segoe UI", Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-    /* KIS reference pairing. These are declarations, not installed faces: the
-       approved Manrope/Inter assets must be added to the theme before anyone
-       claims typographic parity. Until then the stack degrades to the app face. */
+    /* KIS reference pairing, bundled locally under the SIL OFL (public/fonts). */
     --font-heading: "Manrope", "Avenir Next", "Segoe UI Variable", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
     --font-body: "Inter", "Avenir Next", "Segoe UI Variable", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
     --font-mono: "SFMono-Regular", "Cascadia Code", "Roboto Mono", Consolas, "Liberation Mono", monospace;

@@ -277,6 +277,7 @@ export function SourcesPanel({ response, selectedSourceUrl, onSelectSource }: Pa
                  <button
                    onClick={() => selectIndex(Math.max(0, activeSourceIndex - 1))}
                    disabled={activeSourceIndex === 0}
+                   aria-label="Previous source"
                    className="p-2 rounded-full border border-border/60 hover:bg-muted disabled:opacity-30 transition-colors"
                  >
                     <AlignLeft className="h-4 w-4 rotate-180" />
@@ -285,6 +286,7 @@ export function SourcesPanel({ response, selectedSourceUrl, onSelectSource }: Pa
                  <button
                    onClick={() => selectIndex(Math.min(sources.length - 1, activeSourceIndex + 1))}
                    disabled={activeSourceIndex === sources.length - 1}
+                   aria-label="Next source"
                    className="p-2 rounded-full border border-border/60 hover:bg-muted disabled:opacity-30 transition-colors"
                  >
                     <AlignLeft className="h-4 w-4" />

@@ -159,3 +159,20 @@ preservation, focus trap and scroll lock) and
    records engineering evidence only.
 
 No merge, deployment or production activation is performed by this slice.
+
+## 10. KIS-UX-12I amendments (2026-12-26)
+
+- **Inspector resizing now clamps instead of disappearing.** The earlier
+  "reject at 1080" rule was mathematically honest but could remove the inline
+  pane while the user dragged its width. `deriveInvestigationLayout` now
+  clamps the requested width to `container - 812`, so the pane stops at the
+  largest width that keeps 540px of text (268px at 1080, 288px at 1100, 360px
+  from 1172). Below 1052 the inline pane is impossible and the inspector is the
+  modal dialog.
+- **The two approved HTML references were imported** to
+  `docs/design/intelligent-search/references/` with recorded SHA-256 checksums.
+  They are immutable design assets, not production runtime.
+- **Manrope and Inter are bundled locally** as latin variable WOFF2 under
+  `src/ui_launchers/Karen-AI-Theme/public/fonts/` with their SIL OFL 1.1
+  licenses; `globals.css` declares both faces and the search surface uses
+  heading/body roles. Browser font loading is asserted by the visual harness.

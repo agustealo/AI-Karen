@@ -5,6 +5,7 @@ import React from 'react';
 import { ResultsWorkspace } from '../src/plugin_repo/intelligent-search/components/ResultsWorkspace';
 import { MODE_CONFIG } from '../src/plugin_repo/intelligent-search/configs/modeConfig';
 import {
+  INLINE_INSPECTOR_MIN_WIDTH,
   RAIL_MIN_WIDTH,
   deriveInvestigationLayout,
 } from '../src/plugin_repo/intelligent-search/services/investigationLayout';
@@ -100,24 +101,33 @@ afterEach(() => {
 });
 
 describe('investigation geometry derives from real requirements', () => {
-  it('never shows the inspector when the reading column would drop below 540px', () => {
-    // 1080 was the rejected constant: rail + inspector leaves 520px of text.
+  it('clamps the inspector instead of letting it vanish mid-resize', () => {
+    // 1080 used to render a 288px inspector and leave only 520px of text.
     const at1080 = deriveInvestigationLayout(1080, 288);
-    expect(at1080.showInspector).toBe(false);
-    expect(at1080.readingWidth).toBeGreaterThanOrEqual(540);
+    expect(at1080.showInspector).toBe(true);
+    expect(at1080.inspectorWidth).toBe(268);
+    expect(at1080.readingWidth).toBe(540);
 
-    // The default inspector becomes affordable exactly when 540px of text fits.
-    const atThreshold = deriveInvestigationLayout(RAIL_MIN_WIDTH + 288, 288);
+    // The smallest inline inspector appears exactly when 240px still fits.
+    const atThreshold = deriveInvestigationLayout(INLINE_INSPECTOR_MIN_WIDTH, 288);
     expect(atThreshold.showInspector).toBe(true);
+    expect(atThreshold.inspectorWidth).toBe(240);
     expect(atThreshold.readingWidth).toBe(540);
-    expect(deriveInvestigationLayout(RAIL_MIN_WIDTH + 287, 288).showInspector).toBe(false);
+    expect(deriveInvestigationLayout(INLINE_INSPECTOR_MIN_WIDTH - 1, 288).showInspector).toBe(false);
   });
 
-  it('responds to the inspector width the user actually chose', () => {
-    expect(deriveInvestigationLayout(1136, 288).showInspector).toBe(true);
-    expect(deriveInvestigationLayout(1136, 360).showInspector).toBe(false);
-    expect(deriveInvestigationLayout(1136, 360).readingWidth).toBeGreaterThanOrEqual(540);
+  it('clamps a requested width to the space the container really has', () => {
+    const wide = deriveInvestigationLayout(1136, 360);
+    expect(wide.showInspector).toBe(true);
+    expect(wide.inspectorWidth).toBe(324);
+    expect(wide.readingWidth).toBe(540);
+
+    // Dragging toward the maximum never expels the pane: it stops at the fit.
+    const fitMax = deriveInvestigationLayout(1136, 288).maxInspectorWidth;
+    expect(fitMax).toBe(324);
+    expect(deriveInvestigationLayout(1136, fitMax).showInspector).toBe(true);
     expect(deriveInvestigationLayout(1136, 120).inspectorWidth).toBe(240);
+    expect(deriveInvestigationLayout(1600, 360).inspectorWidth).toBe(360);
   });
 
   it('holds the reading minimum for every arrangement it claims to support', () => {
@@ -202,5 +212,23 @@ describe('investigation geometry derives from real requirements', () => {
     expect(screen.queryByRole('dialog', { name: 'Evidence inspector' })).toBeNull();
     expect(document.body.style.overflow).toBe('');
     expect(document.activeElement).toBe(trigger);
+  });
+
+  it('closes the narrow dialog from the document when focus is outside it', () => {
+    containerWidth = 700;
+    stubMeasuredWidth(700);
+    render(<ResultsWorkspace state={responseState()} modeConfig={MODE_CONFIG.news} />);
+
+    const trigger = screen.getByRole('button', { name: /show cited source: gleaner/i });
+    fireEvent.click(trigger);
+    expect(screen.getByRole('dialog', { name: 'Evidence inspector' })).toBeTruthy();
+
+    // A viewport change can leave focus on a node that no longer exists; Escape
+    // must still close the modal.
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    fireEvent.keyDown(document, { key: 'Escape' });
+
+    expect(screen.queryByRole('dialog', { name: 'Evidence inspector' })).toBeNull();
+    expect(document.body.style.overflow).toBe('');
   });
 });

@@ -90,6 +90,7 @@ interface MeasuredBox {
 }
 
 interface Geometry {
+  containerWidth: number | null;
   topbar: MeasuredBox | null;
   rail: MeasuredBox | null;
   inspector: MeasuredBox | null;
@@ -98,14 +99,16 @@ interface Geometry {
   readingTextWidth: number | null;
   discoveryColumnWidth: number | null;
   composer: { width: number; height: number; radius: number; paddingTop: number; variant: string } | null;
-  headline: { size: number; weight: number } | null;
-  answer: { size: number; weight: number } | null;
+  headline: { size: number; weight: number; family: string } | null;
+  answer: { size: number; weight: number; family: string } | null;
+  fonts: { manrope: boolean; inter: boolean; bodyFamily: string } | null;
   citationTarget: number | null;
   mobileTarget: number | null;
+  submitTarget: number | null;
 }
 
 async function measure(page: Page): Promise<Geometry> {
-  return page.evaluate(() => {
+  return page.evaluate(async () => {
     const box = (selector: string) => {
       const el = document.querySelector(selector) as HTMLElement | null;
       if (!el) return null;
@@ -116,7 +119,7 @@ async function measure(page: Page): Promise<Geometry> {
       const el = document.querySelector(selector) as HTMLElement | null;
       if (!el) return null;
       const style = getComputedStyle(el);
-      return { size: parseFloat(style.fontSize), weight: Number(style.fontWeight) };
+      return { size: parseFloat(style.fontSize), weight: Number(style.fontWeight), family: style.fontFamily };
     };
     const reading = document.querySelector('[data-region="reading-column"]') as HTMLElement | null;
     let readingColumnWidth: number | null = null;
@@ -131,7 +134,18 @@ async function measure(page: Page): Promise<Geometry> {
     const composerStyle = composer ? getComputedStyle(composer) : null;
     const dialog = document.querySelector('[data-region="evidence-inspector-dialog"]') as HTMLElement | null;
     const close = dialog?.querySelector('button[aria-label="Close evidence inspector"]') as HTMLElement | null;
+    await document.fonts.load('700 32px Manrope');
+    await document.fonts.load('400 16px Inter');
+    const bodyElement = document.querySelector('textarea') || document.body;
+    const bodyFamily = getComputedStyle(bodyElement).fontFamily;
+    const host = document.querySelector('[data-investigation-container-width]') as HTMLElement | null;
     return {
+      fonts: {
+        manrope: document.fonts.check('700 32px Manrope'),
+        inter: document.fonts.check('400 16px Inter'),
+        bodyFamily,
+      },
+      containerWidth: host ? Number(host.dataset.investigationContainerWidth) : null,
       topbar: box('[data-region="investigation-topbar"]'),
       rail: box('[data-region="investigation-rail"]'),
       inspector: box('[data-region="evidence-inspector"]'),
@@ -148,13 +162,17 @@ async function measure(page: Page): Promise<Geometry> {
             variant: composer.dataset.composerVariant ?? '',
           }
         : null,
-      headline: styleOf('main h1'),
+      headline: styleOf('.kis-search-surface h1'),
       answer: styleOf('section[aria-label="Grounded search answer"] h3'),
       citationTarget: (() => {
         const el = document.querySelector('button[aria-label^="Show cited source"]') as HTMLElement | null;
         return el ? el.getBoundingClientRect().height : null;
       })(),
       mobileTarget: close ? close.getBoundingClientRect().height : null,
+      submitTarget: (() => {
+        const el = document.querySelector('[data-region="search-composer"] button[aria-label="Search"]') as HTMLElement | null;
+        return el ? el.getBoundingClientRect().height : null;
+      })(),
     };
   });
 }
@@ -167,6 +185,10 @@ function expectNear(actual: number, expected: number, label: string, tolerance: 
 }
 
 function assertGeometry(state: string, width: number, geometry: Geometry) {
+  expect(geometry.fonts, 'font probe must run').not.toBeNull();
+  expect(geometry.fonts?.manrope, 'bundled Manrope face must load').toBe(true);
+  expect(geometry.fonts?.inter, 'bundled Inter face must load').toBe(true);
+  expect(geometry.fonts?.bodyFamily ?? '', 'body text must use the bundled Inter face').toContain('Inter');
   if (!state.startsWith('discovery')) {
     expect(geometry.topbar, 'investigation top bar must exist').not.toBeNull();
     if (width >= 768 && geometry.topbar) {
@@ -176,7 +198,13 @@ function assertGeometry(state: string, width: number, geometry: Geometry) {
       expectNear(geometry.rail.width, DESIGN_TOKENS.investigation.railWidth, 'navigation rail');
     }
     if (geometry.inspector) {
-      expectNear(geometry.inspector.width, DESIGN_TOKENS.investigation.inspectorWidth, 'evidence inspector');
+      // The pane is clamped to the space the container can host; at comfortable
+      // widths the directive default (288px) must be what is rendered.
+      expect(geometry.inspector.width).toBeGreaterThanOrEqual(DESIGN_TOKENS.investigation.inspectorMinWidth - TOLERANCES.regionPx);
+      expect(geometry.inspector.width).toBeLessThanOrEqual(DESIGN_TOKENS.investigation.inspectorMaxWidth + TOLERANCES.regionPx);
+      if ((geometry.containerWidth ?? 0) >= 1100) {
+        expectNear(geometry.inspector.width, DESIGN_TOKENS.investigation.inspectorWidth, 'evidence inspector');
+      }
       expect(geometry.readingTextWidth, 'reading column must be measured').not.toBeNull();
       if (geometry.readingTextWidth != null) {
         expect(
@@ -213,8 +241,14 @@ function assertGeometry(state: string, width: number, geometry: Geometry) {
       expectNear(geometry.composer.paddingTop, DESIGN_TOKENS.discovery.composerPadding, 'composer padding', 1);
     }
   }
+  if (geometry.headline) {
+    expect(geometry.headline.family, 'headline must use the bundled Manrope face').toContain('Manrope');
+  }
+  if (geometry.answer) {
+    expect(geometry.answer.family, 'answer heading must use the bundled Manrope face').toContain('Manrope');
+  }
   if (width === 390) {
-    const target = geometry.citationTarget ?? geometry.mobileTarget;
+    const target = geometry.citationTarget ?? geometry.mobileTarget ?? geometry.submitTarget;
     expect(target, 'a mobile interaction target must be measurable at 390').not.toBeNull();
     expect(target ?? 0).toBeGreaterThanOrEqual(DESIGN_TOKENS.interaction.mobileTarget);
   }

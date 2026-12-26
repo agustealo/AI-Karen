@@ -5,17 +5,24 @@ import React from 'react';
  * it closes. Used by the narrow-width evidence inspector, which is a real
  * modal (`role="dialog"`, `aria-modal="true"`), not a side pane.
  *
- * Escape handling stays with the caller so both arrangements close through the
- * same `closeInspector` path and return focus to the triggering citation.
+ * KIS-UX-12I: the dialog also takes focus when it opens and listens for Escape
+ * at the document level. A viewport change can mount the dialog while focus is
+ * still on the (now unmounted) inline pane; without this, Escape reached the
+ * page instead of the dialog and the modal could not be dismissed.
  */
 export function useDialogFocusTrap(
   ref: React.RefObject<HTMLElement | null>,
   active: boolean,
+  onEscape?: () => void,
 ) {
   React.useEffect(() => {
     if (!active) return;
     const dialog = ref.current;
     if (!dialog) return;
+
+    if (!dialog.contains(document.activeElement)) {
+      dialog.focus();
+    }
 
     const focusable = () => Array.from(
       dialog.querySelectorAll<HTMLElement>(
@@ -43,12 +50,18 @@ export function useDialogFocusTrap(
       }
     };
 
+    const onDocumentKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onEscape?.();
+    };
+
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     dialog.addEventListener('keydown', onKeyDown);
+    document.addEventListener('keydown', onDocumentKeyDown);
     return () => {
       dialog.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('keydown', onDocumentKeyDown);
       document.body.style.overflow = previousOverflow;
     };
-  }, [ref, active]);
+  }, [ref, active, onEscape]);
 }

@@ -24,7 +24,7 @@ def test_search_workspace_has_readable_default_and_adjustable_details():
     assert "Details width" in ui
     assert "setShowDetails" in ui
     assert "INVESTIGATION_LAYOUT.inspectorMinWidth" in ui
-    assert "INVESTIGATION_LAYOUT.inspectorMaxWidth" in ui
+    assert "max={maxInspectorWidth}" in ui
     assert "max-w-3xl" in ui
     layout = (ROOT / "src/ui_launchers/Karen-AI-Theme/src/plugin_repo/intelligent-search/services/investigationLayout.ts").read_text(encoding="utf-8")
     assert "readingMinWidth: 540" in layout
