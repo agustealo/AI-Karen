@@ -129,11 +129,35 @@ type Task = LibraryTask;
  * @description Page for creating and managing multi-step Jobs (formerly Sequences) via /api/automation/jobs.
  */
 export default function SequencesPage() {
-  const { isAuthenticated, isLoading: isAuthLoading, user } = useAuth();
+  const auth = useAuth();
+  const { isAuthenticated, isLoading, user } = auth;
+  const captured = !isLoading && isAuthenticated && user?.tenant_id && user.user_id
+    ? captureApiPrincipalScope(user.tenant_id, user.user_id) : null;
+  const scope = captured && isCurrentApiPrincipalScope(captured) ? captured : null;
+  // Remount before rendering any previous owner's private workspace, including
+  // same-account reauthentication. A passive effect reset is not enough.
+  const key = scope ? JSON.stringify([scope.tenant_id, scope.user_id, scope.revision]) : "signed-out";
+  return <PrincipalJobsPage key={key} auth={auth} principalScope={scope} />;
+}
+
+function PrincipalJobsPage({ auth, principalScope }: {
+  auth: ReturnType<typeof useAuth>;
+  principalScope: ApiPrincipalScope | null;
+}) {
+  const { isLoading: isAuthLoading, user } = auth;
+  const isAuthenticated = principalScope !== null;
+  const scope = React.useRef(principalScope).current; // immutable for this keyed instance
   const principal = isAuthenticated && user?.tenant_id && user.user_id
     ? JSON.stringify([user.tenant_id, user.user_id]) : "";
   const principalRef = React.useRef(principal);
   principalRef.current = principal;
+  const mounted = React.useRef(true);
+  React.useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const isWorkspaceCurrent = useCallback(() =>
+    mounted.current && !!scope && isCurrentApiPrincipalScope(scope), [scope]);
   const executionRequests = React.useRef(new Set<string>());
   const [pendingRuns, setPendingRuns] = React.useState<ReadonlySet<string>>(new Set());
   const [runNotice, setRunNotice] = React.useState<{ scope: ApiPrincipalScope; jobId: string; message: string; retryKey?: string } | null>(null);
@@ -149,8 +173,16 @@ export default function SequencesPage() {
   const [editName, setEditName] = React.useState("");
   const [editDescription, setEditDescription] = React.useState("");
   const [editTasks, setEditTasks] = React.useState<WorkflowTask[]>([]);
-  const [savingEdit, setSavingEdit] = React.useState(false);
-  const [editConflict, setEditConflict] = React.useState<string | null>(null);
+  const [editorActivity, setEditorActivity] = React.useState<"saving" | "reloading" | null>(null);
+  const editorRequest = React.useRef<symbol | null>(null);
+  const editorGeneration = React.useRef(0);
+  const deleting = React.useRef(false);
+  const [deletingJob, setDeletingJob] = React.useState(false);
+  const editorBusy = !!editorActivity || deletingJob;
+  const [editConflict, setEditConflict] = React.useState<{
+    kind: "revision" | "unverified" | "reload";
+    message: string;
+  } | null>(null);
   const evidenceRevision = React.useRef(0);
   const [evidence, setEvidence] = React.useState<{
     scope: ApiPrincipalScope; jobId: string; loading: boolean;
@@ -179,21 +211,22 @@ export default function SequencesPage() {
   const [jobDescription, setJobDescription] = React.useState("");
 
 
-  const fetchJobs = useCallback(async (scope?: ApiPrincipalScope) => {
+  const fetchJobs = useCallback(async (requestScope = scope) => {
     const owner = principal;
-    const current = () => principalRef.current === owner && (!scope || isCurrentApiPrincipalScope(scope));
-    if (!current()) return;
+    const current = () => isWorkspaceCurrent() && principalRef.current === owner &&
+      !!requestScope && isCurrentApiPrincipalScope(requestScope);
     const revision = ++jobsRevision.current;
     if (!owner) {
       setJobs([]); setJobsOwner(null); setJobsFetchError(false);
       setErrorMsg("Sign in to manage jobs."); setIsLoading(false);
       return;
     }
+    if (!requestScope || !current()) return;
     setIsLoading(true); setJobsOwner(null); setJobsFetchError(false); setErrorMsg("");
     try {
 
       if (!current() || jobsRevision.current !== revision) return;
-      const data = await apiClient.get<Job[]>("/api/automation/jobs/", scope);
+      const data = await apiClient.get<Job[]>("/api/automation/jobs/", requestScope);
       if (!current() || jobsRevision.current !== revision) return;
       if (!Array.isArray(data)) throw new Error("Invalid job list from backend.");
       setJobs(data); setJobsOwner(owner);
@@ -204,7 +237,7 @@ export default function SequencesPage() {
     } finally {
       if (current() && jobsRevision.current === revision) setIsLoading(false);
     }
-  }, [principal]);
+  }, [principal, scope, isWorkspaceCurrent]);
 
   const fetchTasks = useCallback(async () => {
     const owner = principal;
@@ -214,38 +247,39 @@ export default function SequencesPage() {
       setAvailableTasks([]); setTasksOwner(null); setIsTasksLoading(false);
       return;
     }
+    if (!scope || !isWorkspaceCurrent()) return;
     setIsTasksLoading(true); setTasksOwner(null);
     try {
 
-      if (principalRef.current !== owner || tasksRevision.current !== revision) return;
-      const data = await apiClient.get<Task[]>("/api/tasks/");
-      if (principalRef.current !== owner || tasksRevision.current !== revision) return;
+      if (!isWorkspaceCurrent() || principalRef.current !== owner || tasksRevision.current !== revision) return;
+      const data = await apiClient.get<Task[]>("/api/tasks/", scope);
+      if (!isWorkspaceCurrent() || principalRef.current !== owner || tasksRevision.current !== revision) return;
       if (!Array.isArray(data)) throw new Error("Invalid task list from backend.");
       setAvailableTasks(data); setTasksOwner(owner);
     } catch (error) {
-      if (principalRef.current !== owner || tasksRevision.current !== revision) return;
+      if (!isWorkspaceCurrent() || principalRef.current !== owner || tasksRevision.current !== revision) return;
       setAvailableTasks([]); setTasksOwner(null);
       console.error("Failed to fetch tasks for sequences", error);
     } finally {
-      if (principalRef.current === owner && tasksRevision.current === revision) setIsTasksLoading(false);
+      if (isWorkspaceCurrent() && principalRef.current === owner && tasksRevision.current === revision) setIsTasksLoading(false);
     }
-  }, [principal]);
+  }, [principal, scope, isWorkspaceCurrent]);
 
   const fetchCapabilities = useCallback(async () => {
     const owner = principal;
     if (principalRef.current !== owner) return;
     const revision = ++conditionsRevision.current;
-    if (!owner) { setConditionsQualified(false); return; }
+    if (!owner || !scope || !isWorkspaceCurrent()) { setConditionsQualified(false); return; }
     try {
-      const data = await apiClient.get<{ conditionContractsQualified?: boolean }>("/api/automation/stats/");
-      if (principalRef.current !== owner || conditionsRevision.current !== revision) return;
+      const data = await apiClient.get<{ conditionContractsQualified?: boolean }>("/api/automation/stats/", scope);
+      if (!isWorkspaceCurrent() || principalRef.current !== owner || conditionsRevision.current !== revision) return;
       setConditionsQualified(data?.conditionContractsQualified === true);
     } catch {
       // Fail closed: an unverifiable runtime must not expose a conditional surface.
-      if (principalRef.current !== owner || conditionsRevision.current !== revision) return;
+      if (!isWorkspaceCurrent() || principalRef.current !== owner || conditionsRevision.current !== revision) return;
       setConditionsQualified(false);
     }
-  }, [principal]);
+  }, [principal, scope, isWorkspaceCurrent]);
 
   React.useEffect(() => {
     if (isAuthLoading) return;
@@ -264,8 +298,8 @@ export default function SequencesPage() {
 
   }, [principal]);
 
-  const verifiedJobs = !!principal && jobsOwner === principal;
-  const verifiedTasks = !!principal && tasksOwner === principal;
+  const verifiedJobs = isWorkspaceCurrent() && !!principal && jobsOwner === principal;
+  const verifiedTasks = isWorkspaceCurrent() && !!principal && tasksOwner === principal;
   const visibleTasks = verifiedTasks ? availableTasks : [];
 
   // State for the task list
@@ -274,11 +308,9 @@ export default function SequencesPage() {
   const invalidSteps = workflowIssues(visibleJobTasks, visibleTasks, conditionsQualified).some(Boolean);
 
   const inspectExecution = async (id: string) => {
-    if (!verifiedJobs || !user?.tenant_id || !user.user_id) return;
-    const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
-    if (!scope || !isCurrentApiPrincipalScope(scope)) return;
+    if (!verifiedJobs || !scope || !isWorkspaceCurrent()) return;
     const revision = ++evidenceRevision.current;
-    const current = () => evidenceRevision.current === revision && isCurrentApiPrincipalScope(scope);
+    const current = () => isWorkspaceCurrent() && evidenceRevision.current === revision && isCurrentApiPrincipalScope(scope);
     setEvidence({ scope, jobId: id, loading: true });
     try {
 
@@ -302,7 +334,7 @@ export default function SequencesPage() {
   };
 
   const abandonInterruption = async (id: string) => {
-    if (!verifiedJobs || evidence?.jobId !== id || !isCurrentApiPrincipalScope(evidence.scope) ||
+    if (!verifiedJobs || !isWorkspaceCurrent() || evidence?.jobId !== id || !isCurrentApiPrincipalScope(evidence.scope) ||
         evidence.result?.state !== "expired_unreconciled" ||
         !evidence.result.reconciliation_revision) return;
     const { scope, result } = evidence;
@@ -312,7 +344,7 @@ export default function SequencesPage() {
     abandoning.current.add(key);
     setPendingAbandonments(new Set(abandoning.current));
     const revision = ++evidenceRevision.current;
-    const current = () => isCurrentApiPrincipalScope(scope) && evidenceRevision.current === revision;
+    const current = () => isWorkspaceCurrent() && isCurrentApiPrincipalScope(scope) && evidenceRevision.current === revision;
     setEvidence({ scope, jobId: id, loading: true });
     try {
 
@@ -327,7 +359,7 @@ export default function SequencesPage() {
         error: "Abandonment outcome is unverified. Refresh job status and inspect evidence before another decision." });
     } finally {
       abandoning.current.delete(key);
-      setPendingAbandonments(new Set(abandoning.current));
+      if (isWorkspaceCurrent()) setPendingAbandonments(new Set(abandoning.current));
     }
   };
 
@@ -336,17 +368,27 @@ export default function SequencesPage() {
       setErrorMsg("Sign in to manage jobs.");
       return;
     }
-    if (!confirm("Are you sure you want to delete this job?")) return;
+    if (!scope || !isWorkspaceCurrent() || editorRequest.current || deleting.current) return;
+    const message = studioJob?.id === id && isStudioEditDirty
+      ? "Delete this workflow and discard its unsaved changes?"
+      : "Are you sure you want to delete this job?";
+    if (!confirm(message)) return;
+    deleting.current = true;
+    setDeletingJob(true);
     const actionPrincipal = principal;
+    const generation = editorGeneration.current;
     try {
-
-      if (principalRef.current !== actionPrincipal) return;
-      await apiClient.delete(`/api/automation/jobs/${id}`);
-      if (principalRef.current !== actionPrincipal) return;
-      void fetchJobs();
+      if (!isWorkspaceCurrent() || principalRef.current !== actionPrincipal) return;
+      await apiClient.delete(`/api/automation/jobs/${encodeURIComponent(id)}`, undefined, {}, scope);
+      if (!isWorkspaceCurrent() || principalRef.current !== actionPrincipal) return;
+      if (studioJob?.id === id && editorGeneration.current === generation && !editorRequest.current) resetStudioEditor();
+      void fetchJobs(scope);
     } catch (err: unknown) {
-      if (principalRef.current !== actionPrincipal) return;
+      if (!isWorkspaceCurrent() || principalRef.current !== actionPrincipal) return;
       alert("Failed to delete job: " + (err instanceof Error ? err.message : String(err)));
+    } finally {
+      deleting.current = false;
+      if (isWorkspaceCurrent()) setDeletingJob(false);
     }
   };
 
@@ -355,13 +397,12 @@ export default function SequencesPage() {
       setErrorMsg("Sign in to manage jobs.");
       return;
     }
+    if (!scope || !isWorkspaceCurrent() || editorRequest.current || deleting.current) return;
     const job = jobs.find(item => item.id === id);
     if (!user?.tenant_id || !user.user_id || !job || ["Running", "Abandoned"].includes(job.status ?? "") ||
         job.tasks?.some(task => task.review_required || !task.task_id)) return;
     const actionPrincipal = principal;
-    const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
-    if (!scope || !isCurrentApiPrincipalScope(scope)) return;
-    const current = () => principalRef.current === actionPrincipal && isCurrentApiPrincipalScope(scope);
+    const current = () => isWorkspaceCurrent() && principalRef.current === actionPrincipal && isCurrentApiPrincipalScope(scope);
     const key = runKey(id);
     if (executionRequests.current.has(key)) return;
     executionRequests.current.add(key);
@@ -401,14 +442,12 @@ export default function SequencesPage() {
       await fetchJobs(scope);
     } finally {
       executionRequests.current.delete(key);
-      setPendingRuns(new Set(executionRequests.current));
+      if (isWorkspaceCurrent()) setPendingRuns(new Set(executionRequests.current));
     }
   };
 
   const handleExportTemplate = async (job: Job) => {
-    if (!verifiedJobs || !user?.tenant_id || !user.user_id) return;
-    const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
-    if (!scope || !isCurrentApiPrincipalScope(scope)) return;
+    if (!verifiedJobs || !scope || !isWorkspaceCurrent()) return;
     const key = runKey(job.id);
     if (exporting.current.has(key)) return;
     exporting.current.add(key);
@@ -418,7 +457,7 @@ export default function SequencesPage() {
       const template = await apiClient.get<Record<string, unknown>>(
         `/api/automation/jobs/${encodeURIComponent(job.id)}/template`, scope,
       );
-      if (!isCurrentApiPrincipalScope(scope)) return;
+      if (!isWorkspaceCurrent() || !isCurrentApiPrincipalScope(scope)) return;
       if (!template || template.kind !== "karen.job-template" || template.apiVersion !== 1 ||
           !Array.isArray(template.steps) || template.steps.length === 0) {
         setTemplateNotice({ scope, message: `The template for ${job.name} could not be verified. Nothing was downloaded.` });
@@ -439,28 +478,24 @@ export default function SequencesPage() {
         URL.revokeObjectURL(url);
       }
     } catch {
-      if (isCurrentApiPrincipalScope(scope)) {
+      if (isWorkspaceCurrent() && isCurrentApiPrincipalScope(scope)) {
         setTemplateNotice({ scope, message: `The template for ${job.name} could not be exported. Nothing was downloaded.` });
       }
     } finally {
       exporting.current.delete(key);
-      setPendingExports(new Set(exporting.current));
+      if (isWorkspaceCurrent()) setPendingExports(new Set(exporting.current));
     }
   };
 
   const handleImported = (imported: { id: string; name: string; status: string }) => {
+    if (!scope || !isWorkspaceCurrent()) return;
     setImportOpen(false);
-    if (user?.tenant_id && user.user_id) {
-      const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
-      if (scope) {
-        setTemplateNotice({ scope, message: `Imported job ${imported.name} as a new manual definition. It is not scheduled and has not run.` });
-      }
-    }
-    void fetchJobs();
+    setTemplateNotice({ scope, message: `Imported job ${imported.name} as a new manual definition. It is not scheduled and has not run.` });
+    void fetchJobs(scope);
   };
 
   const handleCreateJob = async () => {
-    if (!principal || !verifiedTasks || formOwner !== principal) {
+    if (!principal || !verifiedTasks || formOwner !== principal || !scope || !isWorkspaceCurrent()) {
       setErrorMsg("Sign in to manage jobs.");
       return;
     }
@@ -484,7 +519,7 @@ export default function SequencesPage() {
     setErrorMsg("");
     try {
 
-      if (principalRef.current !== actionPrincipal) return;
+      if (!isWorkspaceCurrent() || principalRef.current !== actionPrincipal) return;
       await apiClient.post('/api/automation/jobs/', {
         name: jobName,
         description: jobDescription,
@@ -495,8 +530,8 @@ export default function SequencesPage() {
           ...(t.inputs && t.inputs.length ? { inputs: t.inputs } : {}),
         })),
         trigger: "Manual Run"
-      });
-      if (principalRef.current !== actionPrincipal) return;
+      }, {}, scope);
+      if (!isWorkspaceCurrent() || principalRef.current !== actionPrincipal) return;
       
       // Reset form
       setJobName("");
@@ -505,7 +540,7 @@ export default function SequencesPage() {
       
       fetchJobs();
     } catch (err: unknown) {
-      if (principalRef.current !== actionPrincipal) return;
+      if (!isWorkspaceCurrent() || principalRef.current !== actionPrincipal) return;
       const response = err as { status?: number; details?: { detail?: { code?: string } } } | null;
       if (response?.status === 409 && response.details?.detail?.code === "job_review_required") {
         setErrorMsg("A selected task now requires human review. Refresh the task list and run it in Task Management instead.");
@@ -519,94 +554,162 @@ export default function SequencesPage() {
       setErrorMsg("Failed to create job: " + (err instanceof Error ? err.message : String(err)));
     } finally {
       creating.current.delete(actionPrincipal);
-      setCreatingOwners(new Set(creating.current));
+      if (isWorkspaceCurrent()) setCreatingOwners(new Set(creating.current));
     }
   };
 
 
   React.useEffect(() => {
     let active = true;
-    if (!isAuthenticated) {
+    if (!scope || !isWorkspaceCurrent()) {
       setProviderState({ status: "denied", reason: "Sign in to inspect automation providers." });
       return;
     }
     setProviderState({ status: "loading" });
-    void fetchAutomationProviders().then((next) => {
-      if (active) setProviderState(next);
+    void fetchAutomationProviders(scope).then((next) => {
+      if (active && isWorkspaceCurrent()) setProviderState(next);
     });
     return () => { active = false; };
-  }, [isAuthenticated, principal]);
+  }, [scope, isWorkspaceCurrent]);
 
   const activeCapabilities = workflowCapabilitiesFor(providerState);
   const taskProviderInfo = activeTaskProvider(providerState);
   const workflowProviderInfo = activeWorkflowProvider(providerState);
 
-  const openJobInStudio = (job: Job) => {
-    setStudioJob(job);
-    setEditName(job.name);
-    setEditDescription(job.description);
-    setEditTasks(jobTasksToWorkflow(job));
-    setEditConflict(null);
-    setErrorMsg("");
-  };
-
   const canEditStudioJob = Boolean(
-    studioJob &&
-      activeCapabilities.supports_edit &&
+    studioJob && isWorkspaceCurrent() &&
+      providerState.status === "ready" &&
+      providerState.data.selection.tenant_id === scope?.tenant_id &&
+      workflowProviderInfo?.enabled &&
+      workflowProviderInfo.capabilities.supports_edit === true &&
       studioJob.revision &&
       studioJob.status !== "Running" &&
       studioJob.status !== "Abandoned"
   );
 
-  const isStudioEditDirty = Boolean(
-    canEditStudioJob &&
-      studioJob &&
-      (editName !== studioJob.name ||
-        editDescription !== studioJob.description ||
-        JSON.stringify(editTasks) !== JSON.stringify(jobTasksToWorkflow(studioJob)))
-  );
+  const isStudioEditDirty = Boolean(studioJob &&
+    (editName !== studioJob.name ||
+      editDescription !== studioJob.description ||
+      JSON.stringify(editTasks) !== JSON.stringify(jobTasksToWorkflow(studioJob))));
 
-  const invalidEditSteps =
-    !editTasks.length ||
+  const invalidEditSteps = !verifiedTasks || !editTasks.length ||
     workflowIssues(editTasks, visibleTasks, conditionsQualified).some(Boolean);
 
-  const handleSaveStudioEdit = async () => {
-    if (!studioJob || !canEditStudioJob || !studioJob.revision || invalidEditSteps) return;
-    setSavingEdit(true);
+  const setEditorSnapshot = (job: Job) => {
+    const tasks = jobTasksToWorkflow(job);
+    setStudioJob(job);
+    setEditName(job.name);
+    setEditDescription(job.description);
+    setEditTasks(tasks);
     setEditConflict(null);
     setErrorMsg("");
+  };
+
+  const resetStudioEditor = () => {
+    editorGeneration.current += 1;
+    setStudioJob(null);
+    setEditName("");
+    setEditDescription("");
+    setEditTasks([]);
+    setEditConflict(null);
+    setErrorMsg("");
+  };
+
+  const canLeaveEditor = () => {
+    if (!isWorkspaceCurrent() || editorRequest.current || deleting.current || creating.current.has(principal)) return false;
+    return !isStudioEditDirty || window.confirm("Discard unsaved workflow changes?");
+  };
+
+  const openJobInStudio = (job: Job) => {
+    if (!verifiedJobs || studioJob?.id === job.id || !canLeaveEditor()) return;
+    editorGeneration.current += 1;
+    setEditorSnapshot(job);
+  };
+
+  const openNewDraft = () => {
+    if (canLeaveEditor()) resetStudioEditor();
+  };
+
+  // Session-local draft protection; no duplicate persistent definition.
+  const hasNewDraft = Boolean(jobName || jobDescription || newJobTasks.length);
+  React.useEffect(() => {
+    if (!isStudioEditDirty && !hasNewDraft && !editorActivity) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      if (!isWorkspaceCurrent()) return;
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [isStudioEditDirty, hasNewDraft, editorActivity, isWorkspaceCurrent]);
+
+  const handleStudioRequest = async (activity: "saving" | "reloading") => {
+    if (!studioJob || !scope || !isWorkspaceCurrent() || editorRequest.current || deleting.current) return;
+    if (activity === "saving" &&
+        (!canEditStudioJob || !studioJob.revision || !isStudioEditDirty || editConflict ||
+          invalidEditSteps || !editName.trim() || !editDescription.trim())) return;
+    if (activity === "reloading" && isStudioEditDirty &&
+        !window.confirm("Discard unsaved workflow changes and load the latest saved version?")) return;
+
+    const jobId = studioJob.id;
+    const generation = editorGeneration.current;
+    const token = Symbol(activity);
+    editorRequest.current = token; // synchronous lock before React commits disabled controls
+    const current = () => isWorkspaceCurrent() &&
+      editorGeneration.current === generation && editorRequest.current === token;
+    setEditorActivity(activity);
+    setErrorMsg("");
     try {
-      const updated = (await apiClient.put(`/api/automation/jobs/${studioJob.id}`, {
-        name: editName.trim(),
-        description: editDescription.trim(),
-        trigger: studioJob.trigger || "Manual Run",
-        expected_revision: studioJob.revision,
-        tasks: editTasks.map((task) => ({
-          task_id: task.id,
-          instructions: task.instructions,
-          ...(task.inputs?.length ? { inputs: task.inputs } : {}),
-          ...(task.when ? { when: task.when, else_task_id: task.else_task_id } : {}),
-        })),
-      })) as Job;
-      setStudioJob(updated);
-      setEditName(updated.name);
-      setEditDescription(updated.description);
-      setEditTasks(jobTasksToWorkflow(updated));
-      await fetchJobs();
+      if (!current()) return;
+      const endpoint = `/api/automation/jobs/${encodeURIComponent(jobId)}`;
+      const updated = activity === "saving"
+        ? await apiClient.put<Job>(endpoint, {
+            name: editName.trim(),
+            description: editDescription.trim(),
+            trigger: studioJob.trigger || "Manual Run",
+            expected_revision: studioJob.revision,
+            tasks: editTasks.map((task) => ({
+              task_id: task.id,
+              instructions: task.instructions,
+              ...(task.inputs?.length ? { inputs: task.inputs } : {}),
+              ...(task.when ? { when: task.when, else_task_id: task.else_task_id } : {}),
+            })),
+          }, {}, scope)
+        : await apiClient.get<Job>(endpoint, scope);
+      if (!current()) return;
+      if (!updated || updated.id !== jobId || typeof updated.name !== "string" ||
+          typeof updated.description !== "string" || !Array.isArray(updated.tasks) ||
+          (activity === "saving" && (typeof updated.revision !== "string" || !updated.revision))) {
+        throw new Error("Workflow response did not match the requested definition.");
+      }
+      setEditorSnapshot(updated);
+      void fetchJobs(scope);
     } catch (err) {
+      if (!current()) return;
       const status = (err as { status?: number } | null)?.status;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (status === 409 || msg.includes("409") || msg.includes("revision")) {
-        setEditConflict(
-          "This workflow was modified elsewhere or is currently running. Reload the latest version before saving."
-        );
+      if (activity === "reloading") {
+        setEditConflict({ kind: "reload", message: "Could not reload the latest workflow. Your draft was retained; try reloading again." });
+      } else if (status === 409) {
+        setEditConflict({ kind: "revision", message: "This workflow was modified elsewhere or is currently running. Reload the latest version before saving." });
+      } else if (!status || status >= 500 || status === 403 || status === 404) {
+        setEditConflict({ kind: "unverified", message: "The save outcome could not be verified. Your draft was retained. Reload the latest version before saving again." });
       } else {
-        setErrorMsg(`Failed to save workflow changes: ${msg}`);
+        setErrorMsg("Workflow changes were rejected. Your draft was retained. " +
+          (err instanceof Error ? err.message : String(err)));
       }
     } finally {
-      setSavingEdit(false);
+      if (current()) {
+        editorRequest.current = null;
+        setEditorActivity(null);
+      }
     }
   };
+
+  // AuthService can invalidate the transport witness before AuthProvider has
+  // repainted. Never expose retained state on an intervening workspace render.
+  if (scope && !isWorkspaceCurrent()) {
+    return <AutomationListNotice kind="loading" message="Restoring your session..." />;
+  }
 
   return (
     <>
@@ -645,7 +748,7 @@ export default function SequencesPage() {
           </div>
           <div className="flex items-center gap-2">
             {studioJob && (
-              <Button type="button" variant="outline" size="sm" onClick={() => setStudioJob(null)}>
+              <Button type="button" variant="outline" size="sm" onClick={openNewDraft} disabled={editorBusy}>
                 New workflow draft
               </Button>
             )}
@@ -659,7 +762,7 @@ export default function SequencesPage() {
           </Alert>
         )}
 
-        {studioJob ? (
+        {studioJob && isWorkspaceCurrent() ? (
           <section aria-label={canEditStudioJob ? "Editable workflow studio" : "Read-only workflow studio"} className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/40 px-4 py-2.5 text-sm">
               <div className="flex flex-wrap items-center gap-2">
@@ -677,11 +780,11 @@ export default function SequencesPage() {
             </div>
             {editConflict && (
               <Alert variant="destructive">
-                <AlertTitle>Revision conflict</AlertTitle>
+                <AlertTitle>{editConflict.kind === "revision" ? "Revision conflict" : "Reload required"}</AlertTitle>
                 <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-                  <span>{editConflict}</span>
-                  <Button type="button" variant="outline" size="sm" onClick={() => void fetchJobs().then(() => setStudioJob(null))}>
-                    Reload latest
+                  <span>{editConflict.message}</span>
+                  <Button type="button" variant="outline" size="sm" disabled={editorBusy} onClick={() => void handleStudioRequest("reloading")}>
+                    {editorActivity === "reloading" ? "Reloading latest…" : "Reload latest"}
                   </Button>
                 </AlertDescription>
               </Alert>
@@ -690,24 +793,27 @@ export default function SequencesPage() {
               <div className="grid gap-4 rounded-xl border bg-card p-4 md:grid-cols-2">
                 <div className="space-y-1.5">
                   <Label htmlFor="edit-job-name">Job name</Label>
-                  <Input id="edit-job-name" value={editName} onChange={(e) => setEditName(e.target.value)} />
+                  <Input id="edit-job-name" value={editName} disabled={editorBusy} onChange={(e) => { if (isWorkspaceCurrent() && !editorRequest.current && !deleting.current) setEditName(e.target.value); }} />
                 </div>
                 <div className="space-y-1.5">
                   <Label htmlFor="edit-job-desc">Description</Label>
-                  <Textarea id="edit-job-desc" rows={2} value={editDescription} onChange={(e) => setEditDescription(e.target.value)} />
+                  <Textarea id="edit-job-desc" rows={2} value={editDescription} disabled={editorBusy} onChange={(e) => { if (isWorkspaceCurrent() && !editorRequest.current && !deleting.current) setEditDescription(e.target.value); }} />
                 </div>
               </div>
             )}
-            <JobWorkflowCanvas
-              tasks={canEditStudioJob ? editTasks : jobTasksToWorkflow(studioJob)}
-              library={visibleTasks}
-              libraryState={isTasksLoading || isAuthLoading ? "loading" : verifiedTasks ? "ready" : "unavailable"}
-              readOnly={!canEditStudioJob}
-              capabilities={activeCapabilities}
-              conditionsEnabled={conditionsQualified}
-              onChange={(next) => { if (canEditStudioJob) setEditTasks(next); }}
-              onRetry={() => void fetchTasks()}
-            />
+            <fieldset disabled={editorBusy} className="min-w-0">
+              <JobWorkflowCanvas
+                key={studioJob.id}
+                tasks={canEditStudioJob ? editTasks : jobTasksToWorkflow(studioJob)}
+                library={visibleTasks}
+                libraryState={isTasksLoading || isAuthLoading ? "loading" : verifiedTasks ? "ready" : "unavailable"}
+                readOnly={!canEditStudioJob}
+                capabilities={activeCapabilities}
+                conditionsEnabled={conditionsQualified}
+                onChange={(next) => { if (canEditStudioJob && isWorkspaceCurrent() && !editorRequest.current && !deleting.current) setEditTasks(next); }}
+                onRetry={() => void fetchTasks()}
+              />
+            </fieldset>
             {canEditStudioJob && (
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs text-muted-foreground">
@@ -715,10 +821,10 @@ export default function SequencesPage() {
                 </span>
                 <Button
                   type="button"
-                  onClick={() => void handleSaveStudioEdit()}
-                  disabled={savingEdit || !isStudioEditDirty || !editName.trim() || !editDescription.trim() || invalidEditSteps}
+                  onClick={() => void handleStudioRequest("saving")}
+                  disabled={editorBusy || !!editConflict || !isStudioEditDirty || !editName.trim() || !editDescription.trim() || invalidEditSteps}
                 >
-                  {savingEdit ? "Saving changes…" : "Save changes"}
+                  {editorActivity === "saving" ? "Saving changes…" : "Save changes"}
                 </Button>
               </div>
             )}
@@ -728,11 +834,11 @@ export default function SequencesPage() {
           <div className="grid gap-4 rounded-xl border bg-card p-4 md:grid-cols-2">
             <div className="space-y-1.5">
               <Label htmlFor="job-name">Job name</Label>
-              <Input id="job-name" placeholder="e.g. Daily content pipeline" value={formOwner === principal ? jobName : ""} onChange={e => setJobName(e.target.value)} />
+              <Input id="job-name" placeholder="e.g. Daily content pipeline" value={formOwner === principal ? jobName : ""} disabled={creatingOwners.has(principal)} onChange={e => { if (isWorkspaceCurrent() && !creating.current.has(principal)) setJobName(e.target.value); }} />
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="job-desc">Description</Label>
-              <Textarea id="job-desc" rows={2} placeholder="Describe the goal of this job." value={formOwner === principal ? jobDescription : ""} onChange={e => setJobDescription(e.target.value)} />
+              <Textarea id="job-desc" rows={2} placeholder="Describe the goal of this job." value={formOwner === principal ? jobDescription : ""} disabled={creatingOwners.has(principal)} onChange={e => { if (isWorkspaceCurrent() && !creating.current.has(principal)) setJobDescription(e.target.value); }} />
             </div>
           </div>
           <fieldset disabled={creatingOwners.has(principal)} className="min-w-0 space-y-4">
@@ -740,7 +846,7 @@ export default function SequencesPage() {
               capabilities={activeCapabilities}
               libraryState={isTasksLoading || isAuthLoading ? "loading" : verifiedTasks ? "ready" : "unavailable"}
               onRetry={() => void fetchTasks()}
-              onChange={next => { if (principalRef.current === principal && formOwner === principal && verifiedTasks) setNewJobTasks(next); }} />
+              onChange={next => { if (isWorkspaceCurrent() && !creating.current.has(principal) && principalRef.current === principal && formOwner === principal && verifiedTasks) setNewJobTasks(next); }} />
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs text-muted-foreground">Saving creates a manual workflow; it does not schedule or run it.</span>
               <Button onClick={() => void handleCreateJob()} disabled={!principal || !verifiedTasks || formOwner !== principal || !visibleJobTasks.length || !jobName.trim() || !jobDescription.trim() || invalidSteps || creatingOwners.has(principal)}>
@@ -787,9 +893,8 @@ export default function SequencesPage() {
                         <Button variant="ghost" size="icon" aria-label={`Schedule job ${job.name}`}
                           disabled={job.tasks?.some(task => task.review_required || !task.task_id) || !user?.tenant_id || !user.user_id}
                           onClick={() => {
-                            if (!verifiedJobs || !user?.tenant_id || !user.user_id) return;
-                            const scope = captureApiPrincipalScope(user.tenant_id, user.user_id);
-                            if (scope && isCurrentApiPrincipalScope(scope)) setScheduleTarget({ job, scope });
+                            if (!verifiedJobs || !scope || !isWorkspaceCurrent()) return;
+                            setScheduleTarget({ job, scope });
                           }}><CalendarClock className="h-4 w-4" /></Button>
                         <Button variant="ghost" size="icon" aria-label={`Export template ${job.name}`}
                           disabled={pendingExports.has(runKey(job.id)) || job.tasks?.some(task => !task.task_id)}
@@ -797,16 +902,16 @@ export default function SequencesPage() {
                           <Download className="h-4 w-4" />
                         </Button>
                         <Button variant="ghost" size="sm" aria-label={`Open ${job.name} in Studio`}
-                          onClick={() => openJobInStudio(job)}>Open in Studio</Button>
+                          disabled={editorBusy || creatingOwners.has(principal)} onClick={() => openJobInStudio(job)}>Open in Studio</Button>
                         <Button variant="ghost" size="icon" aria-label={`View workflow ${job.name}`}
                           onClick={() => setPreviewId(job.id)}><Network className="h-4 w-4" /></Button>
                         <Button variant="ghost" size="icon" aria-label={`Run job ${job.name}`}
-                          disabled={pendingRuns.has(runKey(job.id)) || job.status === "Running" || job.status === "Abandoned" || job.tasks?.some(task => task.review_required || !task.task_id)}
+                          disabled={editorBusy || pendingRuns.has(runKey(job.id)) || job.status === "Running" || job.status === "Abandoned" || job.tasks?.some(task => task.review_required || !task.task_id)}
                           onClick={() => handleExecuteJob(job.id)}>
                           <Play className="h-4 w-4 text-muted-foreground hover:text-green-500" />
                         </Button>
                         <Button variant="ghost" size="icon" aria-label={`Delete job ${job.name}`}
-                          disabled={pendingRuns.has(runKey(job.id)) || job.status === "Running" || job.status === "Abandoned"}
+                          disabled={editorBusy || pendingRuns.has(runKey(job.id)) || job.status === "Running" || job.status === "Abandoned"}
                           onClick={() => handleDeleteJob(job.id)}>
                           <Trash2 className="h-4 w-4 text-muted-foreground hover:text-destructive" />
                         </Button>
@@ -979,8 +1084,8 @@ export default function SequencesPage() {
         </Alert>
       </div>
 
-      {importOpen && verifiedTasks &&
-        <JobTemplateImportDialog tasks={visibleTasks} onClose={() => setImportOpen(false)} onImported={handleImported} />}
+      {importOpen && verifiedTasks && scope &&
+        <JobTemplateImportDialog scope={scope} tasks={visibleTasks} onClose={() => setImportOpen(false)} onImported={handleImported} />}
       {scheduleTarget && verifiedJobs && isCurrentApiPrincipalScope(scheduleTarget.scope) &&
         <JobScheduleDialog job={scheduleTarget.job} scope={scheduleTarget.scope} onClose={() => setScheduleTarget(null)} />}
       <Dialog open={verifiedJobs && !!previewId} onOpenChange={open => !open && setPreviewId(null)}>
@@ -989,8 +1094,7 @@ export default function SequencesPage() {
             <DialogTitle>{verifiedJobs ? jobs.find(job => job.id === previewId)?.name || "Job workflow" : "Job workflow"}</DialogTitle>
             <DialogDescription>
               Saved sequence, opened read-only. Select a step to inspect its recorded configuration, including
-              input bindings. Editing an existing workflow is not supported here; create or import a new job to
-              change steps, bindings or their order.
+              input bindings. Open the workflow in Studio to make changes when editing is available.
             </DialogDescription>
           </DialogHeader>
           {verifiedJobs && previewId && (() => {
