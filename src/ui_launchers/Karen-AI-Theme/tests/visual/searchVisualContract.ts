@@ -17,7 +17,10 @@ export const VISUAL_STATES = [
 export type VisualWidth = (typeof VISUAL_WIDTHS)[number];
 export type VisualState = (typeof VISUAL_STATES)[number];
 
-export const SEARCH_ROUTE = '/plugins/intelligent-search';
+export const DASHBOARD_ROUTE = '/dashboard';
+
+/** The plugin is opened through the dashboard launcher, not a direct URL. */
+export const LAUNCHER_LABELS = ['Advanced tools', 'Intelligent Search'] as const;
 
 export interface VisualCell {
   state: VisualState;

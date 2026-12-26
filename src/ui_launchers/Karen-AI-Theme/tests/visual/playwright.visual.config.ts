@@ -6,9 +6,11 @@ import { defineConfig } from '@playwright/test';
  */
 export default defineConfig({
   testDir: '.',
+  outputDir: '.results',
   timeout: 300_000,
   fullyParallel: false,
   expect: {
+    timeout: 30_000,
     toHaveScreenshot: {
       maxDiffPixelRatio: 0.01,
       threshold: 0.2,
@@ -20,6 +22,10 @@ export default defineConfig({
     baseURL: process.env.KIS_BASE_URL ?? 'http://localhost:8080',
     browserName: 'chromium',
     viewport: { width: 1440, height: 900 },
+    launchOptions: {
+      executablePath: process.env.KIS_CHROME_PATH || undefined,
+      args: process.env.KIS_CHROME_NO_SANDBOX === '1' ? ['--no-sandbox'] : [],
+    },
   },
   reporter: [['list']],
 });

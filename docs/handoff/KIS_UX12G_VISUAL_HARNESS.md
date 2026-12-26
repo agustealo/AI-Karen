@@ -65,4 +65,32 @@ Then run without `--update-snapshots` on the candidate checkout to compare.
 - Reference renders and masked diffs within the recorded tolerances.
 - Keyboard and 390px overflow evidence captured in the same run.
 
+## Corrections found by the first real capture runs (2026-12-26)
+
+- **Direct URL was a 404.** `/plugins/intelligent-search` returns "404 This page
+  could not be found" in this build; the earlier "passing" discovery snapshots
+  were 404 pages. The spec now opens the plugin the way a person does —
+  dashboard → Advanced tools → Intelligent Search — and waits on the real
+  composer, so a 404 or a login page can never produce a passing capture.
+- **Mobile launcher.** At 390px the launcher is behind the sidebar toggle, so
+  the spec navigates at desktop width and resizes to the captured width before
+  the screenshot; the capture still reflects the genuine layout at that width.
+- **Screenshot timeout.** `toHaveScreenshot` needed more than the 5s default
+  while fonts settle on the dev server; expect timeout is now 30s (thresholds
+  unchanged).
+- **Container capacity.** The web container was OOM-killed mid-run under the
+  combined Next-dev + Chromium load (`OOMKilled=true`, 6 GiB cap). The local
+  container limit was raised to 9 GiB for capture runs.
+- **Composer collision (product defect, found by the captures).** The submit
+  control was absolutely positioned and its computed offset was clobbered
+  (`bottom: -44px` at 768px), colliding with the Options row. Fixed by moving
+  submission into the composer's action row (no absolute positioning);
+  Enter-to-submit unchanged.
+- **Deterministic evidence states.** Paying for a live search in every
+  results/inspector cell made the matrix slow and load-sensitive (two cells
+  exceeded the 5-minute test timeout under contention). By default those cells
+  now restore the owner's most recent saved investigation through the real
+  restore path; `KIS_VISUAL_LIVE_SEARCH=1` opts back into the full live-search
+  variant when a run has the time budget for it.
+
 `PRODUCTION_HOLD` unchanged; no deployment.
