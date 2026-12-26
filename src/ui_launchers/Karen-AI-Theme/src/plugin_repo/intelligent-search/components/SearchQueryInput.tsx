@@ -1,5 +1,4 @@
 import React from 'react';
-import { ArrowUp } from 'lucide-react';
 
 interface SearchQueryInputProps {
   query: string;
@@ -10,8 +9,10 @@ interface SearchQueryInputProps {
 }
 
 /**
- * One composer field. The question owns the space; the submit affordance sits
- * inside it, so discovery has a single obvious place to type.
+ * One composer field. The question owns the space; submission is owned by the
+ * composer's action row (KIS-UX-12G fix: no absolutely-positioned overlay, so
+ * the submit control can never collide with the footer actions). Enter still
+ * submits from the field.
  */
 export function SearchQueryInput({ query, onQueryChange, onSubmit, disabled, allowEmptyQuery = false }: SearchQueryInputProps) {
   const textareaRef = React.useRef<HTMLTextAreaElement>(null);
@@ -31,31 +32,17 @@ export function SearchQueryInput({ query, onQueryChange, onSubmit, disabled, all
   };
 
   return (
-    <div className="relative">
-      <textarea
-        id="intelligent-search-query"
-        ref={textareaRef}
-        rows={2}
-        aria-label="Search question"
-        value={query}
-        onChange={(e) => onQueryChange(e.target.value)}
-        onKeyDown={handleKeyDown}
-        disabled={disabled}
-        placeholder="Ask anything — a question, a topic, or a link…"
-        className="min-h-[80px] w-full resize-none rounded-xl border border-border/60 bg-background/80 px-4 pb-12 pr-24 pt-3 text-base leading-6 text-foreground shadow-inner outline-none transition-all placeholder:text-muted-foreground/70 focus:border-primary focus:ring-2 focus:ring-primary/30 disabled:opacity-50"
-      />
-      <div className="absolute bottom-2 right-2 flex items-center">
-        <button
-          type="button"
-          onClick={onSubmit}
-          disabled={disabled || (!query.trim() && !allowEmptyQuery)}
-          aria-label="Search"
-          className="inline-flex min-h-11 items-center gap-1.5 rounded-full bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90 disabled:opacity-50 sm:min-h-9 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-        >
-          Search
-          <ArrowUp className="h-4 w-4" aria-hidden="true" />
-        </button>
-      </div>
-    </div>
+    <textarea
+      id="intelligent-search-query"
+      ref={textareaRef}
+      rows={2}
+      aria-label="Search question"
+      value={query}
+      onChange={(e) => onQueryChange(e.target.value)}
+      onKeyDown={handleKeyDown}
+      disabled={disabled}
+      placeholder="Ask anything — a question, a topic, or a link…"
+      className="block min-h-[80px] w-full resize-none rounded-xl border border-border/60 bg-background/80 px-4 pb-3 pt-3 text-base leading-6 text-foreground shadow-inner outline-none transition-all placeholder:text-muted-foreground/70 focus:border-primary focus:ring-2 focus:ring-primary/30 disabled:opacity-50"
+    />
   );
 }
