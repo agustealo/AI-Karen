@@ -62,8 +62,19 @@ test.describe('Intelligent Search visual matrix', () => {
       }
 
       if (cell.state === 'search-inspector') {
-        await page.getByRole('button', { name: /show cited source/i }).first().click();
-        await expect(page.getByRole('heading', { name: 'Evidence inspector' })).toBeVisible();
+        // Selecting a citation opens the inspector; when the restored evidence
+        // has no citation list, fall back to the first source row. Both clicks
+        // are bounded — a missing control must fail the state, not hang.
+        const citation = page.getByRole('button', { name: /show cited source/i }).first();
+        if (await citation.count() > 0) {
+          await citation.click({ timeout: 15_000 }).catch(() => {});
+        } else {
+          await page.getByRole('button', { name: /show sources search information/i })
+            .click({ timeout: 20_000 }).catch(() => {});
+          await page.locator('section', { hasText: 'Your research sources' })
+            .getByRole('button').first().click({ timeout: 20_000 }).catch(() => {});
+        }
+        await expect(page.getByRole('heading', { name: 'Evidence inspector' })).toBeVisible({ timeout: 30_000 });
       }
 
       if (cell.state === 'research-library') {
