@@ -20,7 +20,7 @@ async function openSearch(page: import('@playwright/test').Page) {
   await advanced.waitFor({ state: 'visible', timeout: 180_000 });
   await advanced.click({ timeout: 30_000 });
   const search = page.getByRole('button', { name: LAUNCHER_LABELS[1], exact: true });
-  await search.waitFor({ state: 'visible', timeout: 60_000 });
+  await search.waitFor({ state: 'visible', timeout: 120_000 });
   await search.click({ timeout: 30_000 });
   await page.getByLabel('Search question').waitFor({ state: 'visible', timeout: 180_000 });
   expect(page.url()).not.toMatch(/\/login/);

@@ -7,6 +7,7 @@ import { defineConfig } from '@playwright/test';
 export default defineConfig({
   testDir: '.',
   outputDir: '.results',
+  globalSetup: './warmup.ts',
   timeout: 300_000,
   fullyParallel: false,
   expect: {
