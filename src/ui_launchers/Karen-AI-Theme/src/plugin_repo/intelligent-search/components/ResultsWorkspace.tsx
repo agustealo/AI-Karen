@@ -18,7 +18,8 @@ interface ResultsWorkspaceProps {
 }
 
 const RAIL_MIN_WIDTH = 1024;
-const INSPECTOR_MIN_WIDTH = 1280;
+// Derived from 224px rail + >=540px reading column + 240-288px inspector + 40px padding/gaps
+const INSPECTOR_MIN_WIDTH = 1080;
 
 export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
   const [activeTab, setActiveTab] = useState<string>(modeConfig.resultTabs[0] || 'results');

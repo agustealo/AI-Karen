@@ -82,7 +82,7 @@ export default function IntelligentSearchPage() {
     setShowLibrary(false);
   };
 
-  const controls = (
+  const renderControls = (compact: boolean) => (
     <SearchControlsPanel
       state={state}
       modeConfig={modeConfig}
@@ -92,6 +92,7 @@ export default function IntelligentSearchPage() {
       onSubmit={executeSearch}
       showAdvanced={showOptions}
       onToggleAdvanced={() => setShowOptions(value => !value)}
+      compact={compact}
     />
   );
 
@@ -103,7 +104,7 @@ export default function IntelligentSearchPage() {
 
   if (isDiscovery) {
     return (
-      <div className="flex h-full min-h-0 flex-col overflow-y-auto bg-background">
+      <div className="kis-search-surface flex h-full min-h-0 flex-col overflow-y-auto bg-background">
         <a href="#intelligent-search-main" className="sr-only focus:not-sr-only focus:absolute focus:left-4 focus:top-4 focus:z-50 focus:rounded-lg focus:bg-card focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:shadow focus:ring-2 focus:ring-primary">Skip to research</a>
         <main id="intelligent-search-main" tabIndex={-1} aria-label="AI-Karen research search" className="flex-1 focus:outline-none">
         <div className="mx-auto flex w-full max-w-3xl flex-col px-4 sm:px-6 lg:py-16">
@@ -116,7 +117,7 @@ export default function IntelligentSearchPage() {
                 Ask a question, name a topic, or paste a link. Karen retrieves sources and shows you exactly what it found.
               </p>
             </div>
-            {controls}
+            {renderControls(false)}
           </div>
           <div className="mt-8">
             <RecentResearch
@@ -133,7 +134,7 @@ export default function IntelligentSearchPage() {
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col overflow-y-auto bg-background">
+    <div className="kis-search-surface flex h-full min-h-0 flex-col overflow-y-auto bg-background">
       <a href="#intelligent-search-main" className="sr-only focus:not-sr-only focus:absolute focus:left-4 focus:top-4 focus:z-50 focus:rounded-lg focus:bg-card focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:shadow focus:ring-2 focus:ring-primary">Skip to research</a>
       <div className="mx-auto flex w-full max-w-[1600px] flex-col gap-5 px-4 py-5 lg:px-8 lg:py-7">
         <SearchHeader
@@ -201,7 +202,7 @@ export default function IntelligentSearchPage() {
         )}
         {libraryPanel}
         <div className="flex min-w-0 flex-col gap-4">
-          <aside className="min-w-0">{controls}</aside>
+          <aside className="min-w-0" aria-label="Investigation query bar">{renderControls(true)}</aside>
           <main id="intelligent-search-main" tabIndex={-1} className="min-w-0 focus:outline-none" aria-label="Search evidence and results">
             {state.isResultsStale && state.response && (
               <div role="status" className="mb-4 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-foreground">

@@ -3,6 +3,7 @@ import { render, screen, cleanup } from '@testing-library/react';
 import React from 'react';
 
 import { ResultsWorkspace } from '../src/plugin_repo/intelligent-search/components/ResultsWorkspace';
+import { SearchControlsPanel } from '../src/plugin_repo/intelligent-search/components/SearchControlsPanel';
 import { MODE_CONFIG } from '../src/plugin_repo/intelligent-search/configs/modeConfig';
 import type { IntelligentSearchResponse, IntelligentSearchState } from '../src/plugin_repo/intelligent-search/types';
 
@@ -70,5 +71,31 @@ describe('investigation three-region layout', () => {
     expect(screen.getByRole('navigation', { name: /investigation sections/i })).toBeTruthy();
     expect(screen.getByRole('button', { name: /show sources search information/i })).toBeTruthy();
     expect(screen.queryByRole('button', { name: /hide details/i })).toBeNull();
+  });
+
+  it('renders the three-region inspector at 1136px (1440px desktop minus shell sidebar)', () => {
+    setViewport(1136);
+    render(<ResultsWorkspace state={stateWith()} modeConfig={MODE_CONFIG.news} />);
+    expect(screen.getByRole('navigation', { name: /investigation sections/i })).toBeTruthy();
+    expect(document.getElementById('evidence-inspector')).toBeTruthy();
+  });
+
+  it('compacts SearchControlsPanel into a single-row contextual query bar during investigation', () => {
+    render(
+      <SearchControlsPanel
+        state={stateWith()}
+        modeConfig={MODE_CONFIG.news}
+        onQueryChange={() => {}}
+        onModeChange={() => {}}
+        onOptionsChange={() => {}}
+        onSubmit={() => {}}
+        onToggleAdvanced={() => {}}
+        compact
+      />
+    );
+    const input = screen.getByLabelText('Search question');
+    expect(input.getAttribute('rows')).toBe('1');
+    expect(screen.getByRole('button', { name: 'Options' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Search' })).toBeTruthy();
   });
 });
