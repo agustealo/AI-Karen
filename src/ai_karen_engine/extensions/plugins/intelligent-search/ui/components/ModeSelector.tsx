@@ -24,7 +24,7 @@ export function ModeSelector({ currentMode, onModeChange, disabled }: ModeSelect
             aria-pressed={selected}
             disabled={disabled}
             onClick={() => onModeChange(mode)}
-            className={`rounded-full px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:cursor-not-allowed disabled:opacity-50 ${
+            className={`min-h-11 rounded-full px-2.5 py-1 text-xs font-medium transition-colors sm:min-h-9 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:cursor-not-allowed disabled:opacity-50 ${
               selected
                 ? 'bg-primary text-primary-foreground'
                 : 'text-muted-foreground hover:bg-muted/70 hover:text-foreground'

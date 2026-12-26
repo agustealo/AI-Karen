@@ -59,7 +59,7 @@ export function RecentResearch({ onOpen, onViewAll, refreshKey }: RecentResearch
           <button
             type="button"
             onClick={onViewAll}
-            className="rounded-lg px-2 py-1 text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            className="min-h-11 rounded-lg px-2 py-1 text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground sm:min-h-9 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
           >
             View all
           </button>
