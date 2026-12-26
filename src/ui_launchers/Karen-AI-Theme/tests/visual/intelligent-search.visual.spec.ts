@@ -48,9 +48,17 @@ test.describe('Intelligent Search visual matrix', () => {
       await openSearch(page);
 
       if (cell.state === 'search-results' || cell.state === 'search-inspector') {
-        await page.getByLabel('Search question').fill('Jamaica news');
-        await page.getByRole('button', { name: 'Search', exact: true }).click();
-        await expect(page.getByRole('heading', { name: 'Search evidence' })).toBeVisible({ timeout: 240_000 });
+        if (process.env.KIS_VISUAL_LIVE_SEARCH === '1') {
+          await page.getByLabel('Search question').fill('Jamaica news');
+          await page.getByRole('button', { name: 'Search', exact: true }).click();
+          await expect(page.getByRole('heading', { name: 'Search evidence' })).toBeVisible({ timeout: 240_000 });
+        } else {
+          // Deterministic evidence state: restore the owner's most recent saved
+          // investigation instead of paying for a live search per cell. Set
+          // KIS_VISUAL_LIVE_SEARCH=1 for the full live-search variant.
+          await page.getByRole('button', { name: /revision \d+/ }).first().click({ timeout: 60_000 });
+          await expect(page.getByRole('heading', { name: 'Search evidence' })).toBeVisible({ timeout: 120_000 });
+        }
       }
 
       if (cell.state === 'search-inspector') {

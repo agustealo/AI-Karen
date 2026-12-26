@@ -86,5 +86,11 @@ Then run without `--update-snapshots` on the candidate checkout to compare.
   (`bottom: -44px` at 768px), colliding with the Options row. Fixed by moving
   submission into the composer's action row (no absolute positioning);
   Enter-to-submit unchanged.
+- **Deterministic evidence states.** Paying for a live search in every
+  results/inspector cell made the matrix slow and load-sensitive (two cells
+  exceeded the 5-minute test timeout under contention). By default those cells
+  now restore the owner's most recent saved investigation through the real
+  restore path; `KIS_VISUAL_LIVE_SEARCH=1` opts back into the full live-search
+  variant when a run has the time budget for it.
 
 `PRODUCTION_HOLD` unchanged; no deployment.
