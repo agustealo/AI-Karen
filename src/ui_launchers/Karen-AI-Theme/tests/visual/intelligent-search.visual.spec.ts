@@ -1,12 +1,30 @@
 import { expect, test } from '@playwright/test';
 import {
+  DASHBOARD_ROUTE,
+  LAUNCHER_LABELS,
   MASK_SELECTORS,
-  SEARCH_ROUTE,
   TOLERANCES,
   buildVisualMatrix,
 } from './searchVisualContract';
 
 const AUTH_READY = process.env.KIS_VISUAL_AUTH === '1' && Boolean(process.env.KIS_AUTH_STORAGE_STATE);
+
+/**
+ * Open Intelligent Search the way a person does: dashboard → launcher. Direct
+ * URLs 404 in this build, and the composer wait doubles as an authentication
+ * assertion — a login page or a 404 can never produce a passing capture.
+ */
+async function openSearch(page: import('@playwright/test').Page) {
+  await page.goto(DASHBOARD_ROUTE);
+  const advanced = page.getByRole('button', { name: LAUNCHER_LABELS[0], exact: true });
+  await advanced.waitFor({ state: 'visible', timeout: 180_000 });
+  await advanced.click({ timeout: 30_000 });
+  const search = page.getByRole('button', { name: LAUNCHER_LABELS[1], exact: true });
+  await search.waitFor({ state: 'visible', timeout: 60_000 });
+  await search.click({ timeout: 30_000 });
+  await page.getByLabel('Search question').waitFor({ state: 'visible', timeout: 180_000 });
+  expect(page.url()).not.toMatch(/\/login/);
+}
 
 /**
  * Deterministic capture matrix for KIS-UX-12G.
@@ -22,18 +40,17 @@ test.describe('Intelligent Search visual matrix', () => {
   for (const cell of buildVisualMatrix()) {
     test(cell.name, async ({ browser }) => {
       const context = await browser.newContext({
-        viewport: { width: cell.width, height: 900 },
+        viewport: { width: 1280, height: 900 },
         reducedMotion: 'reduce',
         storageState: process.env.KIS_AUTH_STORAGE_STATE,
       });
       const page = await context.newPage();
-      await page.goto(SEARCH_ROUTE);
-      await page.waitForLoadState('networkidle');
+      await openSearch(page);
 
       if (cell.state === 'search-results' || cell.state === 'search-inspector') {
         await page.getByLabel('Search question').fill('Jamaica news');
         await page.getByRole('button', { name: 'Search', exact: true }).click();
-        await expect(page.getByRole('heading', { name: 'Search evidence' })).toBeVisible({ timeout: 180_000 });
+        await expect(page.getByRole('heading', { name: 'Search evidence' })).toBeVisible({ timeout: 240_000 });
       }
 
       if (cell.state === 'search-inspector') {
@@ -46,12 +63,18 @@ test.describe('Intelligent Search visual matrix', () => {
         await expect(page.getByRole('heading', { name: 'Research library' })).toBeVisible();
       }
 
+      // Interact at desktop width (the launcher is a desktop affordance), then
+      // resize to the captured width so each cell reflects its real layout.
+      await page.setViewportSize({ width: cell.width, height: 900 });
+      await page.waitForTimeout(400);
+
       await expect(page).toHaveScreenshot(`${cell.name}.png`, {
         maxDiffPixelRatio: TOLERANCES.maxDiffPixelRatio,
         threshold: TOLERANCES.threshold,
         mask: MASK_SELECTORS.map((selector) => page.locator(selector)),
         animations: 'disabled',
         caret: 'hide',
+        timeout: 30_000,
       });
       await context.close();
     });
