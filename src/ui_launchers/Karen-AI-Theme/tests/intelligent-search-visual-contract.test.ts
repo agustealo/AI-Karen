@@ -3,9 +3,11 @@ import { describe, expect, it } from 'vitest';
 import {
   DESIGN_TOKENS,
   MASK_SELECTORS,
+  NAV_COMPARISON_WIDTH,
   TOLERANCES,
   VISUAL_STATES,
   VISUAL_WIDTHS,
+  buildNavigationComparisonCells,
   buildVisualMatrix,
   withinTolerance,
 } from './visual/searchVisualContract';
@@ -29,11 +31,20 @@ describe('KIS-UX-12G visual contract', () => {
     expect(withinTolerance(292, 288, TOLERANCES.regionPx)).toBe(true);
   });
 
-  it('masks only volatile regions', () => {
-    expect(MASK_SELECTORS).toHaveLength(4);
-    expect(MASK_SELECTORS).toContain('[role="status"]');
-    expect(MASK_SELECTORS).toContain('time');
+  it('masks only explicitly marked volatile nodes', () => {
+    expect(MASK_SELECTORS).toEqual(['[data-visual-mask]']);
+    expect(MASK_SELECTORS).not.toContain('[role="status"]');
+    expect(MASK_SELECTORS).not.toContain('[aria-live]');
     expect(MASK_SELECTORS).not.toContain('main');
+  });
+
+  it('adds the 1440px navigation comparison without changing the 25-cell matrix', () => {
+    const cells = buildNavigationComparisonCells();
+    expect(cells.map((cell) => cell.name)).toEqual([
+      `investigation-${NAV_COMPARISON_WIDTH}-nav-expanded`,
+      `investigation-${NAV_COMPARISON_WIDTH}-nav-collapsed`,
+    ]);
+    expect(new Set([...buildVisualMatrix(), ...cells].map((cell) => cell.name)).size).toBe(27);
   });
 
   it('records the measured design targets adopted from the directive', () => {
@@ -52,6 +63,7 @@ describe('KIS-UX-12G visual contract', () => {
     expect(investigation.railWidth).toBe(224);
     expect(investigation.centreMaxWidth).toBe(768);
     expect(investigation.centrePadding).toBe(24);
+    expect(investigation.readingMinWidth).toBe(540);
     expect(investigation.inspectorWidth).toBe(288);
     expect(investigation.inspectorMinWidth).toBe(240);
     expect(investigation.inspectorMaxWidth).toBe(360);

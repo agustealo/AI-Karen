@@ -1,0 +1,464 @@
+<!DOCTYPE html><html class="dark" lang="en"><head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Intelligent Search — Research Results Workspace</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  content: [
+    "./screens/**/*.{html,js}",
+    "./components/**/*.{html,js}",
+    "./*.html",
+  ],
+  theme: {
+    extend: {
+      colors: {
+        primary: '#000ba6',
+        'primary-hover': '#000dbf',
+        'on-primary': '#ffffff',
+        secondary: '#bec2ff',
+        neutral: '#1e293b',
+        accent: '#50d8e9',
+        surface: '#1e293b',
+        'on-surface': '#f8fafc',
+        'on-surface-variant': '#94a3b8',
+        'surface-dim': '#0f172a',
+        'surface-container': '#334155',
+        background: '#0f172a',
+        'text-primary': '#f8fafc',
+        'text-secondary': '#94a3b8',
+        'text-muted': '#64748b',
+        border: '#334155',
+        outline: '#334155',
+        'border-subtle': '#1e293b',
+        error: '#ef4444',
+        success: '#10b981',
+      },
+      fontFamily: {
+        sans: ['"Inter"', 'sans-serif'],
+        display: ['"Manrope"', 'sans-serif'],
+        headline: ['"Manrope"', 'sans-serif'],
+        title: ['"Manrope"', 'sans-serif'],
+        body: ['"Inter"', 'sans-serif'],
+        label: ['"Inter"', 'sans-serif'],
+      },
+      fontSize: {
+        'display-lg': ['48px', { lineHeight: '1.2', fontWeight: '700' }],
+        'display-lg-mobile': ['36px', { lineHeight: '1.25', fontWeight: '700' }],
+        'headline-lg': ['32px', { lineHeight: '1.25', fontWeight: '700' }],
+        'headline-md': ['28px', { lineHeight: '1.25', fontWeight: '600' }],
+        'headline-sm': ['24px', { lineHeight: '1.3', fontWeight: '600' }],
+        'title-lg': ['20px', { lineHeight: '1.3', fontWeight: '600' }],
+        'body-md': ['16px', { lineHeight: '1.5', fontWeight: '400' }],
+        'body-sm': ['14px', { lineHeight: '1.5', fontWeight: '400' }],
+        'label-sm': ['12px', { lineHeight: '1.5', fontWeight: '500' }],
+      },
+      borderRadius: {
+        sm: '2px',
+        DEFAULT: '4px',
+        md: '6px',
+        lg: '8px',
+        xl: '12px',
+        full: '9999px',
+      },
+      spacing: {
+        xs: '4px',
+        sm: '8px',
+        md: '16px',
+        lg: '24px',
+        xl: '32px',
+      },
+      transitionDuration: {
+        fast: '150ms',
+        standard: '250ms',
+      },
+      transitionTimingFunction: {
+        fast: 'ease-out',
+        standard: 'ease-in-out',
+      },
+    },
+  },
+  plugins: [],
+};</script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=Manrope:wght@600;700&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body class="bg-background text-text-primary font-body min-h-[1024px] flex flex-col antialiased selection:bg-primary selection:text-on-primary" data-stitch-vh="min-h-[1024px]===min-h-screen">
+
+  <!-- TOP QUERY & INVESTIGATION BAR -->
+  <header class="bg-surface border-b border-border px-md py-sm flex flex-wrap items-center justify-between gap-sm z-30">
+    <div class="flex items-center gap-md flex-wrap flex-1 min-w-0">
+      <div class="flex items-center gap-xs shrink-0">
+        <span class="material-symbols-outlined text-accent text-title-lg">travel_explore</span>
+        <span class="font-title text-body-md font-semibold text-text-primary" data-design-text-token="body-md">Intelligent Search</span>
+      </div>
+
+      <div class="flex-1 min-w-64 max-w-2xl flex items-center gap-xs bg-surface-dim border border-border rounded-lg px-sm py-xs">
+        <span class="material-symbols-outlined text-text-secondary text-body-sm">search</span>
+        <input type="text" value="What is driving Jamaica&#39;s renewable energy transition in 2026?" aria-label="Current investigation query" class="w-full bg-transparent border-none p-0 text-body-sm text-text-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-accent">
+        <span class="px-sm py-xs rounded-full bg-surface border border-border text-label-sm text-accent shrink-0">Research</span>
+      </div>
+    </div>
+
+    <div class="flex items-center gap-sm shrink-0">
+      <span class="inline-flex items-center gap-xs px-sm py-xs rounded-full bg-surface-dim border border-border text-success text-label-sm">
+        <span class="material-symbols-outlined text-label-sm" style="font-variation-settings: &#39;FILL&#39; 1;">verified</span>
+        <span>Shared state · 12 sources</span>
+      </span>
+      <button type="button" class="inline-flex items-center gap-xs bg-surface-container hover:bg-surface-dim text-text-primary border border-border rounded-md px-sm py-xs text-label-sm font-medium transition-colors duration-fast">
+        <span class="material-symbols-outlined text-body-sm">bookmark_add</span>
+        <span>Save to library</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- THREE-REGION RESEARCH WORKSPACE -->
+  <div class="flex-1 flex flex-col lg:flex-row min-h-0">
+
+    <!-- REGION 1 (LEFT): NAVIGATION — RESEARCH LENSES -->
+    <nav aria-label="Research lenses" class="w-full lg:w-56 bg-surface border-b lg:border-b-0 lg:border-r border-border p-sm flex flex-col justify-between gap-md shrink-0">
+      <div class="flex flex-col gap-xs">
+        <div class="px-sm py-xs text-label-sm font-semibold text-text-secondary uppercase tracking-wider">Research Lenses</div>
+
+        <button type="button" data-lens="answer" class="lens-btn w-full text-left px-sm py-sm rounded-lg bg-primary text-on-primary flex items-center gap-sm text-body-sm font-medium">
+          <span class="material-symbols-outlined text-body-md">article</span>
+          <span>Answer</span>
+        </button>
+
+        <button type="button" data-lens="sources" class="lens-btn w-full text-left px-sm py-sm rounded-lg text-text-secondary hover:text-text-primary hover:bg-surface-dim flex items-center justify-between gap-sm text-body-sm font-medium">
+          <span class="inline-flex items-center gap-sm">
+            <span class="material-symbols-outlined text-body-md">library_books</span>
+            <span>Sources</span>
+          </span>
+          <span class="text-label-sm tabular-nums">12</span>
+        </button>
+
+        <button type="button" data-lens="graph" class="lens-btn w-full text-left px-sm py-sm rounded-lg text-text-secondary hover:text-text-primary hover:bg-surface-dim flex items-center gap-sm text-body-sm font-medium">
+          <span class="material-symbols-outlined text-body-md">hub</span>
+          <span>Graph</span>
+        </button>
+
+        <button type="button" data-lens="timeline" class="lens-btn w-full text-left px-sm py-sm rounded-lg text-text-secondary hover:text-text-primary hover:bg-surface-dim flex items-center gap-sm text-body-sm font-medium">
+          <span class="material-symbols-outlined text-body-md">timeline</span>
+          <span>Timeline</span>
+        </button>
+
+        <button type="button" data-lens="data" class="lens-btn w-full text-left px-sm py-sm rounded-lg text-text-secondary hover:text-text-primary hover:bg-surface-dim flex items-center gap-sm text-body-sm font-medium">
+          <span class="material-symbols-outlined text-body-md">table_chart</span>
+          <span>Data</span>
+        </button>
+
+        <button type="button" data-lens="activity" class="lens-btn w-full text-left px-sm py-sm rounded-lg text-text-secondary hover:text-text-primary hover:bg-surface-dim flex items-center gap-sm text-body-sm font-medium">
+          <span class="material-symbols-outlined text-body-md">receipt_long</span>
+          <span>Activity</span>
+        </button>
+      </div>
+
+      <!-- Shared-state note -->
+      <div class="bg-surface-dim border border-border rounded-lg p-sm flex flex-col gap-xs text-label-sm text-text-secondary">
+        <div class="font-medium text-text-primary">Zero-requery lenses</div>
+        <p class="text-balance">Switching views inspects the same authorized investigation state.</p>
+      </div>
+    </nav>
+
+    <!-- REGION 2 (CENTER, DOMINANT): MAIN WORKSPACE — ANSWERS & FOLLOW-UPS -->
+    <main class="flex-1 bg-background p-lg overflow-y-auto flex flex-col gap-lg">
+
+      <!-- LENS 1: ANSWER (Default Dominant Synthesis) -->
+      <div id="lens-panel-answer" class="max-w-3xl w-full mx-auto flex flex-col gap-lg">
+
+        <div class="flex flex-wrap items-center justify-between gap-sm border-b border-border-subtle pb-sm">
+          <div>
+            <h1 class="font-headline text-headline-sm text-text-primary" data-design-text-token="headline-sm">Synthesized Research Answer</h1>
+            <p class="text-label-sm text-text-secondary tabular-nums">Updated Dec 24, 2026 · 12 verified sources · Deep Research scope</p>
+          </div>
+          <span class="inline-flex items-center gap-xs px-sm py-xs rounded-full bg-surface border border-border text-label-sm text-accent">
+            <span class="material-symbols-outlined text-label-sm">check_circle</span>
+            <span>Cited synthesis</span>
+          </span>
+        </div>
+
+        <!-- Readable Cited Synthesis -->
+        <article class="flex flex-col gap-md text-body-md text-text-primary leading-relaxed">
+          <p class="max-w-prose text-pretty">
+            Jamaica&#39;s 2026 renewable energy acceleration is driven by three coordinated shifts: updated utility-scale solar and wind procurement targets under the Integrated Resource Plan
+            <span class="inline-flex items-center px-xs rounded bg-surface border border-border text-label-sm text-accent font-medium">[1]</span>,
+            new battery energy storage mandates approved by the Office of Utilities Regulation (OUR) to stabilize evening peak loads
+            <span class="inline-flex items-center px-xs rounded bg-surface border border-border text-label-sm text-accent font-medium">[2]</span>,
+            and multilateral concessional financing that lowered project debt costs below 5.5% for 2025–2026 awards
+            <span class="inline-flex items-center px-xs rounded bg-surface border border-border text-label-sm text-accent font-medium">[3]</span>.
+          </p>
+
+          <!-- Key Findings & Conflicting Evidence -->
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-md">
+            <div class="bg-surface border border-border rounded-xl p-md flex flex-col gap-xs">
+              <div class="flex items-center gap-xs text-label-sm font-semibold text-success">
+                <span class="material-symbols-outlined text-body-sm">fact_check</span>
+                <span>Verified Findings</span>
+              </div>
+              <ul class="text-body-sm text-text-secondary flex flex-col gap-xs">
+                <li>· 268 MW of new solar + storage capacity reached financial close in Q1–Q3 2026 [1].</li>
+                <li>· Grid curtailment fell 18% following synchronous condenser upgrades [2].</li>
+              </ul>
+            </div>
+
+            <div class="bg-surface border border-border rounded-xl p-md flex flex-col gap-xs">
+              <div class="flex items-center gap-xs text-label-sm font-semibold text-accent">
+                <span class="material-symbols-outlined text-body-sm">balance</span>
+                <span>Limitations &amp; Conflicting Evidence</span>
+              </div>
+              <p class="text-body-sm text-text-secondary text-pretty">
+                Ministry briefings project 50% renewable share by 2030, whereas independent grid-audit filings cite interconnection delays that could push parity to 2032 [4].
+              </p>
+            </div>
+          </div>
+        </article>
+
+        <!-- Contextual Follow-ups -->
+        <section class="border-t border-border-subtle pt-md flex flex-col gap-sm">
+          <h2 class="font-title text-body-md font-semibold text-text-primary" data-design-text-token="body-md">Contextual follow-ups</h2>
+          <div class="flex flex-wrap gap-xs">
+            <button type="button" class="px-sm py-xs rounded-full bg-surface border border-border text-label-sm text-text-secondary hover:text-text-primary hover:border-accent transition-colors duration-fast">
+              Compare 2026 solar PPA tariffs vs. LNG generation costs
+            </button>
+            <button type="button" class="px-sm py-xs rounded-full bg-surface border border-border text-label-sm text-text-secondary hover:text-text-primary hover:border-accent transition-colors duration-fast">
+              Show OUR battery storage interconnection timeline
+            </button>
+          </div>
+
+          <div class="flex items-center gap-sm mt-xs">
+            <input type="text" placeholder="Ask a follow-up question on this investigation..." aria-label="Ask a follow-up question" class="flex-1 bg-surface border border-border rounded-lg px-md py-sm text-body-sm text-text-primary placeholder:text-text-secondary focus:border-accent focus:outline-none focus-visible:ring-2 focus-visible:ring-accent">
+            <button type="button" class="inline-flex items-center gap-xs bg-primary hover:bg-primary-hover text-on-primary rounded-lg px-md py-sm text-body-sm font-medium transition-colors duration-fast">
+              <span>Ask</span>
+              <span class="material-symbols-outlined text-body-sm">send</span>
+            </button>
+          </div>
+        </section>
+      </div>
+
+      <!-- LENS 2: SOURCES -->
+      <div id="lens-panel-sources" hidden class="max-w-3xl w-full mx-auto flex flex-col gap-md">
+        <div class="flex items-center justify-between gap-sm border-b border-border-subtle pb-sm">
+          <h2 class="font-headline text-headline-sm text-text-primary">Evidence &amp; Source Comparison</h2>
+          <span class="text-label-sm text-text-secondary">Recent reporting vs. background filings</span>
+        </div>
+        <div class="flex flex-col gap-sm">
+          <div class="bg-surface border border-border rounded-xl p-md flex flex-col gap-xs">
+            <div class="flex items-center justify-between text-label-sm">
+              <span class="text-accent font-medium">[1] Ministry of Science, Energy &amp; Technology · Official</span>
+              <span class="text-text-secondary tabular-nums">Nov 14, 2026 · Recent</span>
+            </div>
+            <div class="font-title text-body-md font-semibold text-text-primary">2026 Integrated Resource Plan Procurement Update</div>
+            <p class="text-body-sm text-text-secondary">Confirms 268 MW utility solar and wind tranche reaching financial close with storage pairing.</p>
+          </div>
+          <div class="bg-surface border border-border rounded-xl p-md flex flex-col gap-xs">
+            <div class="flex items-center justify-between text-label-sm">
+              <span class="text-secondary font-medium">[2] Office of Utilities Regulation (OUR) · Regulatory</span>
+              <span class="text-text-secondary tabular-nums">Oct 02, 2026 · Recent</span>
+            </div>
+            <div class="font-title text-body-md font-semibold text-text-primary">Grid Stability &amp; Battery Storage Determination Notice</div>
+            <p class="text-body-sm text-text-secondary">Details 18% reduction in curtailment after synchronous condenser commissioning.</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- LENS 3: GRAPH -->
+      <div id="lens-panel-graph" hidden class="max-w-3xl w-full mx-auto flex flex-col gap-md">
+        <div class="border-b border-border-subtle pb-sm">
+          <h2 class="font-headline text-headline-sm text-text-primary">Documented Relationship Graph</h2>
+          <p class="text-label-sm text-text-secondary">Entities and verified policy links extracted from the 12 sources.</p>
+        </div>
+        <div class="bg-surface border border-border rounded-xl p-lg flex flex-col items-center gap-md">
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-md w-full text-center">
+            <div class="bg-surface-dim border border-accent rounded-lg p-sm">
+              <div class="text-label-sm text-accent font-medium">Policy Owner</div>
+              <div class="font-title text-body-sm font-semibold text-text-primary">MSET IRP 2026</div>
+            </div>
+            <div class="bg-surface-dim border border-secondary rounded-lg p-sm">
+              <div class="text-label-sm text-secondary font-medium">Regulator</div>
+              <div class="font-title text-body-sm font-semibold text-text-primary">OUR Storage Mandate</div>
+            </div>
+            <div class="bg-surface-dim border border-border rounded-lg p-sm">
+              <div class="text-label-sm text-success font-medium">Outcome</div>
+              <div class="font-title text-body-sm font-semibold text-text-primary">268 MW Financial Close</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- LENS 4: TIMELINE -->
+      <div id="lens-panel-timeline" hidden class="max-w-3xl w-full mx-auto flex flex-col gap-md">
+        <div class="border-b border-border-subtle pb-sm">
+          <h2 class="font-headline text-headline-sm text-text-primary">Chronological Developments</h2>
+        </div>
+        <div class="flex flex-col gap-sm">
+          <div class="bg-surface border border-border rounded-xl p-md flex items-start justify-between gap-md">
+            <div>
+              <div class="text-label-sm text-accent font-medium tabular-nums">Nov 2026</div>
+              <div class="font-title text-body-sm font-semibold text-text-primary">268 MW Solar + Storage Tranche Financial Close</div>
+            </div>
+            <span class="text-label-sm text-text-secondary">Source [1]</span>
+          </div>
+          <div class="bg-surface border border-border rounded-xl p-md flex items-start justify-between gap-md">
+            <div>
+              <div class="text-label-sm text-secondary font-medium tabular-nums">Oct 2026</div>
+              <div class="font-title text-body-sm font-semibold text-text-primary">OUR Synchronous Condenser &amp; Storage Ruling</div>
+            </div>
+            <span class="text-label-sm text-text-secondary">Source [2]</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- LENS 5: DATA (Structured Extraction & Export) -->
+      <div id="lens-panel-data" hidden class="max-w-3xl w-full mx-auto flex flex-col gap-md">
+        <div class="flex items-center justify-between gap-sm border-b border-border-subtle pb-sm">
+          <div>
+            <h2 class="font-headline text-headline-sm text-text-primary">Structured Results &amp; Extraction</h2>
+            <p class="text-label-sm text-text-secondary">Verified per-field values with explicit missing-value indicators.</p>
+          </div>
+          <div class="flex items-center gap-xs">
+            <button type="button" class="px-sm py-xs rounded-md bg-surface border border-border text-label-sm text-text-primary hover:bg-surface-container">Export CSV</button>
+            <button type="button" class="px-sm py-xs rounded-md bg-surface border border-border text-label-sm text-text-primary hover:bg-surface-container">Export JSON</button>
+          </div>
+        </div>
+        <div class="bg-surface border border-border rounded-xl overflow-x-auto">
+          <table class="w-full text-left border-collapse text-label-sm">
+            <thead>
+              <tr class="border-b border-border text-text-secondary">
+                <th class="p-sm font-medium">Project / Tranche</th>
+                <th class="p-sm font-medium">Capacity</th>
+                <th class="p-sm font-medium">Storage</th>
+                <th class="p-sm font-medium">Source</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-border-subtle">
+              <tr>
+                <td class="p-sm text-text-primary font-medium">Clarendon Solar Phase II</td>
+                <td class="p-sm tabular-nums text-text-primary">120 MW</td>
+                <td class="p-sm tabular-nums text-text-primary">45 MWh</td>
+                <td class="p-sm text-accent">[1]</td>
+              </tr>
+              <tr>
+                <td class="p-sm text-text-primary font-medium">St. Elizabeth Wind Expansion</td>
+                <td class="p-sm tabular-nums text-text-primary">88 MW</td>
+                <td class="p-sm text-text-secondary">Not disclosed</td>
+                <td class="p-sm text-accent">[3]</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- LENS 6: ACTIVITY (Actual Execution Receipts) -->
+      <div id="lens-panel-activity" hidden class="max-w-3xl w-full mx-auto flex flex-col gap-md">
+        <div class="border-b border-border-subtle pb-sm">
+          <h2 class="font-headline text-headline-sm text-text-primary">Execution Receipts &amp; Progress</h2>
+          <p class="text-label-sm text-text-secondary">Actual backend receipts for investigation inv_89c41e02.</p>
+        </div>
+        <div class="bg-surface border border-border rounded-xl p-md flex flex-col gap-xs text-label-sm tabular-nums text-text-secondary">
+          <div class="flex items-center justify-between">
+            <span class="text-text-primary font-medium">web.search · 12 eligible sources retrieved</span>
+            <span class="text-success">1.28s · Authorized</span>
+          </div>
+          <div class="flex items-center justify-between">
+            <span class="text-text-primary font-medium">plugin.content_extractor · 12 documents parsed</span>
+            <span class="text-success">2.41s · Verified</span>
+          </div>
+          <div class="flex items-center justify-between">
+            <span class="text-text-primary font-medium">synthesis.cited · 4 inline citation groups bound</span>
+            <span class="text-success">1.94s · Completed</span>
+          </div>
+        </div>
+      </div>
+
+    </main>
+
+    <!-- REGION 3 (RIGHT): INSPECTOR — SOURCES AND CITATIONS -->
+    <aside aria-label="Sources and citations inspector" class="w-full lg:w-72 bg-surface border-t lg:border-t-0 lg:border-l border-border p-md flex flex-col gap-md shrink-0">
+      <div class="flex items-center justify-between gap-sm border-b border-border pb-sm">
+        <div>
+          <h2 class="font-title text-body-md font-semibold text-text-primary" data-design-text-token="body-md">Sources &amp; Citations</h2>
+          <p class="text-label-sm text-text-secondary tabular-nums">12 verified · 4 inline cited</p>
+        </div>
+        <span class="material-symbols-outlined text-accent text-body-md">verified_user</span>
+      </div>
+
+      <div class="flex flex-col gap-sm overflow-y-auto">
+        <article class="bg-surface-dim border border-accent rounded-lg p-sm flex flex-col gap-xs">
+          <div class="flex items-center justify-between text-label-sm">
+            <span class="text-accent font-semibold">[1] Official · MSET</span>
+            <span class="text-text-secondary tabular-nums">Nov 2026</span>
+          </div>
+          <h3 class="font-title text-body-sm font-semibold text-text-primary">2026 IRP Procurement Update</h3>
+          <p class="text-label-sm text-text-secondary">“268 MW of utility-scale solar and wind reached financial close with paired storage.”</p>
+        </article>
+
+        <article class="bg-surface-dim border border-border rounded-lg p-sm flex flex-col gap-xs">
+          <div class="flex items-center justify-between text-label-sm">
+            <span class="text-secondary font-semibold">[2] Regulator · OUR</span>
+            <span class="text-text-secondary tabular-nums">Oct 2026</span>
+          </div>
+          <h3 class="font-title text-body-sm font-semibold text-text-primary">OUR Storage Mandate Notice</h3>
+          <p class="text-label-sm text-text-secondary">“Evening peak curtailment dropped 18% post-condenser commissioning.”</p>
+        </article>
+
+        <article class="bg-surface-dim border border-border rounded-lg p-sm flex flex-col gap-xs">
+          <div class="flex items-center justify-between text-label-sm">
+            <span class="text-secondary font-semibold">[3] Multilateral · IDB</span>
+            <span class="text-text-secondary tabular-nums">Sep 2026</span>
+          </div>
+          <h3 class="font-title text-body-sm font-semibold text-text-primary">Caribbean Clean Energy Facility</h3>
+          <p class="text-label-sm text-text-secondary">“Concessional debt tranches priced below 5.5% for 2025–2026 awards.”</p>
+        </article>
+
+        <article class="bg-surface-dim border border-border rounded-lg p-sm flex flex-col gap-xs">
+          <div class="flex items-center justify-between text-label-sm">
+            <span class="text-secondary font-semibold">[4] Audit · Grid Review</span>
+            <span class="text-text-secondary tabular-nums">Aug 2026</span>
+          </div>
+          <h3 class="font-title text-body-sm font-semibold text-text-primary">Interconnection Queue Assessment</h3>
+          <p class="text-label-sm text-text-secondary">“Substation upgrades may defer full 50% share parity to 2032.”</p>
+        </article>
+      </div>
+    </aside>
+
+  </div>
+
+  <script>
+    (function () {
+      const lenses = ['answer', 'sources', 'graph', 'timeline', 'data', 'activity'];
+      document.querySelectorAll('.lens-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const target = btn.dataset.lens;
+          document.querySelectorAll('.lens-btn').forEach((b) => {
+            b.classList.remove('bg-primary', 'text-on-primary');
+            b.classList.add('text-text-secondary');
+          });
+          btn.classList.remove('text-text-secondary');
+          btn.classList.add('bg-primary', 'text-on-primary');
+
+          lenses.forEach((l) => {
+            document.getElementById('lens-panel-' + l).hidden = l !== target;
+          });
+        });
+      });
+    })();
+  </script>
+
+
+</body></html>
