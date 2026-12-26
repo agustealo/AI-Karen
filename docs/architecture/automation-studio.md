@@ -63,7 +63,7 @@ Karen's native Task Management and Jobs services are transitioning to first-part
 | **KAS-UX-02** | Editable saved workflow lifecycle & revision protection | Merged (`#1687`, `c5409f45`) |
 | **KAS-UX-03** | Single spatial canvas and truthful ordered-sequence projection | Merged (`#1688`, `7a270689`; final head `ffa69090`); browser/pixel acceptance NOT_RUN |
 | **KAS-UX-03B** | JobsPage layout completion (dedicated browse/edit modes, unified toolbar, panels, responsive drawers) | Proposed (follows KAS-UX-03; canvas consolidation is not the full workspace transformation) |
-| **KAS-EXT-02B** | Durable PostgreSQL provider selection & ownership resolution | Pending (next; may proceed in parallel — no file overlap) |
+| **KAS-EXT-02B** | Durable PostgreSQL provider selection & ownership resolution | Implemented (`20261226010000_96_automation_provider_selection.sql`) |
 | **KAS-02E** | Portable workflow template V2 (provider-neutral + typed bindings) | Pending |
 | **KAS-03** | Registry-backed capability discovery | Pending |
 | **KAS-04** | Extension-contributed configuration inspectors | Pending |
@@ -74,9 +74,11 @@ Karen's native Task Management and Jobs services are transitioning to first-part
 | **KAS-08** | Provider-independent conversational composition | Pending |
 | **KAS-09** | Multi-provider consumer acceptance (`PRODUCTION_HOLD` unchanged) | Pending |
 
-### Recorded KAS-EXT-02 durability gate
-- `AutomationGateway` currently holds tenant provider selections in memory (`src/ai_karen_engine/extensions/automation/gateway.py`); selections revert on restart and diverge across workers.
-- A durable PostgreSQL-backed selection store (`supabase/migrations`) must land before any non-native provider becomes selectable, and `KAS-UX-01` must **not** expose a persistence-implying provider-switching control while the store is volatile.
+### Recorded KAS-EXT-02B durability & native-route convergence
+- `PostgresAutomationSelectionRepository` (`src/ai_karen_engine/extensions/automation/selection_repository.py`) persists tenant provider selections (`public.automation_provider_selections`), atomic revisioned audit records (`public.automation_provider_selection_audit`), and resource ownership (`public.automation_resource_ownership`) under RLS (`app.current_tenant_id`).
+- Unpersisted workspace defaults return `revision=0`; persisted selections start at `revision=1` and increment under CAS (`expected_revision`) with HTTP `409` on mismatch.
+- Extension eligibility requires `enabled`, `status in {"active", "ready"}`, `health_ok is not False`, and a registered adapter; native providers (`karen-tasks`, `karen-jobs`) are enabled by default but replaceable rather than permanently mandatory.
+- **Native-route convergence plan:** Existing native `/api/tasks` and `/api/automation/jobs` ingress remains transitional only; new automation resources record ownership (`provider_id -> installation_id -> connection_id -> resource_id`) and resolve via `AutomationGateway.resolve_workflow_for_resource_async(...)` so workspace default changes never migrate or break existing resources. Provider-switching UI remains withheld until `KAS-EXT-03` qualifies a second live provider.
 
 ### KAS-UX-03 merge reconciliation · PR #1688
 
