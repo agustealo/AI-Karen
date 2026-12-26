@@ -50,7 +50,7 @@ export function SearchQueryInput({ query, onQueryChange, onSubmit, disabled, all
           onClick={onSubmit}
           disabled={disabled || (!query.trim() && !allowEmptyQuery)}
           aria-label="Search"
-          className="inline-flex items-center gap-1.5 rounded-full bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+          className="inline-flex min-h-11 items-center gap-1.5 rounded-full bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90 disabled:opacity-50 sm:min-h-9 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
         >
           Search
           <ArrowUp className="h-4 w-4" aria-hidden="true" />

@@ -10,7 +10,7 @@ import { IntelligentSearchApi } from './services/IntelligentSearchApi';
 import { buildInvestigationSaveInput, defaultInvestigationTitle } from './services/researchLibrary';
 
 const COMPACT_ACTION =
-  'inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-border/60 px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary';
+  'inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-border/60 px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted/60 sm:min-h-9 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary';
 
 /**
  * Two compositions of the same search surface:
@@ -104,12 +104,14 @@ export default function IntelligentSearchPage() {
   if (isDiscovery) {
     return (
       <div className="flex h-full min-h-0 flex-col overflow-y-auto bg-background">
-        <div className="mx-auto flex w-full max-w-3xl flex-col px-4 py-10 sm:px-6 lg:py-16">
+        <a href="#intelligent-search-main" className="sr-only focus:not-sr-only focus:absolute focus:left-4 focus:top-4 focus:z-50 focus:rounded-lg focus:bg-card focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:shadow focus:ring-2 focus:ring-primary">Skip to research</a>
+        <main id="intelligent-search-main" tabIndex={-1} aria-label="AI-Karen research search" className="flex-1 focus:outline-none">
+        <div className="mx-auto flex w-full max-w-3xl flex-col px-4 sm:px-6 lg:py-16">
           <div className="space-y-6">
             <div className="space-y-3 text-center">
-              <h2 className="text-[32px] font-bold leading-[40px] tracking-tight text-foreground">
+              <h1 className="text-[32px] font-bold leading-[40px] tracking-tight text-foreground">
                 What do you want to explore?
-              </h2>
+              </h1>
               <p className="text-base leading-6 text-muted-foreground">
                 Ask a question, name a topic, or paste a link. Karen retrieves sources and shows you exactly what it found.
               </p>
@@ -125,12 +127,14 @@ export default function IntelligentSearchPage() {
           </div>
           {libraryPanel && <div className="mt-8">{libraryPanel}</div>}
         </div>
+        </main>
       </div>
     );
   }
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-y-auto bg-background">
+      <a href="#intelligent-search-main" className="sr-only focus:not-sr-only focus:absolute focus:left-4 focus:top-4 focus:z-50 focus:rounded-lg focus:bg-card focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:shadow focus:ring-2 focus:ring-primary">Skip to research</a>
       <div className="mx-auto flex w-full max-w-[1600px] flex-col gap-5 px-4 py-5 lg:px-8 lg:py-7">
         <SearchHeader
           modeConfig={modeConfig}
@@ -198,7 +202,7 @@ export default function IntelligentSearchPage() {
         {libraryPanel}
         <div className="flex min-w-0 flex-col gap-4">
           <aside className="min-w-0">{controls}</aside>
-          <main className="min-w-0" aria-label="Search evidence and results">
+          <main id="intelligent-search-main" tabIndex={-1} className="min-w-0 focus:outline-none" aria-label="Search evidence and results">
             {state.isResultsStale && state.response && (
               <div role="status" className="mb-4 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-foreground">
                 <strong>Previous search evidence.</strong> These results belong to your last completed search

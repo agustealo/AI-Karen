@@ -183,7 +183,7 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
             type="button"
             aria-current={isActive ? 'page' : undefined}
             aria-label={`Show ${tabLabel(tabId)} search information`}
-            className={`min-h-10 rounded-lg px-3 py-2 text-left text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+            className={`min-h-11 rounded-lg px-3 py-2 text-left text-sm font-medium transition-colors sm:min-h-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
               isActive
                 ? 'bg-primary/10 text-primary'
                 : 'text-muted-foreground hover:bg-muted/70 hover:text-foreground'
@@ -272,7 +272,7 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
             onClick={() => setShowDetails(value => !value)}
             aria-expanded={showDetails}
             aria-controls="evidence-inspector"
-            className="min-h-10 rounded-lg border border-border/60 px-3 py-2 text-xs font-medium hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            className="min-h-11 rounded-lg border border-border/60 px-3 py-2 text-xs font-medium hover:bg-muted/60 sm:min-h-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
           >
             {showDetails ? 'Hide details' : 'Show details'}
           </button>
@@ -382,7 +382,7 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
             <div className="space-y-4">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="text-sm font-semibold">Evidence inspector</h2>
-                <button type="button" onClick={closeInspector} aria-label="Hide details" className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border/60 text-muted-foreground hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+                <button type="button" onClick={closeInspector} aria-label="Hide details" className="inline-flex h-11 w-11 items-center justify-center rounded-lg border border-border/60 text-muted-foreground hover:bg-muted/60 sm:h-8 sm:w-8 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
                   <X className="h-4 w-4" />
                 </button>
               </div>

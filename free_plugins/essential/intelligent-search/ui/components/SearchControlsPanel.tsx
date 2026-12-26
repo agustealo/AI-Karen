@@ -40,7 +40,7 @@ export function SearchControlsPanel({
             onClick={onToggleAdvanced}
             aria-expanded={showAdvanced}
             aria-controls="search-advanced-controls"
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground sm:min-h-9 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
           >
             <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
             Options
