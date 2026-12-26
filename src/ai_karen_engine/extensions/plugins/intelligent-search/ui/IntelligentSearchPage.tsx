@@ -1,5 +1,5 @@
 import React from 'react';
-import { BookOpen, RotateCcw, Save } from 'lucide-react';
+import { BookOpen, RotateCcw, Save, Search } from 'lucide-react';
 import { useIntelligentSearch } from './hooks/useIntelligentSearch';
 import { SearchHeader } from './components/SearchHeader';
 import { SearchControlsPanel } from './components/SearchControlsPanel';
@@ -106,8 +106,25 @@ export default function IntelligentSearchPage() {
     return (
       <div className="kis-search-surface flex h-full min-h-0 flex-col overflow-y-auto bg-background">
         <a href="#intelligent-search-main" className="sr-only focus:not-sr-only focus:absolute focus:left-4 focus:top-4 focus:z-50 focus:rounded-lg focus:bg-card focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:shadow focus:ring-2 focus:ring-accent">Skip to research</a>
+        <header className="flex min-h-14 flex-nowrap items-center justify-between gap-2 border-b border-border/60 px-4 sm:px-6" data-region="discovery-topbar">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <Search className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
+            <span className="truncate text-base font-semibold text-foreground">Intelligent Search</span>
+            <span className="hidden truncate text-xs text-muted-foreground sm:inline">Personal research library</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowLibrary(value => !value)}
+            aria-expanded={showLibrary}
+            aria-controls="research-library-panel"
+            className={COMPACT_ACTION}
+          >
+            <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+            {showLibrary ? 'Hide library' : 'Library'}
+          </button>
+        </header>
         <main id="intelligent-search-main" tabIndex={-1} aria-label="AI-Karen research search" className="flex-1 focus:outline-none">
-        <div className="mx-auto flex w-full max-w-3xl flex-col px-4 sm:px-6 lg:py-16" data-region="discovery-column">
+        <div className="mx-auto flex w-full max-w-3xl flex-col px-4 py-8 sm:px-6 sm:py-12 lg:py-16" data-region="discovery-column">
           <div className="space-y-6">
             <div className="space-y-3 text-center">
               <h1 className="text-[32px] font-bold leading-[40px] tracking-tight text-foreground">
@@ -119,14 +136,14 @@ export default function IntelligentSearchPage() {
             </div>
             {renderControls(false)}
           </div>
-          <div className="mt-8">
+          <div className="mt-10">
             <RecentResearch
               onOpen={openSaved}
               onViewAll={() => setShowLibrary(true)}
               refreshKey={libraryRevision}
             />
           </div>
-          {libraryPanel && <div className="mt-8">{libraryPanel}</div>}
+          {libraryPanel && <div className="mt-10">{libraryPanel}</div>}
         </div>
         </main>
       </div>

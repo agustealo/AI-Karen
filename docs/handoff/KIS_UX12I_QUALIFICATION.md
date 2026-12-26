@@ -134,11 +134,13 @@ Dominant, visually confirmed contributors:
 1. **Global shell.** The implementation renders inside the KAREN shell (224px
    sidebar + top header); the reference is the workspace alone on a full-width
    canvas. Everything shifts horizontally by ~224px.
-2. **Discovery composition.** The reference composer is a single input with an
-   inline "Explore →" action, capability pills *below* the field, then Options
-   and a helper line; the implementation stacks pills above a two-row textarea
-   with the action below-right. The reference has a discovery top bar
-   (brand + History); the implementation's discovery composition has none.
+2. **Discovery composition (addressed in §11).** The reference composer is a
+   single input with an inline "Explore →" action, capability pills *below* the
+   field, then Options and a helper line; at the time of this comparison the
+   implementation stacked pills above a two-row textarea with the action
+   below-right and had no discovery top bar. The follow-up slice in §11
+   implements the reference composition; the ratios in the table above are the
+   pre-fix baseline.
 3. **Content.** Reference sample text (3 recent cards, 12 sources, a specific
    Jamaica energy question) vs fixture content (2 cards, 3 sources). Text
    pixels dominate any whole-viewport ratio.
@@ -224,3 +226,54 @@ Findings from the live path:
 - PR #1701 is green (10/10 checks, MERGEABLE) but has no recorded independent
   review, so it was not merged; repository policy requires review before merge.
 - No merge, no deployment, `PRODUCTION_HOLD` unchanged.
+
+## 11. Discovery composition fix (owner-requested follow-up)
+
+The 12I review listed the discovery composition as one of the dominant
+difference contributors. This follow-up changes the composition, not the copy:
+
+- **Composer is one field row.** Search icon, a single 44px auto-growing field
+  (`rows=1`, still expands for long questions), and the submit action inline at
+  the trailing edge — filled, `rounded-lg`, `min-h-11`.
+- **Capability pills moved below the field** onto their own row with the
+  Options disclosure at the trailing end, matching the reference order
+  (field → capability → options).
+- **The mode description is the closing hint line** under the composer instead
+  of sitting between the pills and the action.
+- **Discovery has a top bar** (56px): search mark, "Intelligent Search" as a
+  `span` (the headline stays the only `h1`), "Personal research library"
+  subtitle, and a Library toggle on the trailing edge. The column keeps its
+  768px measure and gains the reference's vertical rhythm
+  (`py-8 / sm:py-12 / lg:py-16`, 40px gap to Recent research).
+- **Intentional deviation, recorded:** the approved reference labels the submit
+  "Explore"; this implementation keeps the visible label and accessible name
+  "Search" for consistency with the investigation composer, the announcement
+  copy and voice control. Composition matches; copy was not silently changed.
+
+Verification: `tsc --noEmit` 0 errors; 15 intelligent-search Vitest files pass;
+13 Python contracts pass; the 27-cell capture matrix re-ran with an
+authenticated session and the same assertions (27 passed, 14.3 min). Measured
+discovery difference against the approved reference, before → after:
+
+| Width | Before | After | Change |
+|---|---|---|---|
+| 390 | 52.3% | 54.1% | +1.8 (slightly worse) |
+| 768 | 71.3% | **56.9%** | −14.4 (largest gain) |
+| 1024 | 58.5% | 55.6% | −2.9 |
+| 1280 | 52.6% | 50.3% | −2.3 |
+| 1536 | 45.6% | 43.7% | −1.9 |
+
+The 768px width improves most because that is where the old stacks (pills above
+a two-row field, action below-right) diverged most from the reference. At 390
+the added top bar and the second composer row cost slightly more vertical
+offset than the rearrangement gained; the ratio is still dominated by shell
+chrome and the reference's different sample content. Investigation ratios are
+unchanged (61–76%), as expected — this slice touches discovery only.
+
+One copy-only tweak landed after those captures: the field placeholder was
+shortened to `Ask a question or a link…` because a wrapping placeholder was
+clipped inside the new 44px field. It does not affect layout or the ratios
+above; the captures in this receipt predate it.
+
+The shell chrome itself is deliberately **not** changed here: it is shared
+application structure, and the reference renders the workspace alone.
