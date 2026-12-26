@@ -388,7 +388,7 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
               </div>)}
             </div>}
         </aside>}
-        <div className="flex min-w-0 flex-col bg-muted/30 p-4">
+        <div className="flex min-h-[520px] min-w-0 flex-col bg-muted/30 p-4 xl:min-h-[600px]">
           <StudioGraphCanvas
             tasks={tasks}
             selectedIndex={selected ?? -1}

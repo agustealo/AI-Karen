@@ -715,4 +715,97 @@ describe("KAS-UX-03B principal-scoped editor lifecycle", () => {
     expect(within(drawer).getByText("Briefing complete.")).toBeTruthy();
   });
 
+  it("refreshes Studio execution drawer when last_results changes on the same revision and preserves degraded fallback provenance", async () => {
+    let jobsFetchCount = 0;
+    api.get.mockImplementation((path: string) => {
+      if (path === "/api/automation/providers") {
+        return Promise.resolve({
+          selection: {
+            tenant_id: "tenant-1",
+            task_provider_id: "karen-tasks",
+            workflow_provider_id: "karen-jobs",
+            scheduler_provider_id: "karen-scheduler",
+            editor_id: "karen-studio",
+            revision: 1,
+          },
+          providers: [
+            {
+              provider_id: "karen-tasks",
+              kind: "task_management",
+              display_name: "Karen Tasks",
+              deployment: "builtin",
+              first_party: true,
+              enabled: true,
+              status: "active",
+              capabilities: { supports_read: true },
+            },
+            {
+              provider_id: "karen-jobs",
+              kind: "workflow_automation",
+              display_name: "Karen Jobs",
+              deployment: "builtin",
+              first_party: true,
+              enabled: true,
+              status: "active",
+              capabilities: {
+                supports_create: true,
+                supports_read: true,
+                supports_edit: true,
+                supports_typed_bindings: true,
+                supports_conditional_branching: true,
+                supports_graph_positions: false,
+              },
+            },
+          ],
+        });
+      }
+      if (path === "/api/tasks/") return Promise.resolve([{ id: "t1", name: "Research" }]);
+      if (path === "/api/automation/stats/") return Promise.resolve({ conditionContractsQualified: true });
+      if (path === "/api/automation/jobs/") {
+        jobsFetchCount += 1;
+        return Promise.resolve([
+          {
+            id: "job-1",
+            name: "Morning Briefing",
+            description: "Daily",
+            revision: "rev-1",
+            status: "Pending",
+            tasks: [{ task_id: "t1", name: "Research" }],
+            last_results:
+              jobsFetchCount === 1
+                ? [{ step: "Research", success: true, accepted: true, response: "Initial run." }]
+                : [
+                    {
+                      step: "Research",
+                      success: true,
+                      accepted: true,
+                      degraded: true,
+                      degradation_reason: "Primary model timed out",
+                      actual_provider: "ollama",
+                      actual_model: "qwen2.5:1.5b",
+                      response: "Fallback briefing complete.",
+                    },
+                  ],
+          },
+        ]);
+      }
+      return Promise.resolve([]);
+    });
+
+    render(<JobsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open Morning Briefing in Studio" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Show execution" }));
+    expect(within(screen.getByTestId("studio-execution-drawer")).getByText("Initial run.")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(jobsFetchCount).toBeGreaterThanOrEqual(2));
+
+    // Reopening the same job ID + same revision adopts the updated last_results snapshot
+    fireEvent.click(screen.getByRole("button", { name: "Open Morning Briefing in Studio" }));
+    const drawer = screen.getByTestId("studio-execution-drawer");
+    expect(await within(drawer).findByText("Fallback briefing complete.")).toBeTruthy();
+    expect(within(drawer).getByText(/degraded fallback \(Primary model timed out\)/)).toBeTruthy();
+    expect(within(drawer).getByText(/Provider · ollama · Model · qwen2\.5:1\.5b/)).toBeTruthy();
+  });
+
 });
