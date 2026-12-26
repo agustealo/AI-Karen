@@ -259,7 +259,7 @@ export function StudioGraphCanvas({
 
   return (
     <div
-      className="relative h-[520px] min-h-[520px] w-full overflow-hidden rounded-lg border border-border bg-background lg:h-[calc(100vh-18rem)]"
+      className="relative min-h-[520px] w-full flex-1 overflow-hidden rounded-lg border border-border bg-background"
       data-testid="studio-graph-canvas"
     >
       <div className="pointer-events-none absolute left-3 top-2 z-10 flex flex-wrap gap-2 text-[11px] text-muted-foreground">

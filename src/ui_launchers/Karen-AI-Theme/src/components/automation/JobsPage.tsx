@@ -170,6 +170,8 @@ function PrincipalJobsPage({ auth, principalScope }: {
   const [importOpen, setImportOpen] = React.useState(false);
   const [providerState, setProviderState] = React.useState<AutomationProviderState>({ status: "loading" });
   const [studioJob, setStudioJob] = React.useState<Job | null>(null);
+  const [libraryOpen, setLibraryOpen] = React.useState(true);
+  const [executionDrawerOpen, setExecutionDrawerOpen] = React.useState(false);
   const [editName, setEditName] = React.useState("");
   const [editDescription, setEditDescription] = React.useState("");
   const [editTasks, setEditTasks] = React.useState<WorkflowTask[]>([]);
@@ -621,7 +623,19 @@ function PrincipalJobsPage({ auth, principalScope }: {
   };
 
   const openJobInStudio = (job: Job) => {
-    if (!verifiedJobs || studioJob?.id === job.id || !canLeaveEditor()) return;
+    if (!verifiedJobs || !isWorkspaceCurrent() || editorRequest.current || deleting.current || creating.current.has(principal)) return;
+    if (studioJob?.id === job.id) {
+      const sameSnapshot =
+        studioJob.status === job.status &&
+        studioJob.revision === job.revision &&
+        studioJob.name === job.name &&
+        studioJob.description === job.description &&
+        JSON.stringify(studioJob.tasks ?? []) === JSON.stringify(job.tasks ?? []);
+      if (sameSnapshot) return;
+      if (isStudioEditDirty && !window.confirm("Discard unsaved workflow changes?")) return;
+    } else if (!canLeaveEditor()) {
+      return;
+    }
     editorGeneration.current += 1;
     setEditorSnapshot(job);
   };
@@ -747,6 +761,14 @@ function PrincipalJobsPage({ auth, principalScope }: {
             )}
           </div>
           <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setLibraryOpen((open) => !open)}
+            >
+              {libraryOpen ? "Focus Studio" : `Workflow Library (${jobs.length})`}
+            </Button>
             {studioJob && (
               <Button type="button" variant="outline" size="sm" onClick={openNewDraft} disabled={editorBusy}>
                 New workflow draft
@@ -828,6 +850,40 @@ function PrincipalJobsPage({ auth, principalScope }: {
                 </Button>
               </div>
             )}
+            {!!studioJob.last_results?.length && (
+              <div className="rounded-xl border bg-card">
+                <div className="flex items-center justify-between px-4 py-2.5">
+                  <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    Execution drawer · {studioJob.last_results.length} step{studioJob.last_results.length === 1 ? "" : "s"}
+                  </span>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setExecutionDrawerOpen((open) => !open)}
+                  >
+                    {executionDrawerOpen ? "Hide execution" : "Show execution"}
+                  </Button>
+                </div>
+                {executionDrawerOpen && (
+                  <div className="h-[240px] space-y-2 overflow-y-auto border-t p-4 text-xs" data-testid="studio-execution-drawer">
+                    {studioJob.last_results.map((step, idx) => (
+                      <div key={idx} className="rounded-lg border bg-muted/30 p-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium">Step {idx + 1}: {step.step || `Step ${idx + 1}`}</span>
+                          <Badge variant="outline">
+                            {step.accepted ? "Accepted deliverable" : step.success ? "Completed (unaccepted)" : "Unsuccessful"}
+                          </Badge>
+                        </div>
+                        {step.response && (
+                          <p className="mt-1 whitespace-pre-wrap text-muted-foreground">{step.response}</p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </section>
         ) : (
         <section aria-label="New workflow studio" className="space-y-4">
@@ -857,7 +913,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
         </section>
         )}
 
-        <div className="min-w-0">
+        {libraryOpen && <div className="min-w-0">
           {/* Job List */}
           <div className="min-w-0 space-y-4 xl:col-span-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1053,7 +1109,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
             ))}
           </div>
 
-        </div>
+        </div>}
 
         <Alert>
           <Info className="h-4 w-4" />
