@@ -19,6 +19,8 @@ from ai_karen_engine.extensions.automation import (
     KarenNativeTaskProvider,
     KarenNativeWorkflowProvider,
 )
+from ai_karen_engine.extensions.automation.contracts import WorkflowCapabilitySet
+from ai_karen_engine.extensions.automation.gateway import get_automation_gateway
 
 
 def _user(*, role: str = "user") -> UserData:
@@ -273,6 +275,8 @@ def test_gateway_selection_rejects_unqualified_providers_and_routes_enforce_rbac
 
     app = FastAPI()
     app.include_router(providers_router, prefix="/api")
+    test_gateway = AutomationGateway()
+    app.dependency_overrides[get_automation_gateway] = lambda: test_gateway
 
     app.dependency_overrides[get_current_user] = lambda: _user(role="user")
     client = TestClient(app)
@@ -282,6 +286,7 @@ def test_gateway_selection_rejects_unqualified_providers_and_routes_enforce_rbac
     body = resp.json()
     assert body["selection"]["task_provider_id"] == "karen-tasks"
     assert body["selection"]["workflow_provider_id"] == "karen-jobs"
+    assert body["selection"]["revision"] == 0
 
     forbidden = client.put(
         "/api/automation/providers/selection",
@@ -292,7 +297,103 @@ def test_gateway_selection_rejects_unqualified_providers_and_routes_enforce_rbac
     app.dependency_overrides[get_current_user] = lambda: _user(role="admin")
     allowed = client.put(
         "/api/automation/providers/selection",
-        json={"workflow_provider_id": "karen-jobs"},
+        json={"workflow_provider_id": "karen-jobs", "expected_revision": 0},
     )
     assert allowed.status_code == 200
+    assert allowed.json()["selection"]["revision"] == 1
     assert allowed.json()["migrated_existing_records"] is False
+
+    stale_cas = client.put(
+        "/api/automation/providers/selection",
+        json={"workflow_provider_id": "karen-jobs", "expected_revision": 0},
+    )
+    assert stale_cas.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_gateway_eligibility_replaceable_native_and_resource_ownership():
+    class _CustomWorkflowAdapter:
+        def capabilities(self) -> WorkflowCapabilitySet:
+            return WorkflowCapabilitySet(supports_read=True)
+
+        async def discover_capabilities(self, *, connection, user=None):
+            return ()
+
+        async def list_workflows(self, *, connection, user=None):
+            return ()
+
+    # Native providers can be disabled/replaced
+    disabled_native = AutomationGateway(
+        native_tasks_enabled=False, native_workflows_enabled=False
+    )
+    with pytest.raises(ValueError, match="native_provider_disabled"):
+        disabled_native.update_selection(
+            tenant_id="tenant-1",
+            task_provider_id="karen-tasks",
+            workflow_provider_id="karen-jobs",
+        )
+
+    # Full eligibility requires enabled + active/ready + health_ok != False + registered adapter
+    gateway = AutomationGateway()
+    custom_adapter = _CustomWorkflowAdapter()
+    gateway.register_workflow_adapter("custom-wf", custom_adapter)
+
+    unhealthy_catalog = [
+        {
+            "id": "ext-custom",
+            "installation_id": "inst-99",
+            "display_name": "Custom WF",
+            "enabled": True,
+            "health_ok": False,
+            "capabilities": {
+                "workflow_provider": {
+                    "provider_id": "custom-wf",
+                    "status": "active",
+                }
+            },
+        }
+    ]
+    providers = gateway.list_providers(catalog_extensions=unhealthy_catalog)
+    custom_entry = next(p for p in providers if p.provider_id == "custom-wf")
+    assert custom_entry.eligible is False
+    assert custom_entry.eligibility_reason == "extension_unhealthy"
+
+    with pytest.raises(ValueError, match="extension_unhealthy"):
+        gateway.update_selection(
+            tenant_id="tenant-1",
+            workflow_provider_id="custom-wf",
+            catalog_extensions=unhealthy_catalog,
+        )
+
+    # Record ownership under karen-jobs, then switch workspace default to custom-wf
+    ownership = await gateway.record_resource_ownership_async(
+        tenant_id="tenant-1",
+        resource_kind="workflow",
+        resource_id="wf-original",
+    )
+    assert ownership.provider_id == "karen-jobs"
+
+    healthy_catalog = [
+        {
+            **unhealthy_catalog[0],
+            "health_ok": True,
+        }
+    ]
+    updated = gateway.update_selection(
+        tenant_id="tenant-1",
+        workflow_provider_id="custom-wf",
+        catalog_extensions=healthy_catalog,
+    )
+    assert updated.workflow_provider_id == "custom-wf"
+    assert updated.revision == 1
+
+    # Existing resource still resolves via its original provider -> installation -> connection -> resource_id
+    adapter, conn, rid = await gateway.resolve_workflow_for_resource_async(
+        tenant_id="tenant-1",
+        resource_id="wf-original",
+        catalog_extensions=healthy_catalog,
+    )
+    assert rid == "wf-original"
+    assert conn.provider_id == "karen-jobs"
+    assert conn.installation_id == "builtin:karen-jobs"
+    assert adapter is gateway.native_workflow_provider()

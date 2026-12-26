@@ -23,6 +23,10 @@ class AutomationUnsupportedOperationError(NotImplementedError):
     """Raised fail-closed when a provider does not support a requested operation."""
 
 
+class AutomationProviderSelectionConflictError(RuntimeError):
+    """Raised on CAS revision mismatch when updating workspace provider selection."""
+
+
 class AutomationProviderKind(str, Enum):
     TASK_MANAGEMENT = "task_management"
     WORKFLOW_AUTOMATION = "workflow_automation"
@@ -211,7 +215,18 @@ class AutomationProviderSelection(_AutomationRecord):
     editor_id: str = Field(
         default="karen-studio", min_length=1, max_length=80, pattern=r"^[a-z][a-z0-9_-]*$"
     )
-    revision: int = Field(default=1, ge=1)
+    revision: int = Field(default=0, ge=0)
+
+
+class AutomationResourceOwnership(_AutomationRecord):
+    """Durable provider ownership binding for an individual automation resource."""
+
+    tenant_id: str = Field(min_length=1, max_length=128)
+    resource_kind: str = Field(pattern=r"^(task|workflow|schedule)$")
+    resource_id: str = Field(min_length=1, max_length=128)
+    provider_id: str = Field(min_length=1, max_length=80, pattern=r"^[a-z][a-z0-9_-]*$")
+    installation_id: str = Field(min_length=1, max_length=128)
+    connection_id: str = Field(min_length=1, max_length=128)
 
 
 class TaskProviderAdapter(Protocol):
@@ -312,6 +327,8 @@ __all__ = [
     "AutomationProviderConnection",
     "AutomationProviderKind",
     "AutomationProviderSelection",
+    "AutomationProviderSelectionConflictError",
+    "AutomationResourceOwnership",
     "AutomationUnsupportedOperationError",
     "NormalizedExecutionReceipt",
     "NormalizedTaskRecord",
