@@ -29,10 +29,10 @@ export function SearchHeader({ modeConfig, state, actions }: SearchHeaderProps) 
           : results > 0 ? 'Evidence retrieved' : state.response ? 'No sources found' : null;
 
   return (
-    <header className="flex min-h-14 flex-wrap items-center justify-between gap-3">
+    <header className="flex min-h-14 flex-wrap items-center justify-between gap-3" data-region="investigation-topbar">
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <Search className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
-        <h1 className="text-xl font-semibold text-foreground">Intelligent Search</h1>
+        <h1 className="truncate text-xl font-semibold text-foreground">Intelligent Search</h1>
         <span className="sr-only">{modeConfig.description}</span>
         {status && (
           <span role="status" className="text-xs font-medium text-muted-foreground">{status}</span>

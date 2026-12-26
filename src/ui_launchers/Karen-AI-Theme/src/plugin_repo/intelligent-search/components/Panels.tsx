@@ -137,7 +137,7 @@ export function ResultsPanel({ response, selectedSourceUrl, onSelectSource }: Pa
             type="button"
             onClick={askKaren}
             aria-label="Prepare a question for Karen using these sources"
-            className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-primary px-4 py-2 text-sm font-medium text-primary-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-primary px-4 py-2 text-sm font-medium text-primary-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
           >
             <Send className="h-4 w-4" aria-hidden="true" />
             Ask Karen to explain
@@ -174,7 +174,7 @@ export function ResultsPanel({ response, selectedSourceUrl, onSelectSource }: Pa
                     type="button"
                     onClick={() => togglePreview(source.url)}
                     aria-expanded={activeUrl === source.url}
-                    className="min-h-10 text-sm font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                    className="min-h-10 text-sm font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                   >
                     {activeUrl === source.url ? 'Close preview' : 'Read source'}
                   </button>
@@ -183,12 +183,12 @@ export function ResultsPanel({ response, selectedSourceUrl, onSelectSource }: Pa
                   href={source.url}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex min-h-10 items-center gap-1 text-sm font-medium text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                  className="inline-flex min-h-10 items-center gap-1 text-sm font-medium text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                 >
                   Open website <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
                 </a>
                 <button type="button" onClick={() => setHandoffError(sendToChat(source) ? null : 'Karen chat is not ready to accept a draft. Open the conversation and retry.')}
-                  className="min-h-10 text-sm text-muted-foreground hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+                  className="min-h-10 text-sm text-muted-foreground hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
                   Ask about this source
                 </button>
               </div>
@@ -217,7 +217,7 @@ export function ResultsPanel({ response, selectedSourceUrl, onSelectSource }: Pa
       {distinctSources.length > 4 && (
         <button type="button" onClick={() => setShowAll(value => !value)}
           aria-expanded={showAll}
-          className="min-h-11 rounded-xl border border-border/60 px-4 py-2 text-sm font-medium hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+          className="min-h-11 rounded-xl border border-border/60 px-4 py-2 text-sm font-medium hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
           {showAll ? 'Show fewer sources' : 'Show all ' + distinctSources.length + ' sources'}
         </button>
       )}

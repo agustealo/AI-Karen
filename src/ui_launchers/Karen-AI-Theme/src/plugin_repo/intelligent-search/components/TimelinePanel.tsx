@@ -41,7 +41,7 @@ export function TimelinePanel({ response, onSelectSource }: TimelinePanelProps) 
                 <time dateTime={event.date} className="text-xs font-medium tabular-nums text-muted-foreground">{event.date}</time>
                 <button type="button" onClick={() => onSelectSource(event.url)}
                   aria-label={`Show source from timeline: ${event.title}`}
-                  className="text-left text-sm font-medium text-foreground underline underline-offset-2 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+                  className="text-left text-sm font-medium text-foreground underline underline-offset-2 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
                   {event.title}
                 </button>
               </div>

@@ -11,15 +11,13 @@ import { TimelinePanel } from './TimelinePanel';
 import { ActivityPanel } from './ActivityPanel';
 import { hasEvidenceTimeline, buildObservedActivity } from '../services/researchLenses';
 import { useContainerWidth } from '../hooks/useContainerWidth';
+import { useDialogFocusTrap } from '../hooks/useDialogFocusTrap';
+import { INVESTIGATION_LAYOUT, clampInspectorWidth, deriveInvestigationLayout } from '../services/investigationLayout';
 
 interface ResultsWorkspaceProps {
   state: IntelligentSearchState;
   modeConfig: ModeConfigItem;
 }
-
-const RAIL_MIN_WIDTH = 1024;
-// Derived from 224px rail + >=540px reading column + 240-288px inspector + 40px padding/gaps
-const INSPECTOR_MIN_WIDTH = 1080;
 
 export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
   const [activeTab, setActiveTab] = useState<string>(modeConfig.resultTabs[0] || 'results');
@@ -27,19 +25,23 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
   const [showDetails, setShowDetails] = useState(true);
   const [selectedSourceUrl, setSelectedSourceUrl] = useState<string | null>(null);
   const [containerRef, containerWidth] = useContainerWidth<HTMLDivElement>();
-  const showRail = containerWidth >= RAIL_MIN_WIDTH;
-  const showInspector = containerWidth >= INSPECTOR_MIN_WIDTH;
+  // KIS-UX-12H: the arrangement is a function of the measured container and the
+  // inspector width the user has actually chosen — never a fixed pixel cutoff.
+  const { showRail, showInspector } = deriveInvestigationLayout(containerWidth, detailsWidth);
   const inspectorRef = React.useRef<HTMLElement | null>(null);
   const triggerRef = React.useRef<HTMLElement | null>(null);
   const [announcement, setAnnouncement] = useState('');
+  const inspectorIsModal = Boolean(selectedSourceUrl) && !showInspector;
+  useDialogFocusTrap(inspectorRef, inspectorIsModal);
 
   const response = state.response;
   const selectSource = React.useCallback((url: string | null) => {
     if (url) {
       triggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      // KIS-UX-12D: every citation or source selection opens the inspector.
+      // KIS-UX-12H: open the inspector without changing the research lens.
+      // Inspecting a citation must not discard the section the user was
+      // reading; the working tab and its scroll position stay as they were.
       setShowDetails(true);
-      setActiveTab('sources');
     }
     setSelectedSourceUrl(url);
   }, []);
@@ -184,9 +186,9 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
             type="button"
             aria-current={isActive ? 'page' : undefined}
             aria-label={`Show ${tabLabel(tabId)} search information`}
-            className={`min-h-11 rounded-lg px-3 py-2 text-left text-sm font-medium transition-colors sm:min-h-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+            className={`min-h-11 rounded-lg px-3 py-2 text-left text-sm font-medium transition-colors sm:min-h-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
               isActive
-                ? 'bg-primary/10 text-primary'
+                ? 'bg-accent/10 text-primary'
                 : 'text-muted-foreground hover:bg-muted/70 hover:text-foreground'
             }`}
           >
@@ -221,7 +223,7 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
           Open source <ArrowUpRight className="h-4 w-4" aria-hidden="true" />
         </a>
       )}
-      <button type="button" onClick={closeInspector} className="block text-xs text-muted-foreground underline underline-offset-2">Clear selection</button>
+      <button type="button" onClick={closeInspector} className="inline-flex min-h-11 items-center text-xs text-muted-foreground underline underline-offset-2">Clear selection</button>
     </div>
   ) : (
     <div className="rounded-xl border border-border/60 bg-background/60 p-4">
@@ -261,24 +263,12 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
   );
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col rounded-xl border border-border/60 bg-card">
+    <div
+      className="flex min-h-0 flex-1 flex-col rounded-xl border border-border/60 bg-card"
+      data-investigation-layout={showRail ? 'rail-reading-inspector' : 'reading-stack'}
+      data-investigation-container-width={Math.round(containerWidth)}
+    >
       <p role="status" className="sr-only">{announcement}</p>
-      <div className="flex min-h-14 flex-wrap items-center justify-between gap-3 border-b border-border/60 px-4">
-        <div className="flex flex-wrap items-center gap-3">
-          <h2 className="text-base font-semibold">Search evidence</h2>
-          <span className="text-xs text-muted-foreground">{sourceCount} sources · {distinctHosts} websites</span>
-        </div>
-        {showInspector && (
-          <button type="button"
-            onClick={() => setShowDetails(value => !value)}
-            aria-expanded={showDetails}
-            aria-controls="evidence-inspector"
-            className="min-h-11 rounded-lg border border-border/60 px-3 py-2 text-xs font-medium hover:bg-muted/60 sm:min-h-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
-          >
-            {showDetails ? 'Hide details' : 'Show details'}
-          </button>
-        )}
-      </div>
       {state.error && <div role="alert" className="mx-4 mt-3 rounded-xl border border-destructive/30 p-3 text-sm text-destructive">Latest search failed: {state.error.message}. Showing the previous completed evidence.</div>}
       {state.isLoading && <p role="status" className="mx-4 mt-3 text-sm text-muted-foreground">Finding new sources. Previous evidence remains available below.</p>}
       {(response.status === 'degraded' || response.metadata?.degraded === true || response.metadata?.degraded_mode === true) && (
@@ -287,7 +277,11 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
 
       <div ref={containerRef} className="flex min-h-0 flex-1">
         {showRail && (
-          <div className="w-56 shrink-0 border-r border-border/60 p-3">
+          <div
+            className="shrink-0 border-r border-border/60 p-3"
+            style={{ width: `${INVESTIGATION_LAYOUT.railWidth}px` }}
+            data-region="investigation-rail"
+          >
             {tabs}
             <div className="mt-4 border-t border-border/60 pt-3">
               <details className="rounded-lg border border-border/50 bg-background/60 p-2">
@@ -306,8 +300,24 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
           </div>
         )}
 
-        <div className="min-w-0 flex-1 overflow-y-auto">
-          <div className="mx-auto w-full max-w-3xl px-6 py-6">
+        <div className="min-w-0 flex-1 overflow-y-auto" data-region="investigation-reading">
+          <div className="mx-auto w-full max-w-3xl px-6 py-6" data-region="reading-column">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
+                <h2 className="text-base font-semibold">Search evidence</h2>
+                <span className="text-xs text-muted-foreground">{sourceCount} sources · {distinctHosts} websites</span>
+              </div>
+              {showInspector && (
+                <button type="button"
+                  onClick={() => setShowDetails(value => !value)}
+                  aria-expanded={showDetails}
+                  aria-controls="evidence-inspector"
+                  className="min-h-11 rounded-lg border border-border/60 px-3 py-2 text-xs font-medium hover:bg-muted/60 sm:min-h-9 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                >
+                  {showDetails ? 'Hide details' : 'Show details'}
+                </button>
+              )}
+            </div>
             {!showRail && tabs}
             {!response.runtimeAnswer && hasEvidence && !hasWeatherObservation && (
               <p className="mt-4 text-sm text-muted-foreground">Retrieved evidence is available. No grounded model answer was returned for this search.</p>
@@ -331,7 +341,7 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
                             type="button"
                             onClick={() => selectSource(citation.url)}
                             aria-label={`Show cited source: ${citation.title}`}
-                            className="text-left font-medium text-primary underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                            className="inline-flex min-h-11 items-center text-left font-medium text-primary underline underline-offset-2 sm:min-h-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                           >
                             {citation.title}
                           </button>
@@ -340,7 +350,7 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
                             target="_blank"
                             rel="noopener noreferrer"
                             aria-label="Open cited source in a new tab"
-                            className="ml-2 text-xs text-muted-foreground underline underline-offset-2"
+                            className="ml-2 inline-flex min-h-11 items-center text-xs text-muted-foreground underline underline-offset-2 sm:min-h-0"
                           >
                             Open
                           </a>
@@ -379,15 +389,15 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
         </div>
 
         {showInspector && showDetails && (
-          <aside id="evidence-inspector" ref={inspectorRef} tabIndex={-1} onKeyDown={handleInspectorKeyDown} aria-label="Evidence inspector" style={{ width: `${detailsWidth}px` }} className="shrink-0 overflow-y-auto border-l border-border/60 p-4 focus:outline-none">
+          <aside id="evidence-inspector" ref={inspectorRef} tabIndex={-1} onKeyDown={handleInspectorKeyDown} aria-label="Evidence inspector" style={{ width: `${clampInspectorWidth(detailsWidth)}px` }} className="shrink-0 overflow-y-auto border-l border-border/60 p-4 focus:outline-none" data-region="evidence-inspector">
             <div className="space-y-4">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="text-sm font-semibold">Evidence inspector</h2>
-                <button type="button" onClick={closeInspector} aria-label="Hide details" className="inline-flex h-11 w-11 items-center justify-center rounded-lg border border-border/60 text-muted-foreground hover:bg-muted/60 sm:h-8 sm:w-8 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+                <button type="button" onClick={closeInspector} aria-label="Close inspector" className="inline-flex h-11 w-11 items-center justify-center rounded-lg border border-border/60 text-muted-foreground hover:bg-muted/60 sm:h-8 sm:w-8 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
                   <X className="h-4 w-4" />
                 </button>
               </div>
-              <label className="flex items-center gap-2 text-xs text-muted-foreground">Details width<input aria-label="Details width" type="range" min={240} max={360} step={8} value={detailsWidth} onChange={event => setDetailsWidth(Number(event.target.value))} className="min-w-0 flex-1" /></label>
+              <label className="flex items-center gap-2 text-xs text-muted-foreground">Details width<input aria-label="Details width" type="range" min={INVESTIGATION_LAYOUT.inspectorMinWidth} max={INVESTIGATION_LAYOUT.inspectorMaxWidth} step={8} value={clampInspectorWidth(detailsWidth)} onChange={event => setDetailsWidth(Number(event.target.value))} className="min-w-0 flex-1" /></label>
               {inspectorBody}
             </div>
           </aside>
@@ -396,10 +406,10 @@ export function ResultsWorkspace({ state, modeConfig }: ResultsWorkspaceProps) {
 
       {selectedSourceUrl && !showInspector && (
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/40 sm:items-center sm:p-4" role="presentation">
-          <div ref={inspectorRef as React.RefObject<HTMLDivElement>} role="dialog" aria-modal="true" aria-label="Evidence inspector" tabIndex={-1} onKeyDown={handleInspectorKeyDown} className="max-h-[85vh] w-full max-w-lg overflow-y-auto rounded-t-2xl border border-border/60 bg-card p-5 focus:outline-none sm:rounded-2xl">
+          <div ref={inspectorRef as React.RefObject<HTMLDivElement>} role="dialog" aria-modal="true" aria-label="Evidence inspector" tabIndex={-1} onKeyDown={handleInspectorKeyDown} className="max-h-[85vh] w-full max-w-lg overflow-y-auto rounded-t-2xl border border-border/60 bg-card p-5 focus:outline-none sm:rounded-2xl" data-region="evidence-inspector-dialog">
             <div className="mb-3 flex items-center justify-between gap-2">
               <h2 className="text-sm font-semibold">Evidence inspector</h2>
-              <button type="button" onClick={closeInspector} aria-label="Close evidence inspector" className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border/60 text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+              <button type="button" onClick={closeInspector} aria-label="Close evidence inspector" className="inline-flex h-11 w-11 items-center justify-center rounded-lg border border-border/60 text-muted-foreground sm:h-8 sm:w-8 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
                 <X className="h-4 w-4" />
               </button>
             </div>

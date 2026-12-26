@@ -24,7 +24,8 @@ export const LAUNCHER_LABELS = ['Advanced tools', 'Intelligent Search'] as const
 
 export interface VisualCell {
   state: VisualState;
-  width: VisualWidth;
+  width: number;
+  nav?: 'expanded' | 'collapsed';
   name: string;
 }
 
@@ -38,6 +39,23 @@ export function buildVisualMatrix(): VisualCell[] {
   return cells;
 }
 
+/**
+ * The breakpoint changes make the global navigation width part of the
+ * investigation layout. Capture the same 1440px view twice: shell expanded and
+ * shell collapsed. These are additional cells; the 25-cell state matrix above
+ * is unchanged.
+ */
+export const NAV_COMPARISON_WIDTH = 1440 as const;
+
+export function buildNavigationComparisonCells(): VisualCell[] {
+  return (['expanded', 'collapsed'] as const).map((nav) => ({
+    state: 'search-results' as const,
+    width: NAV_COMPARISON_WIDTH,
+    nav,
+    name: `investigation-${NAV_COMPARISON_WIDTH}-nav-${nav}`,
+  }));
+}
+
 /** Directive tolerances: regions ±4px, spacing ±2px, <=1% pixels, threshold 0.2. */
 export const TOLERANCES = {
   maxDiffPixelRatio: 0.01,
@@ -46,13 +64,12 @@ export const TOLERANCES = {
   spacingPx: 2,
 } as const;
 
-/** Only volatile regions are masked; layout changes cannot hide behind a mask. */
-export const MASK_SELECTORS = [
-  '[data-visual-mask]',
-  '[role="status"]',
-  '[aria-live]',
-  'time',
-] as const;
+/**
+ * Only explicitly marked volatile nodes are masked. Status and live regions are
+ * no longer blanket-masked: a degraded or loading state that changes the design
+ * must be visible in the capture, not hidden behind a rectangle.
+ */
+export const MASK_SELECTORS = ['[data-visual-mask]'] as const;
 
 export const DESIGN_TOKENS = {
   discovery: {
@@ -71,6 +88,7 @@ export const DESIGN_TOKENS = {
     railWidth: 224,
     centreMaxWidth: 768,
     centrePadding: 24,
+    readingMinWidth: 540,
     inspectorWidth: 288,
     inspectorMinWidth: 240,
     inspectorMaxWidth: 360,

@@ -34,9 +34,9 @@ export function SearchControlsPanel({
 
   if (compact) {
     return (
-      <div className="rounded-xl border border-border/60 bg-card px-3 py-2.5 shadow-sm space-y-2.5">
+      <div className="rounded-xl border border-border/60 bg-card px-3 py-1.5 shadow-sm space-y-2.5" data-region="search-composer" data-composer-variant="compact">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <div className="min-w-[200px] flex-1">
+          <div className="min-w-[12rem] flex-1">
             <SearchQueryInput
               query={state.query}
               onQueryChange={onQueryChange}
@@ -47,13 +47,14 @@ export function SearchControlsPanel({
             />
           </div>
           <div className="flex shrink-0 items-center gap-2">
+            <ModeSelector currentMode={state.mode} onModeChange={onModeChange} disabled={disabled} compact />
             {onToggleAdvanced && (
               <button
                 type="button"
                 onClick={onToggleAdvanced}
                 aria-expanded={showAdvanced}
                 aria-controls="search-advanced-controls"
-                className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground sm:min-h-9 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground sm:min-h-9 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
               >
                 <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
                 Options
@@ -64,14 +65,13 @@ export function SearchControlsPanel({
               onClick={onSubmit}
               disabled={submitDisabled}
               aria-label="Search"
-              className="inline-flex min-h-11 items-center gap-1.5 rounded-full bg-primary px-3.5 py-1.5 text-sm font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90 disabled:opacity-50 sm:min-h-9 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              className="inline-flex min-h-11 items-center gap-1.5 rounded-full bg-primary px-3.5 py-1.5 text-sm font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90 disabled:opacity-50 sm:min-h-9 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
             >
               Search
               <ArrowUp className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
         </div>
-        <ModeSelector currentMode={state.mode} onModeChange={onModeChange} disabled={disabled} />
         {showAdvanced && (
           <div id="search-advanced-controls" className="space-y-3 border-t border-border/60 pt-3" aria-label="Additional search settings">
             <h3 className="text-sm font-medium text-foreground">Advanced options</h3>
@@ -85,7 +85,7 @@ export function SearchControlsPanel({
   }
 
   return (
-    <div className="rounded-xl border border-border/60 bg-card p-4 space-y-4 shadow-sm">
+    <div className="rounded-xl border border-border/60 bg-card p-4 space-y-4 shadow-sm" data-region="search-composer" data-composer-variant="discovery">
       <ModeSelector currentMode={state.mode} onModeChange={onModeChange} disabled={disabled} />
       <SearchQueryInput query={state.query} onQueryChange={onQueryChange}
         onSubmit={onSubmit} disabled={disabled} allowEmptyQuery={allowEmptyQuery} />
@@ -98,7 +98,7 @@ export function SearchControlsPanel({
               onClick={onToggleAdvanced}
               aria-expanded={showAdvanced}
               aria-controls="search-advanced-controls"
-              className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground sm:min-h-9 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground sm:min-h-9 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
             >
               <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
               Options
@@ -109,7 +109,7 @@ export function SearchControlsPanel({
             onClick={onSubmit}
             disabled={submitDisabled}
             aria-label="Search"
-            className="inline-flex min-h-11 items-center gap-1.5 rounded-full bg-primary px-3.5 py-1.5 text-sm font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90 disabled:opacity-50 sm:min-h-9 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            className="inline-flex min-h-11 items-center gap-1.5 rounded-full bg-primary px-3.5 py-1.5 text-sm font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90 disabled:opacity-50 sm:min-h-9 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
           >
             Search
             <ArrowUp className="h-4 w-4" aria-hidden="true" />

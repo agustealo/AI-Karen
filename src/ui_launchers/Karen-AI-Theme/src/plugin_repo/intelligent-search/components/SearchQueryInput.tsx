@@ -44,8 +44,8 @@ export function SearchQueryInput({ query, onQueryChange, onSubmit, disabled, all
       disabled={disabled}
       placeholder="Ask anything — a question, a topic, or a link…"
       className={compact
-        ? 'block min-h-[42px] w-full resize-none rounded-lg border border-border/60 bg-background/80 px-3 py-2 text-sm leading-6 text-foreground shadow-inner outline-none transition-all placeholder:text-muted-foreground/70 focus:border-primary focus:ring-2 focus:ring-primary/30 disabled:opacity-50'
-        : 'block min-h-[80px] w-full resize-none rounded-xl border border-border/60 bg-background/80 px-4 pb-3 pt-3 text-base leading-6 text-foreground shadow-inner outline-none transition-all placeholder:text-muted-foreground/70 focus:border-primary focus:ring-2 focus:ring-primary/30 disabled:opacity-50'}
+        ? 'block min-h-[42px] w-full resize-none rounded-lg border border-border/60 bg-background/80 px-3 py-2 text-sm leading-6 text-foreground shadow-inner outline-none transition-all placeholder:text-muted-foreground/70 focus:border-accent focus:ring-2 focus:ring-accent/30 disabled:opacity-50'
+        : 'block min-h-[80px] w-full resize-none rounded-xl border border-border/60 bg-background/80 px-4 pb-3 pt-3 text-base leading-6 text-foreground shadow-inner outline-none transition-all placeholder:text-muted-foreground/70 focus:border-accent focus:ring-2 focus:ring-accent/30 disabled:opacity-50'}
     />
   );
 }

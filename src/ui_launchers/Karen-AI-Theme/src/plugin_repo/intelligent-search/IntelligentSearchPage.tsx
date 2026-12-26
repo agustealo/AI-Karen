@@ -10,7 +10,7 @@ import { IntelligentSearchApi } from './services/IntelligentSearchApi';
 import { buildInvestigationSaveInput, defaultInvestigationTitle } from './services/researchLibrary';
 
 const COMPACT_ACTION =
-  'inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-border/60 px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted/60 sm:min-h-9 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary';
+  'inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-border/60 px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted/60 sm:min-h-9 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent';
 
 /**
  * Two compositions of the same search surface:
@@ -105,9 +105,9 @@ export default function IntelligentSearchPage() {
   if (isDiscovery) {
     return (
       <div className="kis-search-surface flex h-full min-h-0 flex-col overflow-y-auto bg-background">
-        <a href="#intelligent-search-main" className="sr-only focus:not-sr-only focus:absolute focus:left-4 focus:top-4 focus:z-50 focus:rounded-lg focus:bg-card focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:shadow focus:ring-2 focus:ring-primary">Skip to research</a>
+        <a href="#intelligent-search-main" className="sr-only focus:not-sr-only focus:absolute focus:left-4 focus:top-4 focus:z-50 focus:rounded-lg focus:bg-card focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:shadow focus:ring-2 focus:ring-accent">Skip to research</a>
         <main id="intelligent-search-main" tabIndex={-1} aria-label="AI-Karen research search" className="flex-1 focus:outline-none">
-        <div className="mx-auto flex w-full max-w-3xl flex-col px-4 sm:px-6 lg:py-16">
+        <div className="mx-auto flex w-full max-w-3xl flex-col px-4 sm:px-6 lg:py-16" data-region="discovery-column">
           <div className="space-y-6">
             <div className="space-y-3 text-center">
               <h1 className="text-[32px] font-bold leading-[40px] tracking-tight text-foreground">
@@ -135,7 +135,7 @@ export default function IntelligentSearchPage() {
 
   return (
     <div className="kis-search-surface flex h-full min-h-0 flex-col overflow-y-auto bg-background">
-      <a href="#intelligent-search-main" className="sr-only focus:not-sr-only focus:absolute focus:left-4 focus:top-4 focus:z-50 focus:rounded-lg focus:bg-card focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:shadow focus:ring-2 focus:ring-primary">Skip to research</a>
+      <a href="#intelligent-search-main" className="sr-only focus:not-sr-only focus:absolute focus:left-4 focus:top-4 focus:z-50 focus:rounded-lg focus:bg-card focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:shadow focus:ring-2 focus:ring-accent">Skip to research</a>
       <div className="mx-auto flex w-full max-w-[1600px] flex-col gap-5 px-4 py-5 lg:px-8 lg:py-7">
         <SearchHeader
           modeConfig={modeConfig}
@@ -156,7 +156,7 @@ export default function IntelligentSearchPage() {
                 <button
                   type="button"
                   onClick={beginSave}
-                  className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-primary/40 bg-primary/5 px-2.5 py-1 text-xs font-medium text-foreground hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                  className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-primary/40 bg-primary/5 px-2.5 py-1 text-xs font-medium text-foreground hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                 >
                   <Save className="h-3.5 w-3.5" aria-hidden="true" />
                   Save to library
@@ -166,7 +166,7 @@ export default function IntelligentSearchPage() {
                 <button
                   type="button"
                   onClick={state.isLoading ? cancelSearch : resetSearch}
-                  className="inline-flex min-h-9 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                  className="inline-flex min-h-9 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                 >
                   <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                   {state.isLoading ? 'Cancel search' : 'Clear'}
@@ -180,9 +180,9 @@ export default function IntelligentSearchPage() {
             <label htmlFor="investigation-title" className="text-sm font-medium">Title</label>
             <input id="investigation-title" value={saveTitle} maxLength={200} autoFocus
               onChange={(event: React.ChangeEvent<HTMLInputElement>) => setSaveTitle(event.target.value)}
-              className="min-h-10 w-full flex-1 rounded-lg border border-border/70 bg-background px-3 py-2 text-sm sm:min-w-56 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary" />
+              className="min-h-10 w-full flex-1 rounded-lg border border-border/70 bg-background px-3 py-2 text-sm sm:min-w-56 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent" />
             <button type="submit" disabled={saving || !saveTitle.trim()}
-              className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-border/70 px-4 py-2 text-sm font-medium hover:bg-muted/60 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+              className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-border/70 px-4 py-2 text-sm font-medium hover:bg-muted/60 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
               {saving ? 'Saving…' : 'Save'}
             </button>
             <button type="button" onClick={() => setShowSave(false)}

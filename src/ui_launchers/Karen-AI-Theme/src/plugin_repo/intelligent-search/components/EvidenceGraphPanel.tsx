@@ -69,7 +69,7 @@ export function EvidenceGraphPanel({ graph }: EvidenceGraphPanelProps) {
                     type="button"
                     aria-pressed={selected === node.id}
                     onClick={() => setSelected(node.id)}
-                    className={`flex min-h-11 w-full flex-col items-start rounded-xl border px-4 py-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+                    className={`flex min-h-11 w-full flex-col items-start rounded-xl border px-4 py-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
                       selected === node.id
                         ? 'border-primary bg-primary/10'
                         : 'border-border/60 hover:bg-muted/40'
