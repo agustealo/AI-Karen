@@ -216,3 +216,4 @@ creds.env
 
 # KIS-UX-12G visual captures (regression baselines, not acceptance artefacts)
 src/ui_launchers/Karen-AI-Theme/tests/visual/__screenshots__/
+src/ui_launchers/Karen-AI-Theme/tests/visual/.results/
