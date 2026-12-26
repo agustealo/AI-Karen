@@ -51,7 +51,7 @@ Karen's native Task Management and Jobs services are transitioning to first-part
 | **KAS-EXT-02** | Expose native Tasks and Jobs through first-party extension adapters | Merged (`#1685`, `c2702072`) |
 | **KAS-UX-01** | Provider-independent Automation Studio workspace transformation | Merged (`#1686`, `98ee9004`) |
 | **KAS-UX-02** | Editable saved workflow lifecycle & revision protection | Merged (`#1687`, `c5409f45`) |
-| **KAS-UX-03** | Workspace transformation (single full-height canvas, toolbar, panels) | In progress (this branch) |
+| **KAS-UX-03** | Single spatial canvas and truthful ordered-sequence projection | Merged (`#1688`, `7a270689`; final head `ffa69090`); browser/pixel acceptance NOT_RUN |
 | **KAS-UX-03B** | JobsPage layout completion (dedicated browse/edit modes, unified toolbar, panels, responsive drawers) | Proposed (follows KAS-UX-03; canvas consolidation is not the full workspace transformation) |
 | **KAS-EXT-02B** | Durable PostgreSQL provider selection & ownership resolution | Pending (next; may proceed in parallel — no file overlap) |
 | **KAS-02E** | Portable workflow template V2 (provider-neutral + typed bindings) | Pending |
@@ -67,3 +67,10 @@ Karen's native Task Management and Jobs services are transitioning to first-part
 ### Recorded KAS-EXT-02 durability gate
 - `AutomationGateway` currently holds tenant provider selections in memory (`src/ai_karen_engine/extensions/automation/gateway.py`); selections revert on restart and diverge across workers.
 - A durable PostgreSQL-backed selection store (`supabase/migrations`) must land before any non-native provider becomes selectable, and `KAS-UX-01` must **not** expose a persistence-implying provider-switching control while the store is volatile.
+
+### KAS-UX-03 merge reconciliation · PR #1688
+
+- Squash merge `7a2706893ee6c79b814f2e45f31446ce12480d58`, final PR head `ffa690900b1038afe051d1b270a2aa16e96c30c3`. The local remediation SHA `13cab566f` was not pushed as that commit; [the application receipt](https://github.com/agustealo/AI-Karen/pull/1688#issuecomment-8084862151) records equivalent content applied via the connector. All four recorded blob hashes were verified at the squash revision.
+- The spatial projection now preserves sequential control flow through conditional slots, displays both conditional outcomes, distinguishes decision and typed-binding dependencies, removes static edge animation and the conflicting inline height, and uses non-interactive ports. The existing ordered JobService remains the runtime authority.
+- Exact-head [DEV_FAST](https://github.com/agustealo/AI-Karen/actions/runs/51840189490) and [Main Quality](https://github.com/agustealo/AI-Karen/actions/runs/51840189392) succeeded; [post-merge Main Quality](https://github.com/agustealo/AI-Karen/actions/runs/51846271254) succeeded. The application receipt reports 177 files / 2,174 passing Vitest cases (2,162 base + 12 new), clean typecheck and forbid-mocks. This reconciliation did not rerun tests or obtain a separate review submission for #1688.
+- KAS-UX-03B remains the workspace completion slice, including container-driven sizing, browse/edit separation, unified toolbar, responsive panels and execution drawer. KAS-EXT-02B remains the durable provider selection and ownership slice. Neither is implemented by #1688. Live authenticated browser, real node measurement and five-viewport pixel acceptance remain NOT_RUN. `PRODUCTION_HOLD = true`.
