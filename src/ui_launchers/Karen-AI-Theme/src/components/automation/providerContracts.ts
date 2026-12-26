@@ -1,4 +1,4 @@
-import { apiClient } from "@/lib/api";
+import { apiClient, type ApiPrincipalScope } from "@/lib/api";
 
 export type AutomationProviderKind = "task_management" | "workflow_automation" | "scheduling";
 
@@ -102,13 +102,15 @@ export function workflowCapabilitiesFor(
   };
 }
 
-export async function fetchAutomationProviders(): Promise<AutomationProviderState> {
+export async function fetchAutomationProviders(scope?: ApiPrincipalScope): Promise<AutomationProviderState> {
   try {
-    const res = await apiClient.get("/api/automation/providers");
+    const res = await apiClient.get("/api/automation/providers", scope);
     if (
       res &&
       typeof res === "object" &&
       "selection" in res &&
+      !!(res as AutomationProvidersResponse).selection &&
+      (!scope || (res as AutomationProvidersResponse).selection.tenant_id === scope.tenant_id) &&
       Array.isArray((res as AutomationProvidersResponse).providers)
     ) {
       return { status: "ready", data: res as AutomationProvidersResponse };

@@ -1,19 +1,33 @@
+import "@testing-library/jest-dom/vitest";
 import React from "react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const api = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), put: vi.fn() }));
+const api = vi.hoisted(() => ({
+  get: vi.fn(), post: vi.fn(), put: vi.fn(), delete: vi.fn(),
+  tenant: "tenant-1", principal: "user-1", revision: 1, signedIn: true, loading: false,
+}));
+type TestScope = { tenant_id: string; user_id: string; revision: number };
+const currentScope = (): TestScope => ({
+  tenant_id: api.tenant, user_id: api.principal, revision: api.revision,
+});
 vi.mock("@/lib/useAuth", () => ({
-  default: () => ({ isAuthenticated: true, isLoading: false, user: { tenant_id: "tenant-1", user_id: "user-1" } }),
+  default: () => ({
+    isAuthenticated: api.signedIn, isLoading: api.loading,
+    user: api.signedIn ? { tenant_id: api.tenant, user_id: api.principal } : null,
+  }),
 }));
 vi.mock("@/lib/api", () => ({
   apiClient: {
     get: (...args: unknown[]) => api.get(...args),
     post: (...args: unknown[]) => api.post(...args),
     put: (...args: unknown[]) => api.put(...args),
+    delete: (...args: unknown[]) => api.delete(...args),
   },
-  captureApiPrincipalScope: () => null,
-  isCurrentApiPrincipalScope: () => false,
+  captureApiPrincipalScope: (tenant: string, user: string) =>
+    api.signedIn && tenant === api.tenant && user === api.principal ? currentScope() : null,
+  isCurrentApiPrincipalScope: (scope: TestScope) => api.signedIn &&
+    scope.tenant_id === api.tenant && scope.user_id === api.principal && scope.revision === api.revision,
 }));
 
 import JobsPage from "@/components/automation/JobsPage";
@@ -22,9 +36,14 @@ import type { WorkflowTask } from "@/components/automation/JobWorkflowCanvas";
 import { fetchAutomationProviders } from "@/components/automation/providerContracts";
 
 beforeEach(() => {
-  vi.clearAllMocks();
+  vi.resetAllMocks();
+  api.tenant = "tenant-1";
+  api.principal = "user-1";
+  api.revision = 1;
+  api.signedIn = true;
+  api.loading = false;
 });
-afterEach(cleanup);
+afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 describe("KAS-UX-01 StudioGraphCanvas & provider contracts", () => {
   it("renders @xyflow/react spatial nodes with honest projection badges", () => {
@@ -188,7 +207,7 @@ describe("KAS-UX-01 StudioGraphCanvas & provider contracts", () => {
         expect.objectContaining({
           name: "Updated Briefing",
           expected_revision: "rev-abc123",
-        })
+        }), {}, currentScope()
       );
       expect(screen.getByText("Revision conflict")).toBeTruthy();
     });
@@ -337,4 +356,278 @@ describe("KAS-UX-03 truthful conditional projection", () => {
     fireEvent.click(screen.getByRole("button", { name: "Step 2: Verify" }));
     expect(onSelect).toHaveBeenCalledWith(1);
   });
+});
+
+
+describe("KAS-UX-03B principal-scoped editor lifecycle", () => {
+  const job = (id: string, name: string, revision = "rev-1") => ({
+    id, name, revision, description: "Saved description", status: "Pending",
+    trigger: "Manual Run", tasks: [{ task_id: "t1", name: "Research" }],
+  });
+  const first = job("job-1", "Private briefing");
+  const second = job("job-2", "Other workflow");
+  const deferred = <T,>() => {
+    let resolve!: (value: T) => void;
+    let reject!: (reason: unknown) => void;
+    const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+    return { promise, resolve, reject };
+  };
+  const catalog = (tenant: string) => ({
+    selection: {
+      tenant_id: tenant, task_provider_id: "tasks", workflow_provider_id: "jobs",
+      scheduler_provider_id: "scheduler", editor_id: "studio", revision: 1,
+    },
+    providers: [
+      { provider_id: "jobs", kind: "workflow_automation", display_name: "Native jobs",
+        deployment: "builtin", first_party: true, enabled: true, status: "active",
+        capabilities: { supports_edit: true, supports_read: true } },
+    ],
+  });
+
+  beforeEach(() => {
+    api.get.mockImplementation((path: string, scope?: TestScope) => {
+      if (path === "/api/automation/providers") return Promise.resolve(catalog(scope?.tenant_id ?? api.tenant));
+      if (path === "/api/tasks/") return Promise.resolve([{ id: "t1", name: "Research" }]);
+      if (path === "/api/automation/stats/") return Promise.resolve({ conditionContractsQualified: true });
+      if (path === "/api/automation/jobs/job-1") return Promise.resolve(job("job-1", "Latest briefing", "rev-2"));
+      if (path === "/api/automation/jobs/") return Promise.resolve(
+        scope?.user_id === "user-2" || scope?.tenant_id === "tenant-2"
+          ? [job("job-1", "Different owner's workflow")] : [first, second],
+      );
+      return Promise.reject(new Error("Unexpected endpoint"));
+    });
+  });
+
+  const openFirst = async () => {
+    fireEvent.click(await screen.findByRole("button", { name: "Open Private briefing in Studio" }));
+    expect(await screen.findByText("Revision rev-1")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("Job name"), { target: { value: "Private draft" } });
+  };
+
+  it("preserves the new draft when inspecting saved jobs; switching dirty saved workflows requires consent", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    render(<JobsPage />);
+    fireEvent.change(screen.getByLabelText("Job name"), { target: { value: "New draft" } });
+    await openFirst();
+    fireEvent.click(screen.getByRole("button", { name: "Open Other workflow in Studio" }));
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(screen.getByLabelText("Job name")).toHaveValue("Private draft");
+    fireEvent.click(screen.getByRole("button", { name: "New workflow draft" }));
+    expect(screen.getByLabelText("Job name")).toHaveValue("Private draft");
+    confirm.mockReturnValue(true);
+    fireEvent.click(screen.getByRole("button", { name: "New workflow draft" }));
+    expect(screen.getByLabelText("Job name")).toHaveValue("New draft");
+    expect(api.put).not.toHaveBeenCalled();
+  });
+
+  it("blocks duplicate submissions, competing workflow selection and edits while saving; then uses the authoritative revision", async () => {
+    const response = deferred<ReturnType<typeof job>>();
+    api.put.mockReturnValueOnce(response.promise);
+    render(<JobsPage />);
+    await openFirst();
+    const save = screen.getByRole("button", { name: "Save changes" });
+    act(() => {
+      save.click();
+      save.click();
+    });
+    expect(api.put).toHaveBeenCalledTimes(1);
+    expect(api.put).toHaveBeenCalledWith("/api/automation/jobs/job-1",
+      expect.objectContaining({ name: "Private draft", expected_revision: "rev-1" }), {}, currentScope());
+    const other = screen.getByRole("button", { name: "Open Other workflow in Studio" });
+    expect(other).toBeDisabled();
+    expect(screen.getByRole("button", { name: "New workflow draft" })).toBeDisabled();
+    expect(screen.getByLabelText("Job name")).toBeDisabled();
+    fireEvent.click(other);
+    expect(screen.getByLabelText("Job name")).toHaveValue("Private draft");
+    await act(async () => response.resolve(job("job-1", "Private draft", "rev-2")));
+    expect(await screen.findByText("Revision rev-2")).toBeTruthy();
+    expect(screen.queryByText("Unsaved changes")).toBeNull();
+    expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+    fireEvent.click(await screen.findByRole("button", { name: "Open Other workflow in Studio" }));
+    expect(screen.getByLabelText("Job name")).toHaveValue("Other workflow");
+  });
+
+  it.each(["success", "failure"] as const)("ignores stale save %s after account change even when job IDs collide", async outcome => {
+    const response = deferred<ReturnType<typeof job>>();
+    api.put.mockReturnValueOnce(response.promise);
+    const view = render(<JobsPage />);
+    await openFirst();
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    api.principal = "user-2";
+    api.revision += 1;
+    view.rerender(<JobsPage />);
+    expect(screen.queryByDisplayValue("Private draft")).toBeNull();
+    expect(screen.queryByText("Private briefing")).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: "Open Different owner's workflow in Studio" }));
+    await screen.findByText("Revision rev-1");
+    const readCount = api.get.mock.calls.length;
+    await act(async () => {
+      if (outcome === "success") response.resolve(job("job-1", "Old account response", "rev-99"));
+      else response.reject(Object.assign(new Error("Old account conflict"), { status: 409 }));
+    });
+    expect(screen.getByLabelText("Job name")).toHaveValue("Different owner's workflow");
+    expect(screen.queryByText("Revision rev-99")).toBeNull();
+    expect(screen.queryByText("Revision conflict")).toBeNull();
+    expect(api.get.mock.calls.length).toBe(readCount);
+  });
+
+  it("clears private drafts at sign-out and same-principal reauthentication", async () => {
+    const view = render(<JobsPage />);
+    await openFirst();
+    api.signedIn = false;
+    api.revision += 1;
+    view.rerender(<JobsPage />);
+    expect(screen.queryByDisplayValue("Private draft")).toBeNull();
+    expect(screen.queryByText("Private briefing")).toBeNull();
+    api.signedIn = true;
+    api.revision += 1;
+    view.rerender(<JobsPage />);
+    await openFirst();
+    api.revision += 1;
+    view.rerender(<JobsPage />);
+    expect(screen.queryByDisplayValue("Private draft")).toBeNull();
+    expect(screen.queryByLabelText("Editable workflow studio")).toBeNull();
+  });
+
+  it("isolates identical user and workflow IDs across tenants", async () => {
+    const view = render(<JobsPage />);
+    await openFirst();
+    // No auth revision change: tenant identity alone must invalidate the workspace.
+    api.tenant = "tenant-2";
+    view.rerender(<JobsPage />);
+    expect(screen.queryByDisplayValue("Private draft")).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: "Open Different owner's workflow in Studio" }));
+    expect(await screen.findByText("Revision rev-1")).toBeTruthy();
+    expect(screen.getByLabelText("Job name")).toHaveValue("Different owner's workflow");
+    expect(api.get).toHaveBeenCalledWith("/api/automation/jobs/", currentScope());
+  });
+
+  it("requires a verified provider edit capability instead of permitting fallback defaults", async () => {
+    const originalGet = api.get.getMockImplementation()!;
+    api.get.mockImplementation((path: string, scope: TestScope) =>
+      path === "/api/automation/providers" ? Promise.reject(new Error("provider unavailable")) : originalGet(path, scope));
+    render(<JobsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open Private briefing in Studio" }));
+    expect(await screen.findByText(/Read-only workflow/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Save changes" })).toBeNull();
+    expect(api.put).not.toHaveBeenCalled();
+  });
+
+  it("keeps the conflict draft on cancelled/failed reload, then reloads the same job with its latest revision", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    api.put.mockRejectedValueOnce(Object.assign(new Error("conflict"), { status: 409 }));
+    const originalGet = api.get.getMockImplementation()!;
+    let failReload = true;
+    api.get.mockImplementation((path: string, scope: TestScope) =>
+      path === "/api/automation/jobs/job-1" && failReload ? Promise.reject(new Error("offline")) : originalGet(path, scope));
+    render(<JobsPage />);
+    await openFirst();
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await screen.findByText("Revision conflict");
+    expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Reload latest" }));
+    expect(api.get).not.toHaveBeenCalledWith("/api/automation/jobs/job-1", currentScope());
+    confirm.mockReturnValue(true);
+    fireEvent.click(screen.getByRole("button", { name: "Reload latest" }));
+    await screen.findByText(/Your draft was retained; try reloading again/);
+    expect(screen.getByLabelText("Job name")).toHaveValue("Private draft");
+    failReload = false;
+    fireEvent.click(screen.getByRole("button", { name: "Reload latest" }));
+    expect(await screen.findByText("Revision rev-2")).toBeTruthy();
+    expect(screen.getByLabelText("Job name")).toHaveValue("Latest briefing");
+    expect(screen.queryByText("Revision conflict")).toBeNull();
+    expect(api.get).toHaveBeenCalledWith("/api/automation/jobs/job-1", currentScope());
+    fireEvent.change(screen.getByLabelText("Job name"), { target: { value: "Retry" } });
+    api.put.mockResolvedValueOnce(job("job-1", "Retry", "rev-3"));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    expect(await screen.findByText("Revision rev-3")).toBeTruthy();
+    expect(api.put).toHaveBeenLastCalledWith("/api/automation/jobs/job-1",
+      expect.objectContaining({ expected_revision: "rev-2" }), {}, currentScope());
+  });
+
+  it("rejects a mismatched save response without losing unsaved changes", async () => {
+    api.put.mockResolvedValueOnce(second);
+    render(<JobsPage />);
+    await openFirst();
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await screen.findByText(/save outcome could not be verified/);
+    expect(screen.getByLabelText("Job name")).toHaveValue("Private draft");
+    expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+    expect(within(screen.getByLabelText("Editable workflow studio")).queryByText("Other workflow")).toBeNull();
+  });
+
+  it("does not render a stale provider catalog from another tenant", async () => {
+    const originalGet = api.get.getMockImplementation()!;
+    api.get.mockImplementation((path: string, scope: TestScope) =>
+      path === "/api/automation/providers" ? Promise.resolve(catalog("other-tenant")) : originalGet(path, scope));
+    render(<JobsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open Private briefing in Studio" }));
+    expect(await screen.findByText(/Read-only workflow/)).toBeTruthy();
+    expect(screen.queryByText("Workflows: Native jobs")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save changes" })).toBeNull();
+  });
+
+  it("does not allow an old reload to repopulate the editor after signing out", async () => {
+    const response = deferred<ReturnType<typeof job>>();
+    const originalGet = api.get.getMockImplementation()!;
+    api.get.mockImplementation((path: string, scope: TestScope) =>
+      path === "/api/automation/jobs/job-1" ? response.promise : originalGet(path, scope));
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    api.put.mockRejectedValueOnce(Object.assign(new Error("conflict"), { status: 409 }));
+    const view = render(<JobsPage />);
+    await openFirst();
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await screen.findByText("Revision conflict");
+    fireEvent.click(screen.getByRole("button", { name: "Reload latest" }));
+    expect(screen.getByRole("button", { name: "Reloading latest…" })).toBeDisabled();
+    api.signedIn = false;
+    api.revision += 1;
+    view.rerender(<JobsPage />);
+    const reads = api.get.mock.calls.length;
+    await act(async () => response.resolve(job("job-1", "Old reloaded workflow", "rev-99")));
+    expect(screen.queryByText("Old reloaded workflow")).toBeNull();
+    expect(screen.queryByDisplayValue("Private draft")).toBeNull();
+    expect(api.get.mock.calls.length).toBe(reads);
+  });
+
+  it("warns on leaving a dirty browser document but not an untouched editor", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    render(<JobsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open Private briefing in Studio" }));
+    await screen.findByText("Revision rev-1");
+    const departure = () => new Event("beforeunload", { cancelable: true });
+    const clean = departure();
+    window.dispatchEvent(clean);
+    expect(clean.defaultPrevented).toBe(false);
+    fireEvent.change(screen.getByLabelText("Job name"), { target: { value: "Dirty" } });
+    const dirty = departure();
+    window.dispatchEvent(dirty);
+    expect(dirty.defaultPrevented).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "New workflow draft" }));
+    expect(confirm).toHaveBeenCalledTimes(1);
+    const discarded = departure();
+    window.dispatchEvent(discarded);
+    expect(discarded.defaultPrevented).toBe(false);
+  });
+
+  it("requires explicitly discarding a selected dirty definition on deletion and locks the editor during the request", async () => {
+    const response = deferred<void>();
+    api.delete.mockReturnValueOnce(response.promise);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    render(<JobsPage />);
+    await openFirst();
+    const remove = screen.getByRole("button", { name: "Delete job Private briefing" });
+    fireEvent.click(remove);
+    expect(confirm).toHaveBeenCalledWith("Delete this workflow and discard its unsaved changes?");
+    expect(api.delete).not.toHaveBeenCalled();
+    confirm.mockReturnValue(true);
+    fireEvent.click(remove);
+    expect(api.delete).toHaveBeenCalledWith("/api/automation/jobs/job-1", undefined, {}, currentScope());
+    expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+    expect(screen.getByLabelText("Job name")).toBeDisabled();
+    await act(async () => response.resolve());
+    expect(screen.queryByDisplayValue("Private draft")).toBeNull();
+    expect(screen.queryByLabelText("Editable workflow studio")).toBeNull();
+  });
+
 });

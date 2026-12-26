@@ -8,8 +8,8 @@ vi.mock("@/lib/useAuth", () => ({
 }));
 vi.mock("@/lib/api", () => ({
   apiClient: { get: (...args: unknown[]) => api.get(...args), post: (...args: unknown[]) => api.post(...args) },
-  captureApiPrincipalScope: () => null,
-  isCurrentApiPrincipalScope: () => false,
+  captureApiPrincipalScope: () => ({ tenant_id: "tenant", user_id: api.principal, revision: 1 }),
+  isCurrentApiPrincipalScope: (scope: { user_id: string }) => scope.user_id === api.principal,
 }));
 
 import JobsPage from "@/components/automation/JobsPage";
@@ -41,7 +41,7 @@ describe("Jobs canvas integration", () => {
     await waitFor(() => expect(api.post).toHaveBeenCalledWith("/api/automation/jobs/", {
       name: "Briefing", description: "Daily research", trigger: "Manual Run",
       tasks: [{ task_id: "research", instructions: undefined }, { task_id: "write", instructions: "Write briefly" }],
-    }));
+    }, {}, { tenant_id: "tenant", user_id: "A", revision: 1 }));
     await waitFor(() => expect(screen.queryByRole("button", { name: "Step 2: Write" })).toBeNull());
   });
 
@@ -100,7 +100,7 @@ it("keeps each route's own instructions unless an override is explicitly saved",
       task_id: "write", instructions: undefined, else_task_id: "hold",
       when: { source_step: 0, field: "ready", equals: true },
     }],
-  })));
+  }), {}, { tenant_id: "tenant", user_id: "A", revision: 1 }));
 });
 
 it("saves typed input bindings with the job definition", async () => {
@@ -123,7 +123,7 @@ it("saves typed input bindings with the job definition", async () => {
         name: "topic", type: "string", required: true, source: { step: 0, field: "answer" },
       }] },
     ],
-  })));
+  }), {}, { tenant_id: "tenant", user_id: "A", revision: 1 }));
 });
 
 it("shows the last run record with provenance, full deliverables and honest outcomes", async () => {

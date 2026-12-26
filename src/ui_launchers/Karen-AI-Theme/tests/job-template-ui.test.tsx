@@ -1,5 +1,5 @@
 import React from "react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const api = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), principal: "A", scoped: true }));
@@ -8,8 +8,8 @@ vi.mock("@/lib/useAuth", () => ({
 }));
 vi.mock("@/lib/api", () => ({
   apiClient: { get: (...args: unknown[]) => api.get(...args), post: (...args: unknown[]) => api.post(...args) },
-  captureApiPrincipalScope: () => (api.scoped ? { tenantId: "tenant", userId: api.principal } : null),
-  isCurrentApiPrincipalScope: () => api.scoped,
+  captureApiPrincipalScope: () => (api.scoped ? { tenant_id: "tenant", user_id: api.principal, revision: 1 } : null),
+  isCurrentApiPrincipalScope: (scope: { user_id: string }) => api.scoped && scope.user_id === api.principal,
 }));
 
 import JobsPage from "@/components/automation/JobsPage";
@@ -83,7 +83,7 @@ describe("Job template portability", () => {
     await waitFor(() => expect(api.post).toHaveBeenCalledWith("/api/automation/jobs/import-template", {
       template: TEMPLATE,
       task_map: { Research: "research" },
-    }));
+    }, {}, { tenant_id: "tenant", user_id: "A", revision: 1 }));
     await waitFor(() => expect(screen.queryByLabelText("Template JSON")).toBeNull());
     await waitFor(() => expect(screen.getByRole("status").textContent)
       .toContain("Imported job Morning briefing as a new manual definition. It is not scheduled and has not run."));
@@ -132,4 +132,25 @@ describe("Job template portability", () => {
     await waitFor(() => expect(screen.getByText("A template task has no mapping. Complete the mapping and try again.")).toBeTruthy());
     expect(screen.getByLabelText("Template JSON")).toBeTruthy();
   });
+
+  it("does not surface a previous principal's late import result", async () => {
+    let resolve!: (value: unknown) => void;
+    api.post.mockReturnValueOnce(new Promise(yes => { resolve = yes; }));
+    const view = render(<JobsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Import template" }));
+    fireEvent.change(screen.getByLabelText("Template JSON"), { target: { value: JSON.stringify(TEMPLATE) } });
+    fireEvent.click(screen.getByRole("button", { name: "Inspect template" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Create job from template" }));
+    expect(api.post).toHaveBeenCalledWith("/api/automation/jobs/import-template", expect.anything(),
+      {}, { tenant_id: "tenant", user_id: "A", revision: 1 });
+    api.principal = "B";
+    view.rerender(<JobsPage />);
+    expect(screen.queryByLabelText("Template JSON")).toBeNull();
+    await screen.findByRole("button", { name: "Import template" });
+    const readCount = api.get.mock.calls.length;
+    await act(async () => resolve({ id: "old", name: "Private imported job", status: "Pending", tasks: [] }));
+    expect(screen.queryByText(/Private imported job/)).toBeNull();
+    expect(api.get.mock.calls.length).toBe(readCount);
+  });
+
 });

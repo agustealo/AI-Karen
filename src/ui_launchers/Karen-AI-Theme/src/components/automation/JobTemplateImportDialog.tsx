@@ -1,7 +1,7 @@
 "use client";
 
 import React from "react";
-import { apiClient } from "@/lib/api";
+import { apiClient, isCurrentApiPrincipalScope, type ApiPrincipalScope } from "@/lib/api";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -38,6 +38,7 @@ type InspectedTemplate = {
 type ImportedJob = { id: string; name: string; status: string; tasks?: unknown[] };
 
 type Props = {
+  scope: ApiPrincipalScope;
   tasks: LibraryTask[];
   onClose: () => void;
   onImported: (job: ImportedJob) => void;
@@ -107,7 +108,7 @@ function inspectTemplate(raw: string): { template?: InspectedTemplate; error?: s
   return { template: { document, name, description, trigger, steps, references } };
 }
 
-export function JobTemplateImportDialog({ tasks, onClose, onImported }: Props) {
+export function JobTemplateImportDialog({ scope, tasks, onClose, onImported }: Props) {
   const [raw, setRaw] = React.useState("");
   const [inspected, setInspected] = React.useState<InspectedTemplate | null>(null);
   const [inspectError, setInspectError] = React.useState("");
@@ -163,7 +164,7 @@ export function JobTemplateImportDialog({ tasks, onClose, onImported }: Props) {
   const missing = inspected ? inspected.references.filter(reference => !taskMap[reference]?.trim()) : [];
 
   const create = async () => {
-    if (!inspected || pending.current || missing.length) return;
+    if (!inspected || pending.current || missing.length || !mounted.current || !isCurrentApiPrincipalScope(scope)) return;
     pending.current = true;
     setBusy(true);
     setSubmitError("");
@@ -173,15 +174,15 @@ export function JobTemplateImportDialog({ tasks, onClose, onImported }: Props) {
         task_map: taskMap,
         ...(name.trim() ? { name: name.trim() } : {}),
         ...(description.trim() ? { description: description.trim() } : {}),
-      });
-      if (!mounted.current) return;
+      }, {}, scope);
+      if (!mounted.current || !isCurrentApiPrincipalScope(scope)) return;
       if (!saved?.id || saved.status !== "Pending" || !Array.isArray(saved.tasks)) {
         setSubmitError("The import outcome could not be verified. Refresh the job list before trying again.");
         return;
       }
       onImported(saved);
     } catch (error) {
-      if (!mounted.current) return;
+      if (!mounted.current || !isCurrentApiPrincipalScope(scope)) return;
       const response = error as { status?: number; message?: string; details?: { detail?: { code?: string; message?: string } } } | null;
       const code = response?.status ? response.details?.detail?.code : undefined;
       const message = code === "job_template_unsupported_version"
@@ -200,7 +201,7 @@ export function JobTemplateImportDialog({ tasks, onClose, onImported }: Props) {
       setSubmitError(message);
     } finally {
       pending.current = false;
-      if (mounted.current) setBusy(false);
+      if (mounted.current && isCurrentApiPrincipalScope(scope)) setBusy(false);
     }
   };
 
