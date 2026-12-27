@@ -270,10 +270,13 @@ offset than the rearrangement gained; the ratio is still dominated by shell
 chrome and the reference's different sample content. Investigation ratios are
 unchanged (61–76%), as expected — this slice touches discovery only.
 
-One copy-only tweak landed after those captures: the field placeholder was
-shortened to `Ask a question or a link…` because a wrapping placeholder was
-clipped inside the new 44px field. It does not affect layout or the ratios
-above; the captures in this receipt predate it.
+All captures above were regenerated from scratch on the current head
+(`92b0104122575d4ec9eb7a3776f1d267022c2395`) on the restarted server — the
+previous baseline set was moved aside to `__screenshots__-pre-12i-followup/`
+and the full 27-cell matrix re-ran clean (27 passed, 1 opt-in skip, 4.7 min),
+so the set now includes the placeholder tweak. The prior baseline set is kept
+for before/after reference; `docs/handoff` never depends on either directory
+(both are gitignored capture artifacts).
 
 The shell chrome itself is deliberately **not** changed here: it is shared
 application structure, and the reference renders the workspace alone.
