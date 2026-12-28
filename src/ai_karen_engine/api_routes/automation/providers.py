@@ -86,6 +86,8 @@ async def discover_workflow_capabilities(
         kind=AutomationProviderKind.WORKFLOW_AUTOMATION,
         selection=selection,
     )
+    if not conn.enabled:
+        raise HTTPException(status_code=503, detail="workflow_provider_unavailable")
     descriptors = await adapter.discover_capabilities(connection=conn, user=user)
     return {
         "provider_id": selection.workflow_provider_id,
@@ -109,6 +111,8 @@ async def list_normalized_workflows(
         kind=AutomationProviderKind.WORKFLOW_AUTOMATION,
         selection=selection,
     )
+    if not conn.enabled:
+        raise HTTPException(status_code=503, detail="workflow_provider_unavailable")
     workflows = await adapter.list_workflows(connection=conn, user=user)
     return {
         "provider_id": selection.workflow_provider_id,
@@ -125,7 +129,9 @@ async def update_automation_provider_selection(
     tenant_id = _require_tenant(user)
     if not get_rbac_manager().has_permission(user, Permission.ADMIN_PROVIDERS_MANAGE):
         raise HTTPException(status_code=403, detail="automation_provider_selection_forbidden")
-    actor_user_id = str(getattr(user, "user_id", "") or getattr(user, "id", "") or "unknown")
+    actor_user_id = str(getattr(user, "user_id", "") or "").strip()
+    if not actor_user_id:
+        raise HTTPException(status_code=403, detail="authenticated_actor_required")
     try:
         updated = await gateway.update_selection_async(
             tenant_id=tenant_id,

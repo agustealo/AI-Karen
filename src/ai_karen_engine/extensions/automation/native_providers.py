@@ -38,6 +38,8 @@ from ai_karen_engine.services.job_service import JobService, get_job_service
 def _require_user(user: Optional[UserData], *, connection: AutomationProviderConnection) -> UserData:
     if not isinstance(user, UserData) or not str(user.user_id or "").strip():
         raise PermissionError("Authenticated UserData is required for native automation provider")
+    if not connection.enabled:
+        raise PermissionError("Automation provider connection is unavailable")
     if str(user.tenant_id or "") != str(connection.tenant_id):
         raise PermissionError("Tenant mismatch between user and automation provider connection")
     return user

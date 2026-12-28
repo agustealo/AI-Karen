@@ -64,7 +64,7 @@ def _evaluate_extension_eligibility(
         return False, status, "extension_disabled"
     if status not in _ELIGIBLE_EXTENSION_STATUSES:
         return False, status, f"ineligible_status:{status}"
-    if health_ok is False:
+    if health_ok is not True:
         return False, status, "extension_unhealthy"
     if not has_adapter:
         return False, status, "adapter_not_registered"
@@ -98,11 +98,15 @@ class AutomationGateway:
             self._workflow_adapters["karen-jobs"] = self._native_workflows
 
     def register_task_adapter(self, provider_id: str, adapter: TaskProviderAdapter) -> None:
+        if provider_id in self._task_adapters or provider_id in {"karen-tasks", "karen-jobs", "karen-scheduler"}:
+            raise ValueError("provider_adapter_already_registered_or_reserved")
         self._task_adapters[str(provider_id)] = adapter
 
     def register_workflow_adapter(
         self, provider_id: str, adapter: WorkflowProviderAdapter
     ) -> None:
+        if provider_id in self._workflow_adapters or provider_id in {"karen-tasks", "karen-jobs", "karen-scheduler"}:
+            raise ValueError("provider_adapter_already_registered_or_reserved")
         self._workflow_adapters[str(provider_id)] = adapter
 
     def resolve_task_adapter(self, provider_id: str) -> Optional[TaskProviderAdapter]:
@@ -167,6 +171,8 @@ class AutomationGateway:
         )
 
     def get_selection(self, tenant_id: str) -> AutomationProviderSelection:
+        if self._selection_repository is not None:
+            raise RuntimeError("durable_selection_requires_async_access")
         tid = str(tenant_id)
         existing = self._selections.get(tid)
         if existing is not None:
@@ -373,7 +379,9 @@ class AutomationGateway:
             workflow_provider_id=next_wf,
             scheduler_provider_id=current.scheduler_provider_id,
             editor_id=current.editor_id,
-            expected_revision=expected_revision,
+            # Omitted fields were expanded from current; never accept that stale
+            # snapshot under a later revision, even if the caller omitted CAS.
+            expected_revision=current.revision,
             correlation_id=correlation_id,
         )
 
@@ -383,20 +391,20 @@ class AutomationGateway:
         tenant_id: str,
         resource_kind: str,
         resource_id: str,
-        provider_id: Optional[str] = None,
+        provider_id: str,
         catalog_extensions: Optional[List[Dict[str, Any]]] = None,
     ) -> AutomationResourceOwnership:
+        # Creation must pass its actual provider, never the mutable workspace default.
+        # Native schedule ownership is written by the canonical PostgreSQL insert trigger.
+        if resource_kind not in {"task", "workflow"}:
+            raise ValueError("unsupported_resource_kind")
         selection = await self.get_selection_async(tenant_id)
         kind = (
             AutomationProviderKind.TASK_MANAGEMENT
             if resource_kind == "task"
             else AutomationProviderKind.WORKFLOW_AUTOMATION
         )
-        resolved_provider = provider_id or (
-            selection.task_provider_id
-            if resource_kind == "task"
-            else selection.workflow_provider_id
-        )
+        resolved_provider = provider_id
         conn = self.connection_for(
             tenant_id=tenant_id,
             provider_id=resolved_provider,
@@ -404,6 +412,8 @@ class AutomationGateway:
             selection=selection,
             catalog_extensions=catalog_extensions,
         )
+        if not conn.enabled:
+            raise ValueError("resource_owner_provider_unavailable")
         if self._selection_repository is not None:
             return await self._selection_repository.record_resource_ownership(
                 tenant_id=tenant_id,
@@ -416,6 +426,10 @@ class AutomationGateway:
         key = (str(tenant_id), resource_kind, resource_id)
         existing = self._resource_ownership.get(key)
         if existing is not None:
+            if (existing.provider_id, existing.installation_id, existing.connection_id) != (
+                resolved_provider, conn.installation_id, conn.connection_id
+            ):
+                raise ValueError("resource_ownership_conflict")
             return existing
         created = AutomationResourceOwnership(
             tenant_id=str(tenant_id),
@@ -446,8 +460,10 @@ class AutomationGateway:
         else:
             ownership = self._resource_ownership.get((str(tenant_id), "workflow", resource_id))
 
+        if ownership is None:
+            raise ValueError("resource_ownership_unresolved")
         selection = await self.get_selection_async(tenant_id)
-        provider_id = ownership.provider_id if ownership is not None else selection.workflow_provider_id
+        provider_id = ownership.provider_id
         adapter = self.resolve_workflow_adapter(provider_id)
         if adapter is None:
             raise ValueError(f"No workflow adapter registered for provider '{provider_id}'")
@@ -458,13 +474,12 @@ class AutomationGateway:
             selection=selection,
             catalog_extensions=catalog_extensions,
         )
-        if ownership is not None:
-            conn = conn.model_copy(
-                update={
-                    "installation_id": ownership.installation_id,
-                    "connection_id": ownership.connection_id,
-                }
-            )
+        if not conn.enabled:
+            raise ValueError("resource_owner_provider_unavailable")
+        if (conn.installation_id, conn.connection_id) != (
+            ownership.installation_id, ownership.connection_id
+        ):
+            raise ValueError("resource_owner_connection_mismatch")
         return adapter, conn, resource_id
 
 

@@ -67,7 +67,7 @@ class PostgresAutomationSelectionRepository:
         workflow_provider_id: str,
         scheduler_provider_id: str,
         editor_id: str,
-        expected_revision: Optional[int] = None,
+        expected_revision: int,
         correlation_id: str = "",
     ) -> AutomationProviderSelection:
         tid = _require_tenant_uuid(tenant_id)
@@ -92,7 +92,7 @@ class PostgresAutomationSelectionRepository:
 
             if existing is None:
                 prev_selection = AutomationProviderSelection(tenant_id=tid, revision=0)
-                if expected_revision is not None and expected_revision != 0:
+                if expected_revision != 0:
                     raise AutomationProviderSelectionConflictError(
                         f"expected_revision {expected_revision} does not match unpersisted revision 0"
                     )
@@ -129,11 +129,7 @@ class PostgresAutomationSelectionRepository:
                 updated_row = inserted.one()
             else:
                 prev_selection = _row_to_selection(existing, tenant_id=tid)
-                target_revision = (
-                    prev_selection.revision
-                    if expected_revision is None
-                    else expected_revision
-                )
+                target_revision = expected_revision
                 if target_revision != prev_selection.revision:
                     raise AutomationProviderSelectionConflictError(
                         f"expected_revision {target_revision} does not match current revision {prev_selection.revision}"
@@ -250,6 +246,10 @@ class PostgresAutomationSelectionRepository:
                 },
             )
             row = res.one()
+            if (row.provider_id, row.installation_id, row.connection_id) != (
+                provider_id, installation_id, connection_id
+            ):
+                raise ValueError("resource_ownership_conflict")
             return AutomationResourceOwnership(
                 tenant_id=str(row.tenant_id),
                 resource_kind=str(row.resource_kind),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from unittest.mock import AsyncMock, MagicMock
 
@@ -19,7 +20,12 @@ from ai_karen_engine.extensions.automation import (
     KarenNativeTaskProvider,
     KarenNativeWorkflowProvider,
 )
-from ai_karen_engine.extensions.automation.contracts import WorkflowCapabilitySet
+from ai_karen_engine.extensions.automation.contracts import (
+    AutomationProviderSelection,
+    AutomationProviderSelectionConflictError,
+    TaskCapabilitySet,
+    WorkflowCapabilitySet,
+)
 from ai_karen_engine.extensions.automation.gateway import get_automation_gateway
 
 
@@ -333,7 +339,7 @@ async def test_gateway_eligibility_replaceable_native_and_resource_ownership():
             workflow_provider_id="karen-jobs",
         )
 
-    # Full eligibility requires enabled + active/ready + health_ok != False + registered adapter
+    # Full eligibility requires enabled + active/ready + positive health + registered adapter
     gateway = AutomationGateway()
     custom_adapter = _CustomWorkflowAdapter()
     gateway.register_workflow_adapter("custom-wf", custom_adapter)
@@ -370,6 +376,7 @@ async def test_gateway_eligibility_replaceable_native_and_resource_ownership():
         tenant_id="tenant-1",
         resource_kind="workflow",
         resource_id="wf-original",
+        provider_id="karen-jobs",
     )
     assert ownership.provider_id == "karen-jobs"
 
@@ -397,3 +404,109 @@ async def test_gateway_eligibility_replaceable_native_and_resource_ownership():
     assert conn.provider_id == "karen-jobs"
     assert conn.installation_id == "builtin:karen-jobs"
     assert adapter is gateway.native_workflow_provider()
+
+
+    # The current default must never be treated as evidence of ownership.
+    with pytest.raises(ValueError, match="resource_ownership_unresolved"):
+        await gateway.resolve_workflow_for_resource_async(
+            tenant_id="tenant-1", resource_id="not-owned",
+            catalog_extensions=healthy_catalog,
+        )
+    with pytest.raises(ValueError, match="resource_ownership_unresolved"):
+        await gateway.resolve_workflow_for_resource_async(
+            tenant_id="tenant-2", resource_id="wf-original",
+            catalog_extensions=healthy_catalog,
+        )
+    with pytest.raises(ValueError, match="resource_ownership_conflict"):
+        await gateway.record_resource_ownership_async(
+            tenant_id="tenant-1", resource_kind="workflow", resource_id="wf-original",
+            provider_id="custom-wf", catalog_extensions=healthy_catalog,
+        )
+
+    await gateway.record_resource_ownership_async(
+        tenant_id="tenant-1", resource_kind="workflow", resource_id="wf-external",
+        provider_id="custom-wf", catalog_extensions=healthy_catalog,
+    )
+    with pytest.raises(ValueError, match="resource_owner_provider_unavailable"):
+        await gateway.resolve_workflow_for_resource_async(
+            tenant_id="tenant-1", resource_id="wf-external",
+            catalog_extensions=unhealthy_catalog,
+        )
+    replaced_catalog = [{**healthy_catalog[0], "installation_id": "inst-replaced"}]
+    with pytest.raises(ValueError, match="resource_owner_connection_mismatch"):
+        await gateway.resolve_workflow_for_resource_async(
+            tenant_id="tenant-1", resource_id="wf-external",
+            catalog_extensions=replaced_catalog,
+        )
+
+
+@pytest.mark.asyncio
+async def test_partial_durable_selection_updates_are_bound_to_shared_read_revision():
+    """Two gateways see revision 4, then compete using different partial updates."""
+    class RevisionRepository:
+        def __init__(self):
+            self.state = AutomationProviderSelection(tenant_id="tenant-1", revision=4)
+            self.readers = 0
+            self.both_read = asyncio.Event()
+            self.write_lock = asyncio.Lock()
+
+        async def get_selection(self, tenant_id):
+            snapshot = self.state
+            self.readers += 1
+            if self.readers == 2:
+                self.both_read.set()
+            await self.both_read.wait()
+            return snapshot
+
+        async def update_selection(self, *, expected_revision, **kw):
+            async with self.write_lock:
+                # Model the repository CAS contract (not a live PostgreSQL test).
+                if expected_revision != self.state.revision:
+                    raise AutomationProviderSelectionConflictError("stale revision")
+                self.state = self.state.model_copy(update={
+                    "task_provider_id": kw["task_provider_id"],
+                    "workflow_provider_id": kw["workflow_provider_id"],
+                    "revision": self.state.revision + 1,
+                })
+                return self.state
+
+    repo = RevisionRepository()
+    a = AutomationGateway(selection_repository=repo)
+    b = AutomationGateway(selection_repository=repo)
+    catalog = [{
+        "id": "test-inst", "enabled": True, "health_ok": True,
+        "capabilities": {
+            "task_provider": {"provider_id": "custom-task", "status": "active"},
+            "workflow_provider": {"provider_id": "custom-wf", "status": "active"},
+        },
+    }]
+    for gateway in (a, b):
+        task_adapter = MagicMock()
+        task_adapter.capabilities.return_value = TaskCapabilitySet(supports_read=True)
+        workflow_adapter = MagicMock()
+        workflow_adapter.capabilities.return_value = WorkflowCapabilitySet(supports_read=True)
+        gateway.register_task_adapter("custom-task", task_adapter)
+        gateway.register_workflow_adapter("custom-wf", workflow_adapter)
+
+    outcomes = await asyncio.wait_for(asyncio.gather(
+        a.update_selection_async(tenant_id="tenant-1", actor_user_id="u1",
+                                 task_provider_id="custom-task", catalog_extensions=catalog),
+        b.update_selection_async(tenant_id="tenant-1", actor_user_id="u2",
+                                 workflow_provider_id="custom-wf", catalog_extensions=catalog),
+        return_exceptions=True,
+    ), timeout=5)
+    assert sum(isinstance(item, AutomationProviderSelectionConflictError) for item in outcomes) == 1
+    assert sum(isinstance(item, AutomationProviderSelection) for item in outcomes) == 1
+    assert repo.state.revision == 5
+    # Retrying the rejected partial update uses the new snapshot and preserves the winner.
+    if repo.state.task_provider_id == "custom-task":
+        await b.update_selection_async(tenant_id="tenant-1", actor_user_id="u2",
+                                       workflow_provider_id="custom-wf", catalog_extensions=catalog)
+    else:
+        await a.update_selection_async(tenant_id="tenant-1", actor_user_id="u1",
+                                       task_provider_id="custom-task", catalog_extensions=catalog)
+    assert repo.state.revision == 6
+    assert repo.state.task_provider_id == "custom-task"
+    assert repo.state.workflow_provider_id == "custom-wf"
+    with pytest.raises(RuntimeError, match="durable_selection_requires_async_access"):
+        a.get_selection("tenant-1")
