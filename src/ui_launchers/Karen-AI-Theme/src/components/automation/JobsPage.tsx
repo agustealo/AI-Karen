@@ -138,6 +138,10 @@ function PrincipalJobsPage({ auth, principalScope }: {
   const [pendingAbandonments, setPendingAbandonments] = React.useState<ReadonlySet<string>>(new Set());
   const exporting = React.useRef(new Set<string>());
   const [pendingExports, setPendingExports] = React.useState<ReadonlySet<string>>(new Set());
+  const exportPreviewRef = React.useRef<{ scope: ApiPrincipalScope; contents: string; slug: string } | null>(null);
+  const [exportPreview, setExportPreview] = React.useState<typeof exportPreviewRef.current>(null);
+  const [exportReviewed, setExportReviewed] = React.useState(false);
+  const reviewedRef = React.useRef(false);
   const [templateNotice, setTemplateNotice] = React.useState<{ scope: ApiPrincipalScope; message: string } | null>(null);
   const [importOpen, setImportOpen] = React.useState(false);
   const [providerState, setProviderState] = React.useState<AutomationProviderState>({ status: "loading" });
@@ -424,7 +428,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
   const handleExportTemplate = async (job: Job) => {
     if (!verifiedJobs || !scope || !isWorkspaceCurrent()) return;
     const key = runKey(job.id);
-    if (exporting.current.has(key)) return;
+    if (exporting.current.size || exportPreviewRef.current) return;
     exporting.current.add(key);
     setPendingExports(new Set(exporting.current));
     setTemplateNotice(null);
@@ -438,20 +442,13 @@ function PrincipalJobsPage({ auth, principalScope }: {
         setTemplateNotice({ scope, message: `The template for ${job.name} could not be verified. Nothing was downloaded.` });
         return;
       }
-      const blob = new Blob([JSON.stringify(template, null, 2)], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      try {
-        const link = window.document.createElement("a");
-        const slug = (typeof template.name === "string" && template.name ? template.name : job.name)
-          .toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "job";
-        link.href = url;
-        link.download = `${slug}.job-template.json`;
-        window.document.body.appendChild(link);
-        link.click();
-        link.remove();
-      } finally {
-        URL.revokeObjectURL(url);
-      }
+      const slug = (typeof template.name === "string" && template.name ? template.name : job.name)
+        .toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "job";
+      const preview = { scope, contents: JSON.stringify(template, null, 2), slug };
+      exportPreviewRef.current = preview;
+      reviewedRef.current = false;
+      setExportReviewed(false);
+      setExportPreview(preview);
     } catch {
       if (isWorkspaceCurrent() && isCurrentApiPrincipalScope(scope)) {
         setTemplateNotice({ scope, message: `The template for ${job.name} could not be exported. Nothing was downloaded.` });
@@ -459,6 +456,36 @@ function PrincipalJobsPage({ auth, principalScope }: {
     } finally {
       exporting.current.delete(key);
       if (isWorkspaceCurrent()) setPendingExports(new Set(exporting.current));
+    }
+  };
+
+  const closeExportPreview = () => {
+    exportPreviewRef.current = null;
+    reviewedRef.current = false;
+    setExportPreview(null);
+    setExportReviewed(false);
+  };
+
+  const downloadReviewedTemplate = () => {
+    const preview = exportPreviewRef.current;
+    if (!preview || !reviewedRef.current || !isWorkspaceCurrent() ||
+        !isCurrentApiPrincipalScope(preview.scope)) return;
+    // Consume the reviewed snapshot synchronously so repeated clicks cannot
+    // download a different payload or initiate multiple downloads.
+    closeExportPreview();
+    try {
+      const url = URL.createObjectURL(new Blob([preview.contents], { type: "application/json" }));
+      try {
+        const link = window.document.createElement("a");
+        link.href = url;
+        link.download = `${preview.slug}.job-template.json`;
+        window.document.body.appendChild(link);
+        try { link.click(); } finally { link.remove(); }
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    } catch {
+      setTemplateNotice({ scope: preview.scope, message: "The template could not be downloaded." });
     }
   };
 
@@ -965,7 +992,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
                             setScheduleTarget({ job, scope });
                           }}><CalendarClock className="h-4 w-4" /></Button>
                         <Button variant="ghost" size="icon" aria-label={`Export template ${job.name}`}
-                          disabled={pendingExports.has(runKey(job.id)) || job.tasks?.some(task => !task.task_id)}
+                          disabled={pendingExports.size > 0 || !!exportPreview || job.tasks?.some(task => !task.task_id)}
                           onClick={() => void handleExportTemplate(job)}>
                           <Download className="h-4 w-4" />
                         </Button>
@@ -1101,6 +1128,33 @@ function PrincipalJobsPage({ auth, principalScope }: {
         </Alert>
       </div>
 
+      {exportPreview && isWorkspaceCurrent() && isCurrentApiPrincipalScope(exportPreview.scope) && (
+        <Dialog open onOpenChange={open => { if (!open) closeExportPreview(); }}>
+          <DialogContent className="max-h-[90vh] w-[95vw] max-w-2xl overflow-y-auto">
+            <DialogHeader>
+              <DialogTitle>Review job template export</DialogTitle>
+              <DialogDescription>
+                Review the exact JSON before downloading. Task names, descriptions and instructions can contain
+                private information or secrets. Karen does not certify free text as credential-free.
+                Remove sensitive content from the saved workflow before sharing its template.
+              </DialogDescription>
+            </DialogHeader>
+            <pre aria-label="Template contents" tabIndex={0}
+              className="max-h-[50vh] overflow-auto whitespace-pre-wrap break-all rounded-md border bg-muted p-3 text-xs">{exportPreview.contents}</pre>
+            <label className="flex items-start gap-2 text-sm">
+              <input type="checkbox" checked={exportReviewed} onChange={event => {
+                reviewedRef.current = event.target.checked;
+                setExportReviewed(event.target.checked);
+              }} />
+              I reviewed the template for sensitive content
+            </label>
+            <div className="flex flex-wrap justify-end gap-2">
+              <Button type="button" variant="outline" onClick={closeExportPreview}>Cancel export</Button>
+              <Button type="button" disabled={!exportReviewed} onClick={downloadReviewedTemplate}>Download reviewed template</Button>
+            </div>
+          </DialogContent>
+        </Dialog>
+      )}
       {importOpen && verifiedTasks && scope &&
         <JobTemplateImportDialog scope={scope} tasks={visibleTasks} onClose={() => setImportOpen(false)} onImported={handleImported} />}
       {scheduleTarget && verifiedJobs && isCurrentApiPrincipalScope(scheduleTarget.scope) &&

@@ -112,13 +112,15 @@ export function JobTemplateImportDialog({ scope, tasks, onClose, onImported }: P
   const [raw, setRaw] = React.useState("");
   const [inspected, setInspected] = React.useState<InspectedTemplate | null>(null);
   const [inspectError, setInspectError] = React.useState("");
-  const [taskMap, setTaskMap] = React.useState<Record<string, string>>({});
+  const [taskMap, setTaskMap] = React.useState<Map<string, string>>(() => new Map());
   const [name, setName] = React.useState("");
   const [description, setDescription] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [submitError, setSubmitError] = React.useState("");
   const fileInput = React.useRef<HTMLInputElement | null>(null);
   const pending = React.useRef(false);
+  const rawRevision = React.useRef(0);
+  const inspectedRevision = React.useRef<number | null>(null);
   const mounted = React.useRef(true);
   React.useEffect(() => {
     mounted.current = true;
@@ -126,52 +128,79 @@ export function JobTemplateImportDialog({ scope, tasks, onClose, onImported }: P
   }, []);
 
   const selectable = tasks.filter(task => !task.acceptanceCriteria?.trim());
-  const byName = React.useMemo(
-    () => new Map(selectable.map(task => [task.name, task.id])),
-    [selectable],
-  );
+  const selectableIds = new Set(selectable.map(task => task.id));
+  const nameCounts = new Map<string, number>();
+  for (const task of tasks) nameCounts.set(task.name, (nameCounts.get(task.name) ?? 0) + 1);
+
+  // A changed document invalidates every derived mapping and override, even
+  // before React has committed the new inspection state.
+  const replaceRaw = (value: string) => {
+    if (pending.current || !mounted.current || !isCurrentApiPrincipalScope(scope)) return;
+    rawRevision.current += 1;
+    inspectedRevision.current = null;
+    setRaw(value);
+    setInspected(null);
+    setTaskMap(new Map());
+    setName("");
+    setDescription("");
+    setInspectError("");
+    setSubmitError("");
+  };
 
   const inspect = () => {
+    if (pending.current || !mounted.current || !isCurrentApiPrincipalScope(scope)) return;
     const result = inspectTemplate(raw);
     if (result.error || !result.template) {
+      inspectedRevision.current = null;
       setInspected(null);
       setInspectError(result.error || "The template could not be read.");
       return;
     }
     setInspectError("");
     setSubmitError("");
-    const defaults: Record<string, string> = {};
+    const defaults = new Map<string, string>();
     for (const reference of result.template.references) {
-      const exact = byName.get(reference);
-      if (exact) defaults[reference] = exact;
+      // Never choose silently between multiple same-name task definitions.
+      const exact = selectable.filter(task => task.name === reference);
+      if (exact.length === 1 && nameCounts.get(reference) === 1) defaults.set(reference, exact[0].id);
     }
     setTaskMap(defaults);
     setName("");
     setDescription("");
+    inspectedRevision.current = rawRevision.current;
     setInspected(result.template);
   };
 
   const loadFile = (file: File | undefined) => {
-    if (!file) return;
+    if (!file || pending.current || !mounted.current || !isCurrentApiPrincipalScope(scope)) return;
+    // Invalidate old text before reading; selecting a file is a new document.
+    replaceRaw("");
+    const revision = rawRevision.current;
+    const current = () => mounted.current && !pending.current &&
+      rawRevision.current === revision && isCurrentApiPrincipalScope(scope);
     const reader = new FileReader();
     reader.onload = () => {
-      if (mounted.current) setRaw(typeof reader.result === "string" ? reader.result : "");
+      if (current()) replaceRaw(typeof reader.result === "string" ? reader.result : "");
     };
-    reader.onerror = () => { if (mounted.current) setInspectError("The file could not be read."); };
+    reader.onerror = () => { if (current()) setInspectError("The file could not be read."); };
     reader.readAsText(file);
   };
 
-  const missing = inspected ? inspected.references.filter(reference => !taskMap[reference]?.trim()) : [];
+  const missing = inspected ? inspected.references.filter(reference => {
+    const id = taskMap.get(reference);
+    return !id || !selectableIds.has(id);
+  }) : [];
 
   const create = async () => {
-    if (!inspected || pending.current || missing.length || !mounted.current || !isCurrentApiPrincipalScope(scope)) return;
+    if (!inspected || pending.current || missing.length || inspectedRevision.current !== rawRevision.current ||
+        !mounted.current || !isCurrentApiPrincipalScope(scope)) return;
     pending.current = true;
     setBusy(true);
     setSubmitError("");
     try {
       const saved = await apiClient.post<ImportedJob>("/api/automation/jobs/import-template", {
         template: inspected.document,
-        task_map: taskMap,
+        task_map: Object.fromEntries(inspected.references.map(reference => [reference, taskMap.get(reference)!])),
         ...(name.trim() ? { name: name.trim() } : {}),
         ...(description.trim() ? { description: description.trim() } : {}),
       }, {}, scope);
@@ -219,12 +248,12 @@ export function JobTemplateImportDialog({ scope, tasks, onClose, onImported }: P
           <div className="space-y-1.5">
             <Label htmlFor="template-json">Template JSON</Label>
             <Textarea id="template-json" rows={8} placeholder='{"kind": "karen.job-template", "apiVersion": 1, ...}'
-              value={raw} onChange={event => setRaw(event.target.value)} />
+              value={raw} disabled={busy} onChange={event => replaceRaw(event.target.value)} />
             <div className="flex items-center gap-2">
-              <Button type="button" variant="outline" size="sm" onClick={inspect} disabled={!raw.trim()}>Inspect template</Button>
+              <Button type="button" variant="outline" size="sm" onClick={inspect} disabled={busy || !raw.trim()}>Inspect template</Button>
               <input ref={fileInput} type="file" accept="application/json,.json" className="hidden"
-                aria-label="Choose template file" onChange={event => loadFile(event.target.files?.[0] || undefined)} />
-              <Button type="button" variant="outline" size="sm" onClick={() => fileInput.current?.click()}>Load from file</Button>
+                aria-label="Choose template file" disabled={busy} onChange={event => { loadFile(event.target.files?.[0]); event.target.value = ""; }} />
+              <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => fileInput.current?.click()}>Load from file</Button>
             </div>
             {inspectError && <p role="alert" className="text-sm text-destructive">{inspectError}</p>}
           </div>
@@ -252,13 +281,13 @@ export function JobTemplateImportDialog({ scope, tasks, onClose, onImported }: P
                   <div key={reference} className="space-y-1">
                     <Label htmlFor={`map-${reference}`}>{reference}</Label>
                     <select id={`map-${reference}`} className="w-full rounded-md border bg-background p-2 text-sm"
-                      value={taskMap[reference] || ""} disabled={busy}
-                      onChange={event => setTaskMap(current => ({ ...current, [reference]: event.target.value }))}>
+                      value={taskMap.get(reference) || ""} disabled={busy}
+                      onChange={event => setTaskMap(current => new Map(current).set(reference, event.target.value))}>
                       <option value="">Choose a saved task…</option>
                       {tasks.map(task => (
                         <option key={task.id} value={task.id}
                           disabled={!!task.acceptanceCriteria?.trim()}>
-                          {task.name}{task.acceptanceCriteria?.trim() ? " (human review required)" : ""}
+                          {task.name}{(nameCounts.get(task.name) ?? 0) > 1 ? ` (${task.id})` : ""}{task.acceptanceCriteria?.trim() ? " (human review required)" : ""}
                         </option>
                       ))}
                     </select>
@@ -272,12 +301,12 @@ export function JobTemplateImportDialog({ scope, tasks, onClose, onImported }: P
               <div className="grid gap-4 md:grid-cols-2">
                 <div className="space-y-1.5">
                   <Label htmlFor="import-name">Job name (optional override)</Label>
-                  <Input id="import-name" placeholder={inspected.name} value={name}
+                  <Input id="import-name" placeholder={inspected.name} value={name} disabled={busy}
                     onChange={event => setName(event.target.value)} />
                 </div>
                 <div className="space-y-1.5">
                   <Label htmlFor="import-description">Description (optional override)</Label>
-                  <Input id="import-description" placeholder={inspected.description} value={description}
+                  <Input id="import-description" placeholder={inspected.description} value={description} disabled={busy}
                     onChange={event => setDescription(event.target.value)} />
                 </div>
               </div>
