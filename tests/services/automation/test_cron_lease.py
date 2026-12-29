@@ -224,9 +224,26 @@ async def test_cron_worker_interruption_preserves_due_occurrence(monkeypatch, ou
             return True
 
         async def complete_cron_claim(
-            self, cron_id, claim_token, *, next_run_at, last_error=None,
+            self,
+            cron_id,
+            claim_token,
+            *,
+            next_run_at,
+            last_error=None,
+            executed=True,
+            delivered=False,
+            last_outcome=None,
         ):
-            calls.append(("complete", cron_id, claim_token, next_run_at, last_error))
+            calls.append((
+                "complete", cron_id, claim_token, next_run_at, last_error,
+                executed, delivered, last_outcome,
+            ))
+            return True
+
+        async def record_cron_claim_error(
+            self, cron_id, claim_token, *, error, last_outcome=None,
+        ):
+            calls.append(("error", cron_id, claim_token, error, last_outcome))
             return True
 
     async def dispatch(job):
@@ -262,17 +279,27 @@ async def test_cron_worker_interruption_preserves_due_occurrence(monkeypatch, ou
     completions = [
         entry for entry in calls if isinstance(entry, tuple) and entry[0] == "complete"
     ]
+    recorded_errors = [
+        entry for entry in calls if isinstance(entry, tuple) and entry[0] == "error"
+    ]
     if outcome == "cancelled":
         # The existing lease expires; the original due timestamp stays due.
         assert calls == ["claim", "dispatch"]
         assert completions == []
-    elif outcome in {"enqueue_failure", "failure", "unproven_result", "missing_enqueue_receipt"}:
+    elif outcome in {"enqueue_failure", "failure"}:
+        assert completions == []
+        assert len(recorded_errors) == 1
+        assert "dispatch failed" not in recorded_errors[0][3]
+        assert recorded_errors[0][4]["reason_code"] == "scheduled_dispatch_failed"
+    elif outcome in {"unproven_result", "missing_enqueue_receipt"}:
         assert calls == ["claim", "dispatch", "claim"]
         assert completions == []
     else:
         assert len(completions) == 1
         receipt = completions[0]
         assert receipt[1:4] == ("cron-a", "claim-a", next_instant)
+        assert receipt[5] is True  # executed
+        assert receipt[6] is False  # delivered (none of these outcomes is Success)
         if outcome == "terminal_failure":
             assert receipt[4] == "scheduled_target_failed"
         elif outcome == "terminal_rejection":

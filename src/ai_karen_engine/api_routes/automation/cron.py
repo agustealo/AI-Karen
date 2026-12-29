@@ -19,6 +19,13 @@ from ai_karen_engine.persistence.repositories.automation_repository import (
 from ai_karen_engine.services.automation.cron_lease import (
     run_with_cron_claim_heartbeat,
 )
+from ai_karen_engine.services.automation.cron_outcomes import (
+    CronEnqueueUnavailableError,
+    build_cron_outcome,
+    classify_cron_dispatch_exception,
+    format_sanitized_last_error,
+    new_cron_error_correlation_id,
+)
 from ai_karen_engine.services.automation.definitions import (
     AutomationDefinitionError,
     AutomationNotFoundError,
@@ -64,14 +71,35 @@ class CronJobRequest(BaseModel):
     action: str = Field("execute", description="'execute' or 'enqueue'")
 
 
+class CronOutcomeResponse(BaseModel):
+    status: str
+    reason_code: str
+    summary: str
+    correlation_id: Optional[str] = None
+    target_status: Optional[str] = None
+    recorded_at: Optional[str] = None
+
+
+class CronBlockerResponse(BaseModel):
+    code: str
+    title: str
+    summary: str
+    recommended_action: str
+    correlation_id: Optional[str] = None
+
+
 class CronJobResponse(CronJobRequest):
     id: str
     nextRun: str
     timestamp_utc: Optional[str] = None
     local_datetime: Optional[str] = None
     local_time: Optional[str] = None
+    last_scheduled_occurrence_at: Optional[datetime] = None
     last_run_at: Optional[datetime] = None
+    last_successful_delivery_at: Optional[datetime] = None
     last_error: Optional[str] = None
+    last_outcome: Optional[CronOutcomeResponse] = None
+    current_blocker: Optional[CronBlockerResponse] = None
     created_at: datetime
 
 
@@ -180,7 +208,7 @@ async def _dispatch_claimed_cron(job: Dict[str, Any]) -> str:
             user=principal, occurrence_key=occurrence_key,
         )
         if not item_id:
-            raise RuntimeError("Durable queue enqueue failed")
+            raise CronEnqueueUnavailableError("Durable queue enqueue failed")
         logger.info(
             "automation.cron.enqueued",
             extra={
@@ -202,13 +230,30 @@ async def _dispatch_claimed_cron(job: Dict[str, Any]) -> str:
     return _terminal_dispatch_status(result, job_type=job_type, target_id=target_id)
 
 
+def _occurrence_correlation_id(job: Dict[str, Any]) -> str:
+    """Return a bounded correlation reference for a claimed cron occurrence."""
+    due_at = job.get("next_run_at")
+    if isinstance(due_at, datetime) and due_at.tzinfo is not None and job.get("created_by"):
+        try:
+            key = scheduled_occurrence_key(
+                tenant_id=str(job["tenant_id"]),
+                owner_id=str(job["created_by"]),
+                source_id=str(job["id"]),
+                due_at=due_at,
+            )
+            return f"automation:{key}"
+        except Exception:
+            pass
+    return new_cron_error_correlation_id()
+
+
 async def _handle_claimed_cron_job(
     repository, job: Dict[str, Any], worker_id: str,
 ) -> None:
     """Execute one claimed cron occurrence and durably record its outcome."""
     cron_id = str(job["id"])
     claim_token = str(job.get("claim_token") or "")
-    error: Optional[str] = None
+    correlation_id = _occurrence_correlation_id(job)
     try:
         receipt = await run_with_cron_claim_heartbeat(
             repository,
@@ -219,18 +264,30 @@ async def _handle_claimed_cron_job(
         # An interrupted occurrence was not completed. Retain its fenced lease
         # so recovery can reclaim it after expiry.
         raise
-    except AutomationTaskAwaitingReview as exc:
+    except AutomationTaskAwaitingReview:
         # The previous deliverable is terminal but acceptance is a separate
         # act. The schedule must not stall silently: advance to the next
-        # occurrence and record the blocked outcome with its reason.
-        blocked = f"blocked: awaiting review — {exc}"[:4000]
+        # occurrence, record the blocked outcome, and preserve `last_run_at`
+        # because no execution ran for this occurrence.
+        outcome = build_cron_outcome(
+            "blocked_awaiting_review",
+            correlation_id=correlation_id,
+            target_status="ReviewRequired",
+        )
+        sanitized_error = format_sanitized_last_error(outcome)
         next_run_at = next_cron_run(
             str(job["schedule"]),
             now=datetime.now(timezone.utc),
             timezone_id=str(job.get("timezone_id") or "UTC"),
         )
         advanced = await repository.complete_cron_claim(
-            cron_id, claim_token, next_run_at=next_run_at, last_error=blocked,
+            cron_id,
+            claim_token,
+            next_run_at=next_run_at,
+            last_error=sanitized_error,
+            executed=False,
+            delivered=False,
+            last_outcome=outcome,
         )
         logger.warning(
             "automation.cron.occurrence.blocked",
@@ -238,43 +295,74 @@ async def _handle_claimed_cron_job(
                 "cron_id": cron_id,
                 "tenant_id": job["tenant_id"],
                 "worker_id": worker_id,
+                "correlation_id": correlation_id,
+                "reason_code": outcome["reason_code"],
                 "advanced": advanced,
             },
         )
         return
     except Exception as exc:
         # Unknown or failed admission is not a terminal receipt. Preserve the
-        # occurrence for lease-expiry recovery and record why it failed.
-        error = f"{type(exc).__name__}: {exc}"[:4000]
+        # occurrence for lease-expiry recovery and record only a sanitized
+        # reason code + correlation reference (never raw exception text).
+        error_ref = new_cron_error_correlation_id()
+        outcome, sanitized_error = classify_cron_dispatch_exception(
+            exc,
+            correlation_id=error_ref,
+        )
         logger.exception(
             "automation.cron.dispatch.failed",
             extra={
                 "cron_id": cron_id,
                 "tenant_id": job["tenant_id"],
                 "worker_id": worker_id,
+                "correlation_id": error_ref,
+                "reason_code": outcome["reason_code"],
             },
         )
         try:
             await repository.record_cron_claim_error(
-                cron_id, claim_token, error=error,
+                cron_id,
+                claim_token,
+                error=sanitized_error,
+                last_outcome=outcome,
             )
         except Exception:
             logger.exception(
                 "automation.cron.error_record.failed",
-                extra={"cron_id": cron_id},
+                extra={"cron_id": cron_id, "correlation_id": error_ref},
             )
         return
 
     if job["action"] == "enqueue":
         if not isinstance(receipt, str) or not receipt:
             return
+        executed = False
+        delivered = False
+        outcome = build_cron_outcome(
+            "occurrence_enqueued",
+            correlation_id=correlation_id,
+        )
+        error = format_sanitized_last_error(outcome)
     else:
         if not isinstance(receipt, str) or receipt not in {
             "ReviewRequired", "Success", "Rejected", "Failed",
         }:
             return
-        if receipt in {"Failed", "Rejected"}:
-            error = f"scheduled_target_{receipt.lower()}"
+        executed = True
+        delivered = receipt == "Success"
+        reason_by_receipt = {
+            "Success": "scheduled_execution_succeeded",
+            "ReviewRequired": "deliverable_awaiting_review",
+            "Failed": "scheduled_target_failed",
+            "Rejected": "scheduled_target_rejected",
+        }
+        outcome = build_cron_outcome(
+            reason_by_receipt[receipt],
+            correlation_id=correlation_id,
+            target_status=receipt,
+        )
+        error = format_sanitized_last_error(outcome)
 
     # Durable enqueue or terminal execution evidence permits advancing
     # recurrence. Neither is independent proof of goal attainment.
@@ -288,6 +376,9 @@ async def _handle_claimed_cron_job(
         claim_token,
         next_run_at=next_run_at,
         last_error=error,
+        executed=executed,
+        delivered=delivered,
+        last_outcome=outcome,
     )
     if not completed:
         logger.error(
@@ -296,6 +387,7 @@ async def _handle_claimed_cron_job(
                 "cron_id": cron_id,
                 "claim_token": claim_token,
                 "worker_id": worker_id,
+                "correlation_id": correlation_id,
             },
         )
 

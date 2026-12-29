@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 
-import { Clock, PlusCircle, Trash2, AlertTriangle, Info } from "lucide-react";
+import { Clock, PlusCircle, Trash2, AlertTriangle, Info, CheckCircle2, Eye, SlidersHorizontal, FileCheck2 } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue, SelectGroup, SelectLabel, SelectSeparator } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
@@ -17,31 +17,133 @@ import { AutomationListNotice } from "@/components/automation/AutomationListNoti
 import { AutomationWorkflowHeader } from "@/components/automation/AutomationWorkflowHeader";
 import { ApiError, apiClient } from "@/lib/api";
 
+export interface CronOutcome {
+  status: string;
+  reason_code: string;
+  summary: string;
+  correlation_id?: string | null;
+  target_status?: string | null;
+  recorded_at?: string | null;
+}
+
+export interface CronBlocker {
+  code: string;
+  title: string;
+  summary: string;
+  recommended_action: string;
+  correlation_id?: string | null;
+}
+
+export interface CronTargetAction {
+  cronId: string;
+  type: string;
+  targetId: string;
+  taskName?: string;
+}
+
 interface CronJob {
   id: string;
-  name: string;
+  name?: string;
   schedule: string;
-  target_id: string;
+  timezone_id?: string;
+  local_time?: string | null;
+  targetId?: string;
+  target_id?: string;
   type: string;
+  action?: string;
   enabled: boolean;
   created_at: string;
-  updated_at: string;
+  updated_at?: string;
   taskName?: string;
   nextRun?: string;
+  last_scheduled_occurrence_at?: string | null;
   last_run_at?: string | null;
+  last_successful_delivery_at?: string | null;
   last_error?: string | null;
+  last_outcome?: CronOutcome | null;
+  current_blocker?: CronBlocker | null;
 }
 
 interface Task {
   id: string;
   name: string;
+  status?: string;
+  executionId?: string | null;
+  reviewedAt?: string | null;
   [key: string]: unknown;
 }
 
 interface Sequence {
   id: string;
   name: string;
+  status?: string;
   [key: string]: unknown;
+}
+
+function formatTimestamp(value?: string | null, fallback = "Not recorded"): string {
+  if (!value) return fallback;
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return value;
+  return parsed.toLocaleString();
+}
+
+function formatNextOccurrence(nextRun?: string, enabled?: boolean): string {
+  if (enabled === false || nextRun === "Disabled") return "Paused";
+  if (!nextRun) return "Not scheduled";
+  const parsed = new Date(nextRun);
+  if (Number.isNaN(parsed.getTime())) return nextRun;
+  return parsed.toLocaleString();
+}
+
+function resolveBlocker(job: CronJob, targetTask?: Task): CronBlocker | null {
+  const backendBlocker = job.current_blocker ?? null;
+  if (
+    backendBlocker &&
+    (backendBlocker.code === "blocked_awaiting_review" ||
+      backendBlocker.code === "deliverable_awaiting_review") &&
+    targetTask &&
+    targetTask.status &&
+    targetTask.status !== "ReviewRequired"
+  ) {
+    return null;
+  }
+  if (backendBlocker) {
+    return backendBlocker;
+  }
+  if (targetTask?.status === "ReviewRequired") {
+    return {
+      code: "deliverable_awaiting_review",
+      title: "Awaiting your review",
+      summary: "The previous deliverable is ready for review before the next scheduled occurrence.",
+      recommended_action: "review_deliverable",
+      correlation_id: null,
+    };
+  }
+  if (job.last_error) {
+    const lower = job.last_error.toLowerCase();
+    if (lower.startsWith("blocked: awaiting review") || lower.startsWith("blocked_awaiting_review")) {
+      return {
+        code: "blocked_awaiting_review",
+        title: "Awaiting your review",
+        summary: "The previous deliverable is ready for review. The scheduled occurrence was skipped.",
+        recommended_action: "review_deliverable",
+        correlation_id: null,
+      };
+    }
+    if (
+      job.last_error !== "scheduled_target_failed" &&
+      job.last_error !== "scheduled_target_rejected"
+    ) {
+      return {
+        code: "scheduled_dispatch_failed",
+        title: "Dispatch error",
+        summary: "The scheduled occurrence could not be dispatched due to an internal error.",
+        recommended_action: "inspect_execution",
+        correlation_id: null,
+      };
+    }
+  }
+  return null;
 }
 
 /**
@@ -80,8 +182,12 @@ async function loadCronJobsWithRetry(isCurrent: () => boolean): Promise<CronJob[
 
 export default function CronJobsPage({
   refreshVersion = 0,
+  onReviewTarget,
+  onInspectExecution,
 }: {
   refreshVersion?: number;
+  onReviewTarget?: (target: CronTargetAction) => void;
+  onInspectExecution?: (target: CronTargetAction) => void;
 } = {}) {
 
   const [jobs, setJobs] = useState<CronJob[]>([]);
@@ -89,6 +195,7 @@ export default function CronJobsPage({
   const [sequences, setSequences] = useState<Sequence[]>([]);
   const [loading, setLoading] = useState(true);
   const [fetchError, setFetchError] = useState(false);
+  const [expandedManageId, setExpandedManageId] = useState<string | null>(null);
   const { isAuthenticated, isLoading: isAuthLoading, user } = useAuth();
   const principal = isAuthenticated && user?.tenant_id && user.user_id
     ? JSON.stringify([user.tenant_id, user.user_id])
@@ -203,6 +310,7 @@ export default function CronJobsPage({
     setTaskName("");
     setSchedule("");
     setType("Sequence");
+    setExpandedManageId(null);
   }, [principal]);
 
   const verifiedJobs = jobsOwner === principal && !!principal;
@@ -252,6 +360,7 @@ export default function CronJobsPage({
     try {
       await apiClient.delete(`/api/automation/cron/${id}`);
       if (currentPrincipal.current !== actionPrincipal) return;
+      setExpandedManageId((current) => (current === id ? null : current));
       fetchJobs();
     } catch (error) {
       console.error("Failed to delete cron job", error);
@@ -300,29 +409,52 @@ export default function CronJobsPage({
           ) : jobs.length === 0 ? (
             <AutomationListNotice kind="empty" message="No cron jobs configured yet." />
           ) : null}
-          {!isAuthLoading && isAuthenticated && !loading && !fetchError && verifiedJobs && jobs.map((job, index) => (
+          {!isAuthLoading && isAuthenticated && !loading && !fetchError && verifiedJobs && jobs.map((job, index) => {
+            const resolvedTargetId = job.targetId || job.target_id || "";
+            const targetTask = job.type === "Task" && resolvedTargetId
+              ? visibleTasks.find((t) => t.id === resolvedTargetId)
+              : undefined;
+            const activeBlocker = resolveBlocker(job, targetTask);
+            const isAwaitingReview = activeBlocker?.recommended_action === "review_deliverable";
+            const deliveryTimestamp =
+              job.last_successful_delivery_at ||
+              (targetTask?.status === "Success" ? targetTask.reviewedAt : null) ||
+              null;
+            const displayName = job.taskName || job.name || "Unnamed Task";
+            const targetAction: CronTargetAction | null = resolvedTargetId
+              ? { cronId: job.id, type: job.type, targetId: resolvedTargetId, taskName: displayName }
+              : null;
+            const manageOpen = expandedManageId === job.id;
+
+            return (
             <Card className="karen-automation-card" key={job.id || index}>
-              <CardHeader>
+              <CardHeader className="pb-3">
                  <div className="flex flex-wrap items-start justify-between gap-3">
-                   <div>
-                     <CardTitle className="text-base flex items-center">
-                         <Badge variant="outline" className="mr-3 text-sm font-mono">{job.schedule}</Badge>
-                         {job.taskName || 'Unnamed Task'}
-                         <Badge variant={job.type === 'Sequence' ? "default" : "secondary"} className="ml-3 text-xs">{job.type}</Badge>
+                   <div className="min-w-0 flex-1 space-y-1">
+                     <CardTitle className="text-base flex flex-wrap items-center gap-2">
+                         <Badge variant="outline" className="text-sm font-mono">{job.schedule}</Badge>
+                         <span>{displayName}</span>
+                         <Badge variant={job.type === 'Sequence' ? "default" : "secondary"} className="text-xs">{job.type}</Badge>
+                         {!job.enabled && <Badge variant="outline" className="text-xs">Paused</Badge>}
                      </CardTitle>
-                     <CardDescription className="text-xs mt-1">
-                         Next scheduled run: {job.nextRun || 'Not scheduled'}
-                     </CardDescription>
-                     {job.last_run_at && (
-                       <CardDescription className="text-xs mt-1">
-                         Last run: {new Date(job.last_run_at).toLocaleString()}
-                       </CardDescription>
-                     )}
-                     {job.last_error && (
-                       <p role="status" className="mt-1 text-xs text-amber-700 break-words dark:text-amber-400">
-                         Last outcome: {job.last_error}
-                       </p>
-                     )}
+                     <dl className="grid grid-cols-1 gap-x-6 gap-y-1 pt-1 text-xs text-muted-foreground sm:grid-cols-2">
+                       <div>
+                         <dt className="inline font-medium text-foreground">Next occurrence: </dt>
+                         <dd className="inline">{formatNextOccurrence(job.nextRun, job.enabled)}</dd>
+                       </div>
+                       <div>
+                         <dt className="inline font-medium text-foreground">Last scheduled occurrence: </dt>
+                         <dd className="inline">{formatTimestamp(job.last_scheduled_occurrence_at, "Not evaluated yet")}</dd>
+                       </div>
+                       <div>
+                         <dt className="inline font-medium text-foreground">Last actual execution: </dt>
+                         <dd className="inline">{formatTimestamp(job.last_run_at, "Not executed yet")}</dd>
+                       </div>
+                       <div>
+                         <dt className="inline font-medium text-foreground">Last successful delivery: </dt>
+                         <dd className="inline">{formatTimestamp(deliveryTimestamp, "None yet")}</dd>
+                       </div>
+                     </dl>
                    </div>
                   <div className="flex flex-wrap items-center gap-1">
                       <Switch 
@@ -330,14 +462,115 @@ export default function CronJobsPage({
                         onCheckedChange={() => handleToggle(job.id, job.enabled)}
                         aria-label={`Toggle ${job.taskName || job.name} schedule`}
                       />
-                      <Button variant="ghost" size="icon" onClick={() => handleDelete(job.id)}>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        aria-label={`Delete ${displayName} schedule`}
+                        onClick={() => handleDelete(job.id)}
+                      >
                         <Trash2 className="h-4 w-4 text-muted-foreground hover:text-destructive" />
                       </Button>
                   </div>
                 </div>
               </CardHeader>
+              <CardContent className="space-y-3 pt-0 text-xs">
+                {activeBlocker ? (
+                  <div
+                    role="status"
+                    className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 space-y-1.5"
+                  >
+                    <p className="font-semibold text-amber-800 dark:text-amber-300">
+                      Current blocker: {activeBlocker.title}
+                    </p>
+                    <p className="text-foreground break-words">
+                      {activeBlocker.summary}
+                    </p>
+                    {activeBlocker.correlation_id && activeBlocker.recommended_action !== "review_deliverable" && (
+                      <p className="font-mono text-[11px] text-muted-foreground">
+                        Reference: {activeBlocker.correlation_id}
+                      </p>
+                    )}
+                  </div>
+                ) : job.last_outcome ? (
+                  <p role="status" className="flex items-center gap-1.5 text-muted-foreground">
+                    {job.last_outcome.status === "delivered" && (
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    )}
+                    <span>Last outcome: {job.last_outcome.summary}</span>
+                  </p>
+                ) : null}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {isAwaitingReview && onReviewTarget && targetAction && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="default"
+                      onClick={() => onReviewTarget(targetAction)}
+                    >
+                      <FileCheck2 className="mr-1.5 h-3.5 w-3.5" />
+                      Review deliverable
+                    </Button>
+                  )}
+                  {onInspectExecution && targetAction && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => onInspectExecution(targetAction)}
+                    >
+                      <Eye className="mr-1.5 h-3.5 w-3.5" />
+                      View execution
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    aria-expanded={manageOpen}
+                    onClick={() => setExpandedManageId(manageOpen ? null : job.id)}
+                  >
+                    <SlidersHorizontal className="mr-1.5 h-3.5 w-3.5" />
+                    Manage schedule
+                  </Button>
+                </div>
+
+                {manageOpen && (
+                  <div className="rounded-lg border bg-muted/30 p-3 space-y-2 text-muted-foreground">
+                    <div className="flex flex-wrap gap-x-4 gap-y-1">
+                      <span>Timezone: <strong className="text-foreground">{job.timezone_id || "UTC"}</strong></span>
+                      {job.local_time && (
+                        <span>Local time: <strong className="text-foreground">{job.local_time}</strong></span>
+                      )}
+                      <span>Action: <strong className="text-foreground">{job.action || "execute"}</strong></span>
+                      {resolvedTargetId && (
+                        <span className="font-mono">Target: {resolvedTargetId}</span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => handleToggle(job.id, job.enabled)}
+                      >
+                        {job.enabled ? "Pause schedule" : "Resume schedule"}
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="destructive"
+                        onClick={() => handleDelete(job.id)}
+                      >
+                        Delete schedule
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </CardContent>
             </Card>
-          ))}
+            );
+          })}
         </div>
 
         {/* Create New Cron Job Form */}

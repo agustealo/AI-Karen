@@ -366,6 +366,24 @@ async def review_saved_task(
     )
     if reviewed is None:
         raise AutomationReviewConflict("The task attempt was already reviewed or replaced")
+    sync_cron = getattr(repo, "sync_cron_after_task_review", None)
+    if callable(sync_cron):
+        try:
+            await sync_cron(
+                task_id,
+                tenant_id,
+                created_by=user_id,
+                decision=decision,
+            )
+        except Exception:
+            logger.warning(
+                "automation.task.review_cron_sync_failed",
+                extra={
+                    "task_id": task_id, "tenant_id": tenant_id,
+                    "user_id": user_id, "decision": decision,
+                },
+                exc_info=True,
+            )
     logger.info(
         "automation.task.review_decided",
         extra={

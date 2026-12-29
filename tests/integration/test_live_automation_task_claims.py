@@ -877,11 +877,12 @@ async def test_live_postgres_cron_lease_expiry_reclaims_and_fences_old_worker(mo
             """
         )
         created = True
-        migration = (
-            root / "supabase/migrations/"
-            "20261113010000_49_automation_cron_timezone_identity.sql"
-        ).read_text(encoding="utf-8")
-        await connection.execute(migration)
+        for migration_file in (
+            "20261113010000_49_automation_cron_timezone_identity.sql",
+            "20261229010000_98_automation_cron_outcome_integrity.sql",
+        ):
+            migration = (root / "supabase/migrations" / migration_file).read_text(encoding="utf-8")
+            await connection.execute(migration)
         await connection.execute(
             """
             ALTER TABLE public.automation_cron_jobs ENABLE ROW LEVEL SECURITY;
@@ -1247,10 +1248,13 @@ async def test_live_postgres_chat_daily_commit_replay_ownership_and_rollback(mon
             """
         )
         cron_table_created = True
-        await connection.execute(
-            (root / "20261113010000_49_automation_cron_timezone_identity.sql")
-            .read_text(encoding="utf-8")
-        )
+        for cron_migration in (
+            "20261113010000_49_automation_cron_timezone_identity.sql",
+            "20261229010000_98_automation_cron_outcome_integrity.sql",
+        ):
+            await connection.execute(
+                (root / cron_migration).read_text(encoding="utf-8")
+            )
         for table in ("automation_tasks", "automation_cron_jobs"):
             await connection.execute(
                 f"""

@@ -26,6 +26,11 @@ from ai_karen_engine.core.runtime.automation_receipt_contract import (
 from ai_karen_engine.core.runtime.outcome.contracts import UserFeedbackType, UserOutcome
 from ai_karen_engine.core.runtime.outcome.store import PostgresOutcomeStore
 from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
+from ai_karen_engine.services.automation.cron_outcomes import (
+    build_cron_outcome,
+    derive_cron_blocker,
+    normalize_cron_outcome_for_consumer,
+)
 
 _CRON_LEASE_SECONDS = 900
 
@@ -266,6 +271,11 @@ def _cron_row(row: Any) -> Dict[str, Any]:
     wall_time = data.get("local_time")
     if isinstance(wall_time, clock_time):
         wall_time = wall_time.strftime("%H:%M:%S")
+    last_outcome, sanitized_error = normalize_cron_outcome_for_consumer(
+        data.get("last_outcome"),
+        data.get("last_error"),
+    )
+    current_blocker = derive_cron_blocker(last_outcome)
     return {
         "id": data["cron_id"],
         "taskName": data["task_name"],
@@ -280,8 +290,12 @@ def _cron_row(row: Any) -> Dict[str, Any]:
         "action": data["action"],
         "nextRun": next_run.isoformat() if enabled and next_run else "Disabled",
         "next_run_at": next_run,
+        "last_scheduled_occurrence_at": data.get("last_scheduled_occurrence_at"),
         "last_run_at": data.get("last_run_at"),
-        "last_error": data.get("last_error"),
+        "last_successful_delivery_at": data.get("last_successful_delivery_at"),
+        "last_error": sanitized_error,
+        "last_outcome": last_outcome,
+        "current_blocker": current_blocker,
         "claim_token": str(data["claim_token"]) if data.get("claim_token") else None,
         "created_at": data["created_at"],
         "updated_at": data["updated_at"],
@@ -2645,7 +2659,11 @@ class SqlAutomationRepository:
         *,
         next_run_at: datetime,
         last_error: Optional[str] = None,
+        executed: bool = True,
+        delivered: bool = False,
+        last_outcome: Optional[Dict[str, Any]] = None,
     ) -> bool:
+        outcome_json = json.dumps(last_outcome) if last_outcome is not None else None
         async with async_transaction_scope() as session:
             await session.execute(text("SELECT set_config('app.scheduler_worker', '1', true)"))
             result = await session.execute(
@@ -2653,8 +2671,14 @@ class SqlAutomationRepository:
                     """
                     UPDATE public.automation_cron_jobs
                     SET next_run_at = :next_run_at,
-                        last_run_at = now(),
+                        last_scheduled_occurrence_at = now(),
+                        last_run_at = CASE WHEN :executed THEN now() ELSE last_run_at END,
+                        last_successful_delivery_at = CASE
+                            WHEN :delivered THEN now()
+                            ELSE last_successful_delivery_at
+                        END,
                         last_error = :last_error,
+                        last_outcome = CAST(:last_outcome AS jsonb),
                         claim_token = NULL,
                         claimed_by = NULL,
                         claimed_at = NULL,
@@ -2670,34 +2694,110 @@ class SqlAutomationRepository:
                     "cron_id": cron_id,
                     "claim_token": claim_token,
                     "next_run_at": next_run_at,
+                    "executed": bool(executed),
+                    "delivered": bool(delivered),
                     "last_error": last_error,
+                    "last_outcome": outcome_json,
                 },
             )
             return result.scalar_one_or_none() is not None
 
     async def record_cron_claim_error(
-        self, cron_id: str, claim_token: str, *, error: str,
+        self,
+        cron_id: str,
+        claim_token: str,
+        *,
+        error: str,
+        last_outcome: Optional[Dict[str, Any]] = None,
     ) -> bool:
-        """Record why a claimed occurrence could not be admitted.
+        """Record a sanitized reason why a claimed occurrence could not be admitted.
 
         Informational only: the fenced lease is preserved so the occurrence
-        can still be reclaimed after expiry for recovery.
+        can still be reclaimed after expiry for recovery. `last_run_at` and
+        `last_successful_delivery_at` are intentionally left untouched.
         """
+        outcome_json = json.dumps(last_outcome) if last_outcome is not None else None
         async with async_transaction_scope() as session:
             await session.execute(text("SELECT set_config('app.scheduler_worker', '1', true)"))
             result = await session.execute(
                 text(
                     """
                     UPDATE public.automation_cron_jobs
-                    SET last_error = :error, updated_at = now()
+                    SET last_scheduled_occurrence_at = now(),
+                        last_error = :error,
+                        last_outcome = COALESCE(CAST(:last_outcome AS jsonb), last_outcome),
+                        updated_at = now()
                     WHERE cron_id = :cron_id
                       AND claim_token = CAST(:claim_token AS uuid)
                     RETURNING cron_id
                     """
                 ),
-                {"cron_id": cron_id, "claim_token": claim_token, "error": error},
+                {
+                    "cron_id": cron_id,
+                    "claim_token": claim_token,
+                    "error": error,
+                    "last_outcome": outcome_json,
+                },
             )
             return result.scalar_one_or_none() is not None
+
+    async def sync_cron_after_task_review(
+        self,
+        task_id: str,
+        tenant_id: str,
+        *,
+        created_by: str,
+        decision: str,
+    ) -> int:
+        """Reflect an owner's committed task review on matching task schedules."""
+        if decision not in {"approve", "reject"}:
+            raise ValueError("Invalid task review decision")
+        approved = decision == "approve"
+        outcome = build_cron_outcome(
+            "deliverable_reviewed_and_approved" if approved else "deliverable_reviewed_and_rejected",
+            target_status="Success" if approved else "Rejected",
+        )
+        outcome_json = json.dumps(outcome)
+        async with async_transaction_scope(tenant_id, user_id=created_by) as session:
+            result = await session.execute(
+                text(
+                    """
+                    UPDATE public.automation_cron_jobs
+                    SET last_successful_delivery_at = CASE
+                            WHEN :approved THEN now()
+                            ELSE last_successful_delivery_at
+                        END,
+                        last_outcome = CASE
+                            WHEN last_outcome->>'reason_code' IN ('blocked_awaiting_review', 'deliverable_awaiting_review')
+                              OR last_error LIKE 'blocked: awaiting review%'
+                              OR last_error LIKE 'blocked_awaiting_review%'
+                            THEN CAST(:reviewed_outcome AS jsonb)
+                            ELSE last_outcome
+                        END,
+                        last_error = CASE
+                            WHEN last_outcome->>'reason_code' IN ('blocked_awaiting_review', 'deliverable_awaiting_review')
+                              OR last_error LIKE 'blocked: awaiting review%'
+                              OR last_error LIKE 'blocked_awaiting_review%'
+                            THEN NULL
+                            ELSE last_error
+                        END,
+                        updated_at = now()
+                    WHERE tenant_id = CAST(:tenant_id AS uuid)
+                      AND created_by = CAST(:created_by AS uuid)
+                      AND job_type = 'Task'
+                      AND target_id = :task_id
+                    RETURNING cron_id
+                    """
+                ),
+                {
+                    "tenant_id": tenant_id,
+                    "created_by": created_by,
+                    "task_id": task_id,
+                    "approved": approved,
+                    "reviewed_outcome": outcome_json,
+                },
+            )
+            return len(result.fetchall())
 
     async def find_equivalent_cron(
         self,
