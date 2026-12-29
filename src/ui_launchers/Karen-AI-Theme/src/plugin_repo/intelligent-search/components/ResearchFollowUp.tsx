@@ -45,9 +45,9 @@ export function ResearchFollowUp({ response }: ResearchFollowUpProps) {
         <textarea id="research-follow-up" rows={2} maxLength={1000} value={question}
           onChange={(event: React.ChangeEvent<HTMLTextAreaElement>) => setQuestion(event.target.value)}
           placeholder="Ask about this investigation…"
-          className="min-h-11 w-full flex-1 rounded-xl border border-border/70 bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary" />
+          className="min-h-11 w-full flex-1 rounded-xl border border-border/70 bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent" />
         <button type="submit" disabled={!question.trim()}
-          className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-border/70 px-4 py-2 text-sm font-medium hover:bg-muted/60 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+          className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-border/70 px-4 py-2 text-sm font-medium hover:bg-muted/60 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
           <MessageSquarePlus className="h-4 w-4" aria-hidden="true" /> Ask in chat
         </button>
       </form>

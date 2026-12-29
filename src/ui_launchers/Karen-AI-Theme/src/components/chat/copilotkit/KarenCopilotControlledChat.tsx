@@ -122,6 +122,12 @@ function validSubmissionAbsence(value: unknown, id: string): boolean {
     receipt.status === "not_admitted" && receipt.submissionId === id;
 }
 
+function isHttpNotFoundError(value: unknown): boolean {
+  return value instanceof Error &&
+    (value as { name?: unknown }).name === "ApiError" &&
+    (value as { status?: unknown }).status === 404;
+}
+
 function sameRetainedContent(a: RetainedRetryDraft, b: RetainedRetryDraft): boolean {
   return a.text === b.text && a.attachmentReferences.length === b.attachmentReferences.length &&
     a.attachmentReferences.every((ref, index) => {
@@ -235,8 +241,8 @@ export function KarenCopilotControlledChat({
     draft, setText: setDraftText, readText: readDraftText, prepareEmptyDraft,
     attachments, updateAttachments,
     status: draftStatus, synced: draftSynced, failureStatus: draftFailureStatus, prepareSubmission,
-    prepareRevisionSubmission, prepareAttachmentSubmission, refreshSubmittedDraft,
-    readRetainedRetryDraft, retry, discardAndReload,
+    clearConsumedDraft, prepareRevisionSubmission, prepareAttachmentSubmission, refreshSubmittedDraft,
+    readRetainedRetryDraft, readVerifiedDraftRevision, retry, discardAndReload,
   } = useKarenPersistedDraft(conversationId);
   useLayoutEffect(() => {
     retryScope.current = isReady && revisionBoundSubmission && !recoveryRun && draftStatus === "ready" ? {} : null;
@@ -344,6 +350,7 @@ export function KarenCopilotControlledChat({
   // Presentation only: an explicit SDK invocation may fail before AG-UI
   // supplies a valid run ID. This is never backend run identity/stop authority.
   const sdkInvocationPending = useRef(false);
+  const runFailureRecorded = useRef(false);
   const mounted = useRef(true);
   const reportBusy = useCallback((busy: boolean) => {
     onBusyChange?.(busy);
@@ -391,12 +398,48 @@ export function KarenCopilotControlledChat({
     if (!isReady || typeof agent.subscribe !== "function") return;
     activeRunId.current = null;
     pendingStopId.current = null;
+    const handleRunFailure = (failure: unknown) => {
+      // Finalized may precede failed. Recover the observed ID only while
+      // the explicit invocation or that exact stop remains in flight.
+      const observed = observedRunId.current;
+      const failedRunId = activeRunId.current ?? (
+        observed !== null && (sdkInvocationPending.current ||
+          pendingStopId.current === observed || lastStopRunId.current === observed)
+          ? observed : null
+      );
+      const failedBeforeStart = failedRunId === null && sdkInvocationPending.current;
+      activeRunId.current = null;
+      // SDK may emit RUN_ERROR before RUN_STARTED, or resolve runAgent()
+      // instead of rejecting on a terminal stream failure. Report only
+      // while this consumer's explicit SDK invocation is in flight, or
+      // for an attested run ID. Never synthesize a backend run identity.
+      const unconfirmedStop = failedRunId !== null &&
+        (pendingStopId.current === failedRunId ||
+         lastStopRunId.current === failedRunId);
+      if (mounted.current && (failedRunId !== null || failedBeforeStart)) {
+        // Do not overwrite an already-recorded RUN_ERROR diagnostic/hold
+        // for this same invocation if transport teardown also triggers onRunFailed.
+        if (runFailureRecorded.current &&
+            finalityHoldRef.current?.conversationId === conversationId) {
+          return;
+        }
+        runFailureRecorded.current = true;
+        // A stop request never proves transcript finality. Suppress only
+        // ordinary transport failures caused by a stop, not explicit
+        // canonical uncertainty.
+        if (!holdUnverifiedRun(failure, failedRunId) &&
+            !unconfirmedStop && !finalityHoldRef.current) {
+          setError(getCopilotRunFailureMessage(failure));
+        }
+      }
+    };
     const subscription = agent.subscribe({
       onRunStartedEvent: ({ event }) => {
         // Run identity is received from authenticated AG-UI lifecycle events,
         // never the composer, local state, or guessed SDK stop arguments.
         if (event.threadId !== conversationId || !RUN_ID.test(event.runId)) return;
         runGeneration.current += 1;
+        runFailureRecorded.current = false;
         activeRunId.current = event.runId;
         observedRunId.current = event.runId;
         lastStopRunId.current = null;
@@ -405,35 +448,9 @@ export function KarenCopilotControlledChat({
         setCheckableRunId(null);
         if (!finalityHoldRef.current) setError(null);
       },
+      onRunErrorEvent: (failure: unknown) => { handleRunFailure(failure); },
       onRunFinalized: () => { activeRunId.current = null; },
-      onRunFailed: (failure: unknown) => {
-        // Finalized may precede failed. Recover the observed ID only while
-        // the explicit invocation or that exact stop remains in flight.
-        const observed = observedRunId.current;
-        const failedRunId = activeRunId.current ?? (
-          observed !== null && (sdkInvocationPending.current ||
-            pendingStopId.current === observed || lastStopRunId.current === observed)
-            ? observed : null
-        );
-        const failedBeforeStart = failedRunId === null && sdkInvocationPending.current;
-        activeRunId.current = null;
-        // SDK may emit RUN_ERROR before RUN_STARTED, or resolve runAgent()
-        // instead of rejecting on a terminal stream failure. Report only
-        // while this consumer's explicit SDK invocation is in flight, or
-        // for an attested run ID. Never synthesize a backend run identity.
-        const unconfirmedStop = failedRunId !== null &&
-          (pendingStopId.current === failedRunId ||
-           lastStopRunId.current === failedRunId);
-        if (mounted.current && (failedRunId !== null || failedBeforeStart)) {
-          // A stop request never proves transcript finality. Suppress only
-          // ordinary transport failures caused by a stop, not explicit
-          // canonical uncertainty.
-          if (!holdUnverifiedRun(failure, failedRunId) &&
-              !unconfirmedStop && !finalityHoldRef.current) {
-            setError(getCopilotRunFailureMessage(failure));
-          }
-        }
-      },
+      onRunFailed: (failure: unknown) => { handleRunFailure(failure); },
     });
     return () => {
       runGeneration.current += 1;
@@ -442,6 +459,7 @@ export function KarenCopilotControlledChat({
       lastStopRunId.current = null;
       observedRunId.current = null;
       sdkInvocationPending.current = false;
+      runFailureRecorded.current = false;
       submittedIdentity.current = null;
       subscription.unsubscribe();
     };
@@ -493,6 +511,7 @@ export function KarenCopilotControlledChat({
     setSubmissionPhase("preparing");
     reportBusy(true);
     setError(null);
+    setFinalityFeedback(null);
     // This is an explicit user gesture. Governed runs retain the original
     // verified draft revision until the backend atomically commits the turn.
     // Only legacy non-governed history uses the existing pre-run clear.
@@ -621,6 +640,7 @@ export function KarenCopilotControlledChat({
         // This flag is only for observing a terminal SDK error before
         // RUN_STARTED. It is not used for cancel, persistence, or tool policy.
         observedRunId.current = null;
+        runFailureRecorded.current = false;
         submittedIdentity.current = revisionBoundSubmission && RUN_ID.test(submissionId)
           ? { conversationId, submissionId } : null;
         sdkInvocationPending.current = true;
@@ -639,13 +659,15 @@ export function KarenCopilotControlledChat({
           // exact draft binding; no client defaults or fallback credentials.
           await copilotkit.runAgent(Object.keys(forwardedProps).length ? { agent, forwardedProps } : { agent });
         } catch (failure: unknown) {
-          if (mounted.current) {
+          if (mounted.current && !(runFailureRecorded.current &&
+              finalityHoldRef.current?.conversationId === conversationId)) {
             // addMessage already accepted this user turn. The SDK may have
             // transmitted or persisted it before the run failed, so putting
             // the same text back in the composer would invite an accidental
             // duplicate submission. Only pre-queue failures restore drafts.
             // Newer edits remain untouched; the user must inspect canonical
             // history before choosing whether to send again.
+            runFailureRecorded.current = true;
             if (!holdUnverifiedRun(failure, observedRunId.current) &&
                 !finalityHoldRef.current) {
               setError(getCopilotRunFailureMessage(failure));
@@ -653,6 +675,7 @@ export function KarenCopilotControlledChat({
           }
         } finally {
           sdkInvocationPending.current = false;
+          runFailureRecorded.current = false;
           submittedIdentity.current = null;
           if (revisionBoundSubmission && mounted.current && agent.threadId === conversationId) {
             // Neither SDK resolution nor RUN_ERROR is permission to clear a
@@ -730,10 +753,51 @@ export function KarenCopilotControlledChat({
     setRetryOffer(null);
     void (async () => {
       try {
-        const result: unknown = await apiClient.get<RunStatus>(
-          "/api/copilotkit/agent/default/" + (hold.submissionId ? "submissions/" : "runs/") +
-            conversationId + "/" + identity + "/status",
-        );
+        let result: unknown;
+        try {
+          result = await apiClient.get<RunStatus>(
+            "/api/copilotkit/agent/default/" + (hold.submissionId ? "submissions/" : "runs/") +
+              conversationId + "/" + identity + "/status",
+          );
+        } catch (statusError: unknown) {
+          if (!mounted.current || finalityHoldRef.current !== hold) return;
+          if (!hold.submissionId || !isHttpNotFoundError(statusError)) {
+            throw statusError;
+          }
+          // A governed send that failed before admission has no ledger row yet.
+          // Confirm absence explicitly via ?view=admission; a 404 alone never
+          // attests absence.
+          const admissionObservation: unknown = await apiClient.get(
+            "/api/copilotkit/agent/default/submissions/" + conversationId + "/" +
+              hold.submissionId + "/status?view=admission",
+          );
+          if (!mounted.current || finalityHoldRef.current !== hold ||
+              agent.threadId !== conversationId) return;
+          if (validSubmissionAbsence(admissionObservation, hold.submissionId)) {
+            if (!await refreshVerifiedHistory()) {
+              if (mounted.current && finalityHoldRef.current === hold) {
+                setFinalityFeedback("Run status was read, but saved history could not be verified. Sending remains blocked.");
+              }
+              return;
+            }
+            if (!mounted.current || finalityHoldRef.current !== hold ||
+                agent.threadId !== conversationId) return;
+            const refreshed = await refreshSubmittedDraft();
+            if (!mounted.current || finalityHoldRef.current !== hold ||
+                agent.threadId !== conversationId) return;
+            if (refreshed === false) {
+              setFinalityFeedback("Run status and saved history were checked, but the saved draft could not be verified. Sending remains blocked.");
+              return;
+            }
+            finalityHoldRef.current = null;
+            setFinalityHold(null);
+            retryAttempt.current = null;
+            setError(null);
+            setFinalityFeedback("No execution was admitted for this saved draft. Review the draft and select Send when ready.");
+            return;
+          }
+          result = admissionObservation;
+        }
         if (!mounted.current || finalityHoldRef.current !== hold) return;
         if (!validRunStatus(result)) throw new Error("Invalid run status");
         if (hold.submissionId && !validSubmissionStatus(result, hold.submissionId)) {
@@ -742,7 +806,11 @@ export function KarenCopilotControlledChat({
         // Interrupted is an expired lease observation, not a durable
         // terminal receipt. Orphaned work may still need operator recovery.
         if (!["completed", "failed", "cancelled"].includes(result.status)) {
-          setFinalityFeedback("No verified completion or confirmed failure is available. Sending remains blocked.");
+          setFinalityFeedback(
+            result.status === "running" || result.status === "cancelling"
+              ? "This run is still in progress. No verified completion or confirmed failure is available. Sending remains blocked."
+              : "No verified completion or confirmed failure is available. Sending remains blocked.",
+          );
           return;
         }
         if (!await refreshVerifiedHistory()) {
@@ -756,9 +824,26 @@ export function KarenCopilotControlledChat({
         if (hold.submissionId) {
           // The original draft may have retired since the initial failed
           // transport. Only the existing CAS hook can reconcile that state.
-          await refreshSubmittedDraft();
+          const draftRefreshed = await refreshSubmittedDraft();
           if (!mounted.current || finalityHoldRef.current !== hold ||
               agent.threadId !== conversationId) return;
+          if (draftRefreshed === false) {
+            setFinalityFeedback("Run status and saved history were checked, but the saved draft could not be verified. Sending remains blocked.");
+            return;
+          }
+        }
+        if (hold.submissionId && result.status === "completed" &&
+            typeof clearConsumedDraft === "function") {
+          // If canonical completion was attested and verified history was
+          // restored, clear any still-unretired draft matching this exact
+          // consumed submission via revision-fenced CAS.
+          const cleared = await clearConsumedDraft(hold.submissionId);
+          if (!mounted.current || finalityHoldRef.current !== hold ||
+              agent.threadId !== conversationId) return;
+          if (cleared === "failed") {
+            setFinalityFeedback("The run completed and saved history was restored, but the consumed draft could not be cleared. Sending remains blocked.");
+            return;
+          }
         }
         if (hold.submissionId && result.status !== "completed") {
           const id = hold.submissionId;
@@ -773,9 +858,9 @@ export function KarenCopilotControlledChat({
               agent.threadId !== conversationId) return;
           if (!snapshot) {
             const attempt = retryAttempt.current;
-            const identity = retryIdentity(id);
-            if (attempt?.hold === hold && identity) {
-              const successor = await readRetainedRetryDraft(identity.next);
+            const parsed = retryIdentity(id);
+            if (attempt?.hold === hold && parsed) {
+              const successor = await readRetainedRetryDraft(parsed.next);
               if (!mounted.current || finalityHoldRef.current !== hold || retryScope.current !== scope ||
                   agent.threadId !== conversationId) return;
               if (successor && sameRetainedContent(attempt.snapshot, successor)) {
@@ -790,9 +875,9 @@ export function KarenCopilotControlledChat({
                 if (causal && typeof causal === "object" && !Array.isArray(causal)) {
                   const observed = causal as Record<string, unknown>;
                   if (observed.submission_id === id && observed.eligible === false &&
-                      observed.prepared_revision === identity.revision + 1 &&
+                      observed.prepared_revision === parsed.revision + 1 &&
                       observed.prepared_current === true) {
-                    const verified = await readRetainedRetryDraft(identity.next);
+                    const verified = await readRetainedRetryDraft(parsed.next);
                     if (!mounted.current || finalityHoldRef.current !== hold || retryScope.current !== scope ||
                         agent.threadId !== conversationId || agent.isRunning) return;
                     if (verified && sameRetainedContent(attempt.snapshot, verified)) {
@@ -809,12 +894,12 @@ export function KarenCopilotControlledChat({
                 // observation may establish another recovery hold.
                 try {
                   const nextStatus: unknown = await apiClient.get(
-                    "/api/copilotkit/agent/default/submissions/" + conversationId + "/" + identity.next + "/status",
+                    "/api/copilotkit/agent/default/submissions/" + conversationId + "/" + parsed.next + "/status",
                   );
                   if (!mounted.current || finalityHoldRef.current !== hold || retryScope.current !== scope ||
                       agent.threadId !== conversationId) return;
-                  if (validSubmissionStatus(nextStatus, identity.next)) {
-                    const nextHold = { conversationId, runId: null, submissionId: identity.next };
+                  if (validSubmissionStatus(nextStatus, parsed.next)) {
+                    const nextHold = { conversationId, runId: null, submissionId: parsed.next };
                     finalityHoldRef.current = nextHold;
                     setFinalityHold(nextHold);
                     retryAttempt.current = null;
@@ -827,6 +912,89 @@ export function KarenCopilotControlledChat({
                 }
                 setFinalityFeedback("A newer saved draft with matching content was verified, but the retry receipt is unavailable. Sending remains blocked; reopen the conversation to review the saved draft.");
                 return;
+              }
+            } else if (parsed) {
+              if (!draftSynced) {
+                setFinalityFeedback("Draft changes are still saving. Wait for saving to finish, then check run status again.");
+                return;
+              }
+              // When the prior run is confirmed terminal and no local retry
+              // mutation is uncertain, check whether the saved draft already
+              // moved cleanly to a newer revision (edited, cleared, or prepared
+              // in another tab).
+              const currentDraft = await readRetainedRetryDraft();
+              if (!mounted.current || finalityHoldRef.current !== hold || retryScope.current !== scope ||
+                  agent.threadId !== conversationId || agent.isRunning) return;
+              const currentParsed = currentDraft ? retryIdentity(currentDraft.submissionId) : null;
+              if (currentDraft && currentParsed && currentParsed.revision > parsed.revision) {
+                if (currentDraft.submissionId === parsed.next) {
+                  try {
+                    const causal: unknown = await apiClient.get(
+                      "/api/copilotkit/agent/default/draft-retry/" + conversationId + "/" + id,
+                    );
+                    if (!mounted.current || finalityHoldRef.current !== hold || retryScope.current !== scope ||
+                        agent.threadId !== conversationId || agent.isRunning) return;
+                    if (causal && typeof causal === "object" && !Array.isArray(causal)) {
+                      const observed = causal as Record<string, unknown>;
+                      if (observed.submission_id === id && observed.eligible === false &&
+                          observed.prepared_revision === parsed.revision + 1 &&
+                          observed.prepared_current === true) {
+                        const verified = await readRetainedRetryDraft(parsed.next);
+                        if (!mounted.current || finalityHoldRef.current !== hold || retryScope.current !== scope ||
+                            agent.threadId !== conversationId || agent.isRunning) return;
+                        if (verified && sameRetainedContent(currentDraft, verified)) {
+                          finalityHoldRef.current = null;
+                          setFinalityHold(null);
+                          retryAttempt.current = null;
+                          setError(null);
+                          setFinalityFeedback("Retry preparation was recovered and verified. Review the draft and select Send when ready.");
+                          return;
+                        }
+                      }
+                    }
+                  } catch {
+                    if (!mounted.current || finalityHoldRef.current !== hold || retryScope.current !== scope ||
+                        agent.threadId !== conversationId || agent.isRunning) return;
+                  }
+                }
+                const newerObservation: unknown = await apiClient.get(
+                  "/api/copilotkit/agent/default/submissions/" + conversationId + "/" +
+                    currentDraft.submissionId + "/status?view=admission",
+                );
+                if (!mounted.current || finalityHoldRef.current !== hold || retryScope.current !== scope ||
+                    agent.threadId !== conversationId || agent.isRunning) return;
+                if (validSubmissionStatus(newerObservation, currentDraft.submissionId)) {
+                  const nextHold = { conversationId, runId: null, submissionId: currentDraft.submissionId };
+                  finalityHoldRef.current = nextHold;
+                  setFinalityHold(nextHold);
+                  retryAttempt.current = null;
+                  setFinalityFeedback("A newer saved submission was verified. Check its status and history before sending.");
+                  return;
+                }
+                if (validSubmissionAbsence(newerObservation, currentDraft.submissionId)) {
+                  const verified = await readRetainedRetryDraft(currentDraft.submissionId);
+                  if (!mounted.current || finalityHoldRef.current !== hold || retryScope.current !== scope ||
+                      agent.threadId !== conversationId || agent.isRunning) return;
+                  if (verified && sameRetainedContent(currentDraft, verified)) {
+                    finalityHoldRef.current = null;
+                    setFinalityHold(null);
+                    retryAttempt.current = null;
+                    setError(null);
+                    setFinalityFeedback("The previous run ended and your draft has moved to a newer revision. Review it and select Send when ready.");
+                    return;
+                  }
+                }
+              } else if (!currentDraft && typeof readVerifiedDraftRevision === "function") {
+                const verifiedRevision = readVerifiedDraftRevision();
+                if (verifiedRevision && verifiedRevision.isEmpty &&
+                    verifiedRevision.revision > parsed.revision) {
+                  finalityHoldRef.current = null;
+                  setFinalityHold(null);
+                  retryAttempt.current = null;
+                  setError(null);
+                  setFinalityFeedback("Run status and saved history were checked. Review the restored conversation before sending a new message.");
+                  return;
+                }
               }
             }
             setFinalityFeedback("The original saved draft could not be verified. Sending remains blocked.");
@@ -861,7 +1029,8 @@ export function KarenCopilotControlledChat({
       }
     })();
   }, [agent, conversationId, refreshVerifiedHistory, refreshSubmittedDraft,
-    readRetainedRetryDraft, attachmentDraftSubmission]);
+    clearConsumedDraft, readRetainedRetryDraft, readVerifiedDraftRevision,
+    draftSynced, attachmentDraftSubmission]);
 
   const prepareFailedRetry = useCallback(() => {
     const hold = finalityHoldRef.current;

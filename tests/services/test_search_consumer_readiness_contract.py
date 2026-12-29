@@ -20,11 +20,17 @@ def test_search_workspace_has_readable_default_and_adjustable_details():
     # column is width-bounded with the 16px/26px body measure.
     assert "useState(true)" in ui
     assert "useContainerWidth" in ui
-    assert "INSPECTOR_MIN_WIDTH" in ui
+    assert "deriveInvestigationLayout" in ui
     assert "Details width" in ui
     assert "setShowDetails" in ui
-    assert "min={240}" in ui and "max={360}" in ui
+    assert "INVESTIGATION_LAYOUT.inspectorMinWidth" in ui
+    assert "max={maxInspectorWidth}" in ui
     assert "max-w-3xl" in ui
+    layout = (ROOT / "src/ui_launchers/Karen-AI-Theme/src/plugin_repo/intelligent-search/services/investigationLayout.ts").read_text(encoding="utf-8")
+    assert "readingMinWidth: 540" in layout
+    assert "inspectorDefaultWidth: 288" in layout
+    assert "inspectorMinWidth: 240" in layout
+    assert "inspectorMaxWidth: 360" in layout
     assert "text-base leading-[26px]" in ui
     assert "No search evidence retrieved" in ui
 
