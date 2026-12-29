@@ -190,17 +190,17 @@ export function useKarenPersistedDraft(conversationId: string) {
     return true;
   }, [setText]);
 
-  const refresh = useCallback(async (force = false) => {
+  const refresh = useCallback(async (force = false): Promise<boolean> => {
     if (!activeRef.current || busyRef.current ||
-        (dirtyRef.current && !force)) return;
+        (dirtyRef.current && !force)) return false;
     const generation = generationRef.current;
     const readSequence = ++readSequenceRef.current;
     try {
       const response: unknown = await apiClient.get<DraftRecord>(endpoint + "?include_attachments=true");
       if (!activeRef.current || generationRef.current !== generation ||
-          readSequenceRef.current !== readSequence) return;
+          readSequenceRef.current !== readSequence) return false;
       if (!validDraft(response)) throw new Error("Invalid server draft receipt");
-      if (dirtyRef.current && !force) return;
+      if (dirtyRef.current && !force) return false;
       const saved = response as DraftRecord;
       const knownRevision = revisionRef.current;
       if (knownRevision !== null && saved.revision < knownRevision) {
@@ -227,11 +227,12 @@ export function useKarenPersistedDraft(conversationId: string) {
       return true;
     } catch (error) {
       if (!activeRef.current || generationRef.current !== generation ||
-          readSequenceRef.current !== readSequence) return;
+          readSequenceRef.current !== readSequence) return false;
       // Never pass off a local draft as saved after an API failure.
       setStatus("unavailable");
       setFailureStatus(error instanceof ApiError ? error.status : error instanceof TypeError ? -1 : null);
       setSynced(false);
+      return false;
     }
   }, [endpoint, setStatus]);
 
@@ -684,10 +685,99 @@ export function useKarenPersistedDraft(conversationId: string) {
     }
   }, [refresh]);
 
-  const refreshSubmittedDraft = useCallback(async () => {
+  const refreshSubmittedDraft = useCallback(async (): Promise<boolean> => {
     // Preserve a newer unsent edit; the regular CAS path owns its recovery.
-    await refresh(false);
+    return await refresh(false);
   }, [refresh]);
+
+  const readVerifiedDraftRevision = useCallback((): { revision: number; isEmpty: boolean } | null => {
+    if (!activeRef.current || statusRef.current !== "ready" ||
+        busyRef.current || dirtyRef.current || revisionRef.current === null) {
+      return null;
+    }
+    return {
+      revision: revisionRef.current,
+      isEmpty: textRef.current.trim() === "" && attachmentsRef.current.length === 0,
+    };
+  }, []);
+
+  // Clear ONLY a draft whose verified server revision and attachment digest
+  // still match an independently attested completed submission. Never clear
+  // a newer revision or local unsent edits.
+  const clearConsumedDraft = useCallback(async (
+    consumedSubmissionId: string,
+  ): Promise<"not_matching" | "cleared" | "failed"> => {
+    const parsed = retryIdentity(consumedSubmissionId);
+    if (!parsed || !activeRef.current || statusRef.current !== "ready" ||
+        busyRef.current || dirtyRef.current || revisionRef.current === null) {
+      return "failed";
+    }
+    if (revisionRef.current !== parsed.revision) return "not_matching";
+    if (textRef.current === "" && attachmentsRef.current.length === 0) return "not_matching";
+    const generation = generationRef.current;
+    const sequence = readSequenceRef.current;
+    const expectedRevision = parsed.revision;
+    const originalText = textRef.current;
+    const originalAttachments = attachmentsRef.current.map(ref => ({ ...ref }));
+    let currentSubmissionId: string;
+    try {
+      currentSubmissionId = originalAttachments.length
+        ? "draft-v2-" + expectedRevision + "-" + await attachmentDigest(originalAttachments)
+        : "draft-v1-" + expectedRevision;
+    } catch {
+      return "failed";
+    }
+    if (!activeRef.current || generationRef.current !== generation ||
+        readSequenceRef.current !== sequence || statusRef.current !== "ready" ||
+        busyRef.current || dirtyRef.current || revisionRef.current !== expectedRevision ||
+        textRef.current !== originalText ||
+        !sameAttachments(attachmentsRef.current, originalAttachments)) {
+      return "failed";
+    }
+    if (currentSubmissionId !== consumedSubmissionId) return "not_matching";
+    busyRef.current = true;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      const response = await commitDraftWrite(
+        "", expectedRevision, controller.signal, [],
+      );
+      if (!activeRef.current || generationRef.current !== generation ||
+          controller.signal.aborted) return "failed";
+      revisionRef.current = response.revision;
+      baselineRef.current = response;
+      reconciliationAttempts.current = 0;
+      readSequenceRef.current += 1;
+      announceRevision(response.revision);
+      if (textRef.current === originalText &&
+          sameAttachments(attachmentsRef.current, originalAttachments)) {
+        textRef.current = "";
+        attachmentsRef.current = [];
+        dirtyRef.current = false;
+        setDraft("");
+        setAttachments([]);
+        setSynced(true);
+      } else {
+        // Concurrent user edit arrived during the CAS clear; keep it unsent.
+        setVersion(v => v + 1);
+      }
+      setStatus("ready");
+      setFailureStatus(null);
+      return "cleared";
+    } catch (error) {
+      if (activeRef.current && generationRef.current === generation &&
+          !controller.signal.aborted) {
+        setSynced(false);
+        setStatus(error instanceof ApiError && error.status === 409 ?
+          "conflict" : "unavailable");
+        setFailureStatus(error instanceof ApiError ? error.status : error instanceof TypeError ? -1 : null);
+      }
+      return "failed";
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
+      if (generationRef.current === generation) busyRef.current = false;
+    }
+  }, [commitDraftWrite, announceRevision, setStatus]);
 
   const retry = useCallback(() => {
     if (!activeRef.current || status !== "unavailable" || busyRef.current) return;
@@ -776,7 +866,7 @@ export function useKarenPersistedDraft(conversationId: string) {
 
   return {
     draft, setText, readText, prepareEmptyDraft, attachments, updateAttachments, status, synced, failureStatus,
-    clearBeforeSubmit, prepareSubmission, prepareRevisionSubmission, prepareAttachmentSubmission, refreshSubmittedDraft,
-    readRetainedRetryDraft, retry, discardAndReload,
+    clearBeforeSubmit, clearConsumedDraft, prepareSubmission, prepareRevisionSubmission, prepareAttachmentSubmission,
+    refreshSubmittedDraft, readRetainedRetryDraft, readVerifiedDraftRevision, retry, discardAndReload,
   };
 }
