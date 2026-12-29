@@ -654,6 +654,21 @@ async def enqueue_claimed_cron_occurrence(
         item_id = await PostgresQueueClient.persist_cron_occurrence(session, item)
         if await read_source() != row:
             raise ScheduledSourceClaimLost("Cron enqueue source changed during persistence")
+        from ai_karen_engine.services.automation.cron_outcomes import build_cron_outcome
+
+        correlation_id = f"automation:{occurrence_key}"
+        await SqlAutomationRepository.record_cron_enqueue_in_transaction(
+            session,
+            cron_id=source_claim.row_id,
+            claim_token=token,
+            tenant_id=tenant_id,
+            created_by=owner_id,
+            correlation_id=correlation_id,
+            enqueued_outcome=build_cron_outcome(
+                "occurrence_enqueued",
+                correlation_id=correlation_id,
+            ),
+        )
         return item_id
 
 

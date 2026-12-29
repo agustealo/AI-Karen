@@ -583,17 +583,21 @@ async def test_queued_cron_execution_reconciles_without_overwriting_newer_occurr
         ):
             assert (cid, ten_id, created_by) == (cron_id, tenant_id, owner_id)
             matches_current = (cron_row["last_outcome"] or {}).get("correlation_id") == correlation_id
-            if executed and (cron_row["last_run_at"] is None or matches_current):
-                cron_row["last_run_at"] = datetime.now(timezone.utc)
+            now = datetime.now(timezone.utc)
+            if executed:
+                cron_row["last_run_at"] = max(cron_row["last_run_at"], now) if cron_row["last_run_at"] else now
                 if execution_id:
                     cron_row["last_execution_id"] = execution_id
-            if delivered and (cron_row["last_successful_delivery_at"] is None or matches_current):
-                cron_row["last_successful_delivery_at"] = datetime.now(timezone.utc)
+            if delivered:
+                cron_row["last_successful_delivery_at"] = (
+                    max(cron_row["last_successful_delivery_at"], now)
+                    if cron_row["last_successful_delivery_at"]
+                    else now
+                )
             if matches_current:
                 cron_row["last_outcome"] = last_outcome
                 cron_row["last_error"] = last_error
-                return True
-            return False
+            return bool(executed or delivered or matches_current)
 
     item_1 = QueueItem(
         id=f"cron-occurrence:{occ_1}",
@@ -653,20 +657,27 @@ async def test_queued_cron_execution_reconciles_without_overwriting_newer_occurr
     assert cron_row["last_execution_id"] == exec_1
     assert cron_row["last_outcome"]["reason_code"] == "scheduled_execution_succeeded"
 
-    # Now suppose occurrence 2 superseded the schedule with a newer outcome,
-    # and a stale queued failure for occurrence 1 arrives late.
+    # Under continuous backlog: occurrence 2 was enqueued while an earlier run had
+    # already recorded older non-null execution/delivery timestamps, then a
+    # subsequent queued run for occurrence 1 completes successfully.
+    earlier = due_1 - timedelta(hours=1)
+    cron_row["last_run_at"] = earlier
+    cron_row["last_successful_delivery_at"] = earlier
     newer_outcome = build_cron_outcome("occurrence_enqueued", correlation_id=f"automation:{occ_2}")
     cron_row["last_outcome"] = newer_outcome
     cron_row["last_error"] = None
 
     await cron_routes._reconcile_queued_cron_outcome(
         item_1,
-        reason_code="scheduled_target_failed",
+        reason_code="scheduled_execution_succeeded",
         executed=True,
-        delivered=False,
-        target_status="Failed",
+        delivered=True,
+        target_status="Success",
         execution_id=exec_1,
     )
-    # Newer occurrence's outcome & error must remain intact!
+    # Execution and delivery timestamps advance even though occurrence 2 was already enqueued,
+    # while occurrence 2's newer outcome & error remain untouched!
+    assert cron_row["last_run_at"] > earlier
+    assert cron_row["last_successful_delivery_at"] > earlier
     assert cron_row["last_outcome"] == newer_outcome
     assert cron_row["last_error"] is None

@@ -2653,6 +2653,57 @@ class SqlAutomationRepository:
             )
             return result.scalar_one_or_none() is not None
 
+    @staticmethod
+    async def record_cron_enqueue_in_transaction(
+        session: AsyncSession,
+        *,
+        cron_id: str,
+        claim_token: str,
+        tenant_id: str,
+        created_by: str,
+        correlation_id: str,
+        enqueued_outcome: Dict[str, Any],
+    ) -> None:
+        """Persist enqueued occurrence identity atomically with queue insertion.
+
+        If a worker already recorded a terminal outcome for this same
+        occurrence (for example during crash recovery between enqueue and
+        recurrence completion), that terminal outcome is preserved.
+        """
+        await session.execute(
+            text(
+                """
+                UPDATE public.automation_cron_jobs
+                SET last_scheduled_occurrence_at = now(),
+                    last_outcome = CASE
+                        WHEN last_outcome->>'correlation_id' = CAST(:correlation_id AS text)
+                          AND last_outcome->>'status' IS DISTINCT FROM 'enqueued'
+                        THEN last_outcome
+                        ELSE CAST(:enqueued_outcome AS jsonb)
+                    END,
+                    last_error = CASE
+                        WHEN last_outcome->>'correlation_id' = CAST(:correlation_id AS text)
+                          AND last_outcome->>'status' IS DISTINCT FROM 'enqueued'
+                        THEN last_error
+                        ELSE NULL
+                    END,
+                    updated_at = now()
+                WHERE cron_id = :cron_id
+                  AND tenant_id = CAST(:tenant_id AS uuid)
+                  AND created_by = CAST(:created_by AS uuid)
+                  AND claim_token = CAST(:claim_token AS uuid)
+                """
+            ),
+            {
+                "cron_id": cron_id,
+                "claim_token": claim_token,
+                "tenant_id": tenant_id,
+                "created_by": created_by,
+                "correlation_id": correlation_id,
+                "enqueued_outcome": json.dumps(enqueued_outcome),
+            },
+        )
+
     async def complete_cron_claim(
         self,
         cron_id: str,
@@ -2667,6 +2718,14 @@ class SqlAutomationRepository:
     ) -> bool:
         normalized_execution_id = _normalized_uuid(execution_id) if executed else None
         outcome_json = json.dumps(last_outcome) if last_outcome is not None else None
+        preserve_terminal = bool(
+            isinstance(last_outcome, Mapping)
+            and last_outcome.get("status") == "enqueued"
+            and last_outcome.get("correlation_id")
+        )
+        outcome_correlation_id = (
+            str(last_outcome.get("correlation_id")) if preserve_terminal else None
+        )
         async with async_transaction_scope() as session:
             await session.execute(text("SELECT set_config('app.scheduler_worker', '1', true)"))
             result = await session.execute(
@@ -2675,17 +2734,29 @@ class SqlAutomationRepository:
                     UPDATE public.automation_cron_jobs
                     SET next_run_at = :next_run_at,
                         last_scheduled_occurrence_at = now(),
-                        last_run_at = CASE WHEN :executed THEN now() ELSE last_run_at END,
+                        last_run_at = CASE WHEN CAST(:executed AS boolean) THEN now() ELSE last_run_at END,
                         last_execution_id = CASE
-                            WHEN :executed AND :execution_id IS NOT NULL THEN CAST(:execution_id AS uuid)
+                            WHEN CAST(:executed AS boolean) THEN COALESCE(CAST(:execution_id AS uuid), last_execution_id)
                             ELSE last_execution_id
                         END,
                         last_successful_delivery_at = CASE
-                            WHEN :delivered THEN now()
+                            WHEN CAST(:delivered AS boolean) THEN now()
                             ELSE last_successful_delivery_at
                         END,
-                        last_error = :last_error,
-                        last_outcome = CAST(:last_outcome AS jsonb),
+                        last_error = CASE
+                            WHEN CAST(:preserve_terminal AS boolean)
+                              AND last_outcome->>'correlation_id' = CAST(:outcome_correlation_id AS text)
+                              AND last_outcome->>'status' IS DISTINCT FROM 'enqueued'
+                            THEN last_error
+                            ELSE CAST(:last_error AS text)
+                        END,
+                        last_outcome = CASE
+                            WHEN CAST(:preserve_terminal AS boolean)
+                              AND last_outcome->>'correlation_id' = CAST(:outcome_correlation_id AS text)
+                              AND last_outcome->>'status' IS DISTINCT FROM 'enqueued'
+                            THEN last_outcome
+                            ELSE CAST(:last_outcome AS jsonb)
+                        END,
                         claim_token = NULL,
                         claimed_by = NULL,
                         claimed_at = NULL,
@@ -2704,6 +2775,8 @@ class SqlAutomationRepository:
                     "executed": bool(executed),
                     "delivered": bool(delivered),
                     "execution_id": normalized_execution_id,
+                    "preserve_terminal": preserve_terminal,
+                    "outcome_correlation_id": outcome_correlation_id,
                     "last_error": last_error,
                     "last_outcome": outcome_json,
                 },
@@ -2732,7 +2805,7 @@ class SqlAutomationRepository:
                     """
                     UPDATE public.automation_cron_jobs
                     SET last_scheduled_occurrence_at = now(),
-                        last_error = :error,
+                        last_error = CAST(:error AS text),
                         last_outcome = COALESCE(CAST(:last_outcome AS jsonb), last_outcome),
                         updated_at = now()
                     WHERE cron_id = :cron_id
@@ -2764,8 +2837,10 @@ class SqlAutomationRepository:
     ) -> bool:
         """Reconcile a queued occurrence's terminal outcome onto its cron schedule.
 
-        Occurrence-bound via `correlation_id`: if a newer occurrence has already
-        superseded `last_outcome`, its outcome and error are never overwritten.
+        Historical execution/delivery timestamps advance monotonically even when
+        a newer occurrence was already enqueued while this worker ran, while
+        `last_outcome` and `last_error` are strictly occurrence-bound via
+        `correlation_id` so a late worker never clobbers a newer occurrence.
         """
         normalized_execution_id = _normalized_uuid(execution_id) if executed else None
         outcome_json = json.dumps(last_outcome) if last_outcome is not None else None
@@ -2776,31 +2851,28 @@ class SqlAutomationRepository:
                     """
                     UPDATE public.automation_cron_jobs
                     SET last_run_at = CASE
-                            WHEN :executed
-                              AND (last_run_at IS NULL OR last_outcome->>'correlation_id' = :correlation_id)
-                            THEN now()
+                            WHEN CAST(:executed AS boolean)
+                            THEN GREATEST(COALESCE(last_run_at, '-infinity'::timestamptz), now())
                             ELSE last_run_at
                         END,
                         last_execution_id = CASE
-                            WHEN :executed AND :execution_id IS NOT NULL
-                              AND (last_execution_id IS NULL OR last_outcome->>'correlation_id' = :correlation_id)
-                            THEN CAST(:execution_id AS uuid)
+                            WHEN CAST(:executed AS boolean)
+                            THEN COALESCE(CAST(:execution_id AS uuid), last_execution_id)
                             ELSE last_execution_id
                         END,
                         last_successful_delivery_at = CASE
-                            WHEN :delivered
-                              AND (last_successful_delivery_at IS NULL OR last_outcome->>'correlation_id' = :correlation_id)
-                            THEN now()
+                            WHEN CAST(:delivered AS boolean)
+                            THEN GREATEST(COALESCE(last_successful_delivery_at, '-infinity'::timestamptz), now())
                             ELSE last_successful_delivery_at
                         END,
                         last_outcome = CASE
-                            WHEN last_outcome->>'correlation_id' = :correlation_id
+                            WHEN last_outcome->>'correlation_id' = CAST(:correlation_id AS text)
                             THEN COALESCE(CAST(:last_outcome AS jsonb), last_outcome)
                             ELSE last_outcome
                         END,
                         last_error = CASE
-                            WHEN last_outcome->>'correlation_id' = :correlation_id
-                            THEN :last_error
+                            WHEN last_outcome->>'correlation_id' = CAST(:correlation_id AS text)
+                            THEN CAST(:last_error AS text)
                             ELSE last_error
                         END,
                         updated_at = now()
@@ -2808,9 +2880,9 @@ class SqlAutomationRepository:
                       AND tenant_id = CAST(:tenant_id AS uuid)
                       AND created_by = CAST(:created_by AS uuid)
                       AND (
-                          last_outcome->>'correlation_id' = :correlation_id
-                          OR (:executed AND last_run_at IS NULL)
-                          OR (:delivered AND last_successful_delivery_at IS NULL)
+                          CAST(:executed AS boolean)
+                          OR CAST(:delivered AS boolean)
+                          OR last_outcome->>'correlation_id' = CAST(:correlation_id AS text)
                       )
                     RETURNING cron_id
                     """
@@ -2857,7 +2929,7 @@ class SqlAutomationRepository:
                     """
                     UPDATE public.automation_cron_jobs
                     SET last_successful_delivery_at = CASE
-                            WHEN :approved THEN now()
+                            WHEN CAST(:approved AS boolean) THEN now()
                             ELSE last_successful_delivery_at
                         END,
                         last_outcome = CASE

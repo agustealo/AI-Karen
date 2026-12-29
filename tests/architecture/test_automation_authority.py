@@ -149,8 +149,10 @@ def test_cron_outcome_integrity_separates_timestamps_and_sanitizes_errors():
     assert "ADD COLUMN IF NOT EXISTS last_successful_delivery_at timestamptz" in migration
     assert "ADD COLUMN IF NOT EXISTS last_execution_id uuid" in migration
     assert "ADD COLUMN IF NOT EXISTS last_outcome jsonb" in migration
-    assert "last_run_at = CASE WHEN :executed THEN now() ELSE last_run_at END" in repository
+    assert "last_run_at = CASE WHEN CAST(:executed AS boolean) THEN now() ELSE last_run_at END" in repository
     assert "AND last_execution_id = CAST(:execution_id AS uuid)" in repository
+    assert "record_cron_enqueue_in_transaction" in repository
+    assert "AND last_outcome->>'status' IS DISTINCT FROM 'enqueued'" in repository
     assert "reconcile_queued_cron_outcome" in repository
     assert "reconcile_queued_cron_outcome" in worker
     assert "normalize_cron_outcome_for_consumer" in repository
