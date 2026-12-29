@@ -76,6 +76,13 @@ interface JobTask {
   inputs?: JobStepInput[] | null;
 }
 
+function sameJobDefinition(left: Job, right: Job): boolean {
+  return left.id === right.id && left.revision === right.revision &&
+    left.name === right.name && left.description === right.description &&
+    left.trigger === right.trigger &&
+    JSON.stringify(left.tasks ?? []) === JSON.stringify(right.tasks ?? []);
+}
+
 function jobTasksToWorkflow(job: Job): WorkflowTask[] {
   return (job.tasks || []).map((task, index) => ({
     id: task.task_id || `unavailable-${index}`,
@@ -140,7 +147,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
   const [editName, setEditName] = React.useState("");
   const [editDescription, setEditDescription] = React.useState("");
   const [editTasks, setEditTasks] = React.useState<WorkflowTask[]>([]);
-  const [editorActivity, setEditorActivity] = React.useState<"saving" | "reloading" | null>(null);
+  const [editorActivity, setEditorActivity] = React.useState<"saving" | "reloading" | "refreshing" | null>(null);
   const editorRequest = React.useRef<symbol | null>(null);
   const editorGeneration = React.useRef(0);
   const deleting = React.useRef(false);
@@ -197,6 +204,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
       if (!current() || jobsRevision.current !== revision) return;
       if (!Array.isArray(data)) throw new Error("Invalid job list from backend.");
       setJobs(data); setJobsOwner(owner);
+      return data;
     } catch (error) {
       if (!current() || jobsRevision.current !== revision) return;
       setJobs([]); setJobsOwner(owner); setJobsFetchError(true);
@@ -591,11 +599,9 @@ function PrincipalJobsPage({ auth, principalScope }: {
     if (!verifiedJobs || !isWorkspaceCurrent() || editorRequest.current || deleting.current || creating.current.has(principal)) return;
     if (studioJob?.id === job.id) {
       const sameSnapshot =
+        sameJobDefinition(studioJob, job) &&
         studioJob.status === job.status &&
-        studioJob.revision === job.revision &&
-        studioJob.name === job.name &&
-        studioJob.description === job.description &&
-        JSON.stringify(studioJob.tasks ?? []) === JSON.stringify(job.tasks ?? []) &&
+        studioJob.last_acceptance_failure === job.last_acceptance_failure &&
         JSON.stringify(studioJob.last_results ?? []) === JSON.stringify(job.last_results ?? []);
       if (sameSnapshot) return;
       if (isStudioEditDirty && !window.confirm("Discard unsaved workflow changes?")) return;
@@ -685,6 +691,55 @@ function PrincipalJobsPage({ auth, principalScope }: {
     }
   };
 
+  // Refresh is an explicit read of the same workspace. Lock the editor during
+  // that read so a late list response cannot overwrite newly entered changes.
+  const refreshWorkspace = async () => {
+    if (!isWorkspaceCurrent() || editorRequest.current || deleting.current ||
+        creating.current.has(principal)) return;
+    if (!studioJob) {
+      await fetchJobs();
+      return;
+    }
+    const generation = editorGeneration.current;
+    const token = Symbol("refreshing");
+    editorRequest.current = token;
+    setEditorActivity("refreshing");
+    const current = () => isWorkspaceCurrent() &&
+      editorGeneration.current === generation && editorRequest.current === token;
+    try {
+      const records = await fetchJobs();
+      if (!current()) return;
+      const latest = records?.find(job => job.id === studioJob.id);
+      if (!latest || typeof latest.name !== "string" ||
+          typeof latest.description !== "string" || !Array.isArray(latest.tasks)) {
+        setEditConflict({
+          kind: "unverified",
+          message: "The open workflow could not be verified. Your draft was retained. Reload the latest version before saving.",
+        });
+        return;
+      }
+      // A prior uncertain write or conflict still requires the existing scoped
+      // single-definition reload, rather than being cleared by a list read.
+      if (editConflict) return;
+      if (!isStudioEditDirty) {
+        setEditorSnapshot(latest);
+      } else if (sameJobDefinition(studioJob, latest)) {
+        // Refresh execution observations without changing the draft baseline.
+        setStudioJob(latest);
+      } else {
+        setEditConflict({
+          kind: "revision",
+          message: "This workflow changed since it was opened. Your draft was retained. Reload the latest version before saving.",
+        });
+      }
+    } finally {
+      if (current()) {
+        editorRequest.current = null;
+        setEditorActivity(null);
+      }
+    }
+  };
+
   // AuthService can invalidate the transport witness before AuthProvider has
   // repainted. Never expose retained state on an intervening workspace render.
   if (scope && !isWorkspaceCurrent()) {
@@ -727,6 +782,10 @@ function PrincipalJobsPage({ auth, principalScope }: {
             )}
           </div>
           <div className="flex items-center gap-2">
+            <Button type="button" variant="outline" size="sm" onClick={() => void refreshWorkspace()}
+              disabled={isAuthLoading || !isAuthenticated || isLoading || editorBusy || creatingOwners.has(principal)}>
+              Refresh
+            </Button>
             <Button
               type="button"
               variant="outline"
@@ -820,7 +879,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
               <div className="rounded-xl border bg-card">
                 <div className="flex items-center justify-between px-4 py-2.5">
                   <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                    Execution drawer · {studioJob.last_results.length} step{studioJob.last_results.length === 1 ? "" : "s"}
+                    {editConflict ? "Last verified execution" : "Execution drawer"} · {studioJob.last_results.length} step{studioJob.last_results.length === 1 ? "" : "s"}
                   </span>
                   <Button
                     type="button"
@@ -874,7 +933,6 @@ function PrincipalJobsPage({ auth, principalScope }: {
               <h3 className="text-lg font-semibold">Active Job Definitions</h3>
               <div className="flex items-center gap-1">
                 <Button variant="outline" size="sm" onClick={() => setImportOpen(true)} disabled={!verifiedTasks}>Import template</Button>
-                <Button variant="outline" size="sm" onClick={() => void fetchJobs()} disabled={isAuthLoading || !isAuthenticated}>Refresh</Button>
               </div>
             </div>
             
