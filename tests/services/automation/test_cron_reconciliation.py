@@ -681,3 +681,152 @@ async def test_queued_cron_execution_reconciles_without_overwriting_newer_occurr
     assert cron_row["last_successful_delivery_at"] > earlier
     assert cron_row["last_outcome"] == newer_outcome
     assert cron_row["last_error"] is None
+
+
+@pytest.mark.asyncio
+async def test_early_review_before_cron_completion_is_preserved(monkeypatch):
+    """If an owner approves a scheduled task after complete_task commits but
+    before complete_cron_claim records last_execution_id, the committed approval
+    and delivery timestamp must survive complete_cron_claim."""
+    tenant_id = str(uuid.uuid4())
+    owner_id = str(uuid.uuid4())
+    task_id = "task-early-review"
+    cron_id = "cron-early-review"
+    execution_id = str(uuid.uuid4())
+    day1 = datetime(2026, 3, 1, 12, 0, tzinfo=timezone.utc)
+    day2 = datetime(2026, 3, 2, 12, 0, tzinfo=timezone.utc)
+
+    task_row = {
+        "id": task_id,
+        "created_by": owner_id,
+        "tenant_id": tenant_id,
+        "status": "ReviewRequired",
+        "executionId": execution_id,
+        "verificationContract": {},
+        "resultReceipt": {
+            "answer_text": "Early reviewed deliverable.",
+            "answer_truncated": False,
+            "source_refs_truncated": False,
+            "artifact_count": 0,
+            "attachment_count": 0,
+            "source_count": 0,
+            "sources": [],
+            "scheduled_cron_id": cron_id,
+        },
+    }
+    cron_row = {
+        "cron_id": cron_id,
+        "tenant_id": tenant_id,
+        "created_by": owner_id,
+        "task_name": "Early Review Schedule",
+        "schedule": "0 7 * * *",
+        "timezone_id": "UTC",
+        "local_time": None,
+        "job_type": "Task",
+        "target_id": task_id,
+        "enabled": True,
+        "action": "execute",
+        "next_run_at": day1,
+        "last_scheduled_occurrence_at": None,
+        "last_run_at": None,
+        "last_successful_delivery_at": None,
+        "last_execution_id": None,
+        "last_error": None,
+        "last_outcome": None,
+        "claim_token": str(uuid.uuid4()),
+        "created_at": day1,
+        "updated_at": day1,
+    }
+
+    class RaceRepo:
+        async def renew_cron_claim(self, cid, token):
+            return True
+
+        async def get_task(self, tid, ten_id, *, created_by):
+            return dict(task_row)
+
+        async def review_task(self, tid, ten_id, *, user_id, execution_id, decision, note):
+            task_row["status"] = "Success"
+            return dict(task_row)
+
+        async def sync_cron_after_task_review(
+            self, tid, ten_id, *, created_by, cron_id: str, execution_id: str, decision: str,
+        ):
+            # Matches via durable automation_tasks provenance even while cron_row["last_execution_id"] is None!
+            provenance_ok = (
+                task_row["executionId"] == execution_id
+                and task_row["resultReceipt"].get("scheduled_cron_id") == cron_id
+            )
+            if cron_row["cron_id"] == cron_id and (
+                cron_row["last_execution_id"] == execution_id or provenance_ok
+            ):
+                cron_row["last_run_at"] = cron_row["last_run_at"] or day1
+                cron_row["last_execution_id"] = execution_id
+                cron_row["last_successful_delivery_at"] = day1 + timedelta(seconds=5)
+                cron_row["last_outcome"] = build_cron_outcome(
+                    "deliverable_reviewed_and_approved",
+                    target_status="Success",
+                )
+                cron_row["last_error"] = None
+                return 1
+            return 0
+
+        async def complete_cron_claim(
+            self,
+            cid,
+            token,
+            *,
+            next_run_at,
+            last_error=None,
+            executed=True,
+            delivered=False,
+            execution_id=None,
+            last_outcome=None,
+        ):
+            cron_row["next_run_at"] = next_run_at
+            cron_row["last_scheduled_occurrence_at"] = day1 + timedelta(seconds=6)
+            if executed:
+                cron_row["last_run_at"] = day1 + timedelta(seconds=6)
+                if execution_id:
+                    cron_row["last_execution_id"] = execution_id
+            preserve_reviewed = (
+                executed
+                and execution_id
+                and cron_row["last_execution_id"] == execution_id
+                and (last_outcome or {}).get("reason_code") == "deliverable_awaiting_review"
+                and (cron_row["last_outcome"] or {}).get("reason_code")
+                in {"deliverable_reviewed_and_approved", "deliverable_reviewed_and_rejected"}
+            )
+            if not preserve_reviewed:
+                cron_row["last_outcome"] = last_outcome
+                cron_row["last_error"] = last_error
+            cron_row["claim_token"] = None
+            return True
+
+    repo = RaceRepo()
+    owner = UserData(
+        user_id=owner_id,
+        tenant_id=tenant_id,
+        email="owner@example.com",
+        roles=["user"],
+        is_active=True,
+        is_verified=True,
+    )
+
+    async def dispatch_with_interleaved_review(job):
+        # Owner reviews immediately after complete_task commits, before complete_cron_claim runs!
+        await review_saved_task(
+            task_id, user=owner, execution_id=execution_id, decision="approve", repository=repo,
+        )
+        return cron_routes._DispatchReceipt("ReviewRequired", execution_id=execution_id)
+
+    monkeypatch.setattr(cron_routes, "_dispatch_claimed_cron", dispatch_with_interleaved_review)
+    monkeypatch.setattr(cron_routes, "next_cron_run", lambda *args, **kwargs: day2)
+
+    await cron_routes._handle_claimed_cron_job(repo, _cron_row(cron_row), "worker-1")
+    final_view = cron_routes.CronJobResponse(**_cron_row(cron_row))
+    assert final_view.last_execution_id == execution_id
+    assert final_view.last_successful_delivery_at is not None
+    assert final_view.last_outcome is not None
+    assert final_view.last_outcome.reason_code == "deliverable_reviewed_and_approved"
+    assert final_view.current_blocker is None

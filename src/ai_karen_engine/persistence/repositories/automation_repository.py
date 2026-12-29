@@ -2726,6 +2726,12 @@ class SqlAutomationRepository:
         outcome_correlation_id = (
             str(last_outcome.get("correlation_id")) if preserve_terminal else None
         )
+        preserve_reviewed_execution = bool(
+            executed
+            and normalized_execution_id
+            and isinstance(last_outcome, Mapping)
+            and last_outcome.get("reason_code") == "deliverable_awaiting_review"
+        )
         async with async_transaction_scope() as session:
             await session.execute(text("SELECT set_config('app.scheduler_worker', '1', true)"))
             result = await session.execute(
@@ -2744,16 +2750,34 @@ class SqlAutomationRepository:
                             ELSE last_successful_delivery_at
                         END,
                         last_error = CASE
-                            WHEN CAST(:preserve_terminal AS boolean)
-                              AND last_outcome->>'correlation_id' = CAST(:outcome_correlation_id AS text)
-                              AND last_outcome->>'status' IS DISTINCT FROM 'enqueued'
+                            WHEN (
+                                CAST(:preserve_terminal AS boolean)
+                                AND last_outcome->>'correlation_id' = CAST(:outcome_correlation_id AS text)
+                                AND last_outcome->>'status' IS DISTINCT FROM 'enqueued'
+                            ) OR (
+                                CAST(:preserve_reviewed_execution AS boolean)
+                                AND last_execution_id = CAST(:execution_id AS uuid)
+                                AND last_outcome->>'reason_code' IN (
+                                    'deliverable_reviewed_and_approved',
+                                    'deliverable_reviewed_and_rejected'
+                                )
+                            )
                             THEN last_error
                             ELSE CAST(:last_error AS text)
                         END,
                         last_outcome = CASE
-                            WHEN CAST(:preserve_terminal AS boolean)
-                              AND last_outcome->>'correlation_id' = CAST(:outcome_correlation_id AS text)
-                              AND last_outcome->>'status' IS DISTINCT FROM 'enqueued'
+                            WHEN (
+                                CAST(:preserve_terminal AS boolean)
+                                AND last_outcome->>'correlation_id' = CAST(:outcome_correlation_id AS text)
+                                AND last_outcome->>'status' IS DISTINCT FROM 'enqueued'
+                            ) OR (
+                                CAST(:preserve_reviewed_execution AS boolean)
+                                AND last_execution_id = CAST(:execution_id AS uuid)
+                                AND last_outcome->>'reason_code' IN (
+                                    'deliverable_reviewed_and_approved',
+                                    'deliverable_reviewed_and_rejected'
+                                )
+                            )
                             THEN last_outcome
                             ELSE CAST(:last_outcome AS jsonb)
                         END,
@@ -2777,6 +2801,7 @@ class SqlAutomationRepository:
                     "execution_id": normalized_execution_id,
                     "preserve_terminal": preserve_terminal,
                     "outcome_correlation_id": outcome_correlation_id,
+                    "preserve_reviewed_execution": preserve_reviewed_execution,
                     "last_error": last_error,
                     "last_outcome": outcome_json,
                 },
@@ -2840,10 +2865,17 @@ class SqlAutomationRepository:
         Historical execution/delivery timestamps advance monotonically even when
         a newer occurrence was already enqueued while this worker ran, while
         `last_outcome` and `last_error` are strictly occurrence-bound via
-        `correlation_id` so a late worker never clobbers a newer occurrence.
+        `correlation_id` so a late worker never clobbers a newer occurrence or
+        regresses an already-committed review for the same execution.
         """
         normalized_execution_id = _normalized_uuid(execution_id) if executed else None
         outcome_json = json.dumps(last_outcome) if last_outcome is not None else None
+        preserve_reviewed_execution = bool(
+            executed
+            and normalized_execution_id
+            and isinstance(last_outcome, Mapping)
+            and last_outcome.get("reason_code") == "deliverable_awaiting_review"
+        )
         async with async_transaction_scope() as session:
             await session.execute(text("SELECT set_config('app.scheduler_worker', '1', true)"))
             result = await session.execute(
@@ -2866,11 +2898,25 @@ class SqlAutomationRepository:
                             ELSE last_successful_delivery_at
                         END,
                         last_outcome = CASE
+                            WHEN CAST(:preserve_reviewed_execution AS boolean)
+                              AND last_execution_id = CAST(:execution_id AS uuid)
+                              AND last_outcome->>'reason_code' IN (
+                                  'deliverable_reviewed_and_approved',
+                                  'deliverable_reviewed_and_rejected'
+                              )
+                            THEN last_outcome
                             WHEN last_outcome->>'correlation_id' = CAST(:correlation_id AS text)
                             THEN COALESCE(CAST(:last_outcome AS jsonb), last_outcome)
                             ELSE last_outcome
                         END,
                         last_error = CASE
+                            WHEN CAST(:preserve_reviewed_execution AS boolean)
+                              AND last_execution_id = CAST(:execution_id AS uuid)
+                              AND last_outcome->>'reason_code' IN (
+                                  'deliverable_reviewed_and_approved',
+                                  'deliverable_reviewed_and_rejected'
+                              )
+                            THEN last_error
                             WHEN last_outcome->>'correlation_id' = CAST(:correlation_id AS text)
                             THEN CAST(:last_error AS text)
                             ELSE last_error
@@ -2895,6 +2941,7 @@ class SqlAutomationRepository:
                     "executed": bool(executed),
                     "delivered": bool(delivered),
                     "execution_id": normalized_execution_id,
+                    "preserve_reviewed_execution": preserve_reviewed_execution,
                     "last_outcome": outcome_json,
                     "last_error": last_error,
                 },
@@ -2911,7 +2958,12 @@ class SqlAutomationRepository:
         execution_id: str,
         decision: str,
     ) -> int:
-        """Reflect an owner's committed task review strictly on the originating schedule."""
+        """Reflect an owner's committed task review strictly on the originating schedule.
+
+        Provenance is verified either via `last_execution_id` on the schedule row
+        or directly against the durable `automation_tasks` row when the review
+        commits before `complete_cron_claim` or queued reconciliation finishes.
+        """
         if decision not in {"approve", "reject"}:
             raise ValueError("Invalid task review decision")
         normalized_execution_id = _normalized_uuid(execution_id)
@@ -2928,19 +2980,27 @@ class SqlAutomationRepository:
                 text(
                     """
                     UPDATE public.automation_cron_jobs
-                    SET last_successful_delivery_at = CASE
+                    SET last_run_at = COALESCE(last_run_at, now()),
+                        last_execution_id = CAST(:execution_id AS uuid),
+                        last_successful_delivery_at = CASE
                             WHEN CAST(:approved AS boolean) THEN now()
                             ELSE last_successful_delivery_at
                         END,
                         last_outcome = CASE
-                            WHEN last_outcome->>'reason_code' IN ('blocked_awaiting_review', 'deliverable_awaiting_review')
+                            WHEN last_execution_id IS DISTINCT FROM CAST(:execution_id AS uuid)
+                              OR last_outcome IS NULL
+                              OR last_outcome->>'status' = 'enqueued'
+                              OR last_outcome->>'reason_code' IN ('blocked_awaiting_review', 'deliverable_awaiting_review')
                               OR last_error LIKE 'blocked: awaiting review%'
                               OR last_error LIKE 'blocked_awaiting_review%'
                             THEN CAST(:reviewed_outcome AS jsonb)
                             ELSE last_outcome
                         END,
                         last_error = CASE
-                            WHEN last_outcome->>'reason_code' IN ('blocked_awaiting_review', 'deliverable_awaiting_review')
+                            WHEN last_execution_id IS DISTINCT FROM CAST(:execution_id AS uuid)
+                              OR last_outcome IS NULL
+                              OR last_outcome->>'status' = 'enqueued'
+                              OR last_outcome->>'reason_code' IN ('blocked_awaiting_review', 'deliverable_awaiting_review')
                               OR last_error LIKE 'blocked: awaiting review%'
                               OR last_error LIKE 'blocked_awaiting_review%'
                             THEN NULL
@@ -2952,7 +3012,17 @@ class SqlAutomationRepository:
                       AND created_by = CAST(:created_by AS uuid)
                       AND job_type = 'Task'
                       AND target_id = :task_id
-                      AND last_execution_id = CAST(:execution_id AS uuid)
+                      AND (
+                          last_execution_id = CAST(:execution_id AS uuid)
+                          OR EXISTS (
+                              SELECT 1 FROM public.automation_tasks AS t
+                              WHERE t.task_id = :task_id
+                                AND t.tenant_id = CAST(:tenant_id AS uuid)
+                                AND t.created_by = CAST(:created_by AS uuid)
+                                AND t.execution_id = CAST(:execution_id AS uuid)
+                                AND t.result_receipt->>'scheduled_cron_id' = :cron_id
+                          )
+                      )
                     RETURNING cron_id
                     """
                 ),

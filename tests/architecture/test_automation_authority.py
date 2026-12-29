@@ -150,7 +150,9 @@ def test_cron_outcome_integrity_separates_timestamps_and_sanitizes_errors():
     assert "ADD COLUMN IF NOT EXISTS last_execution_id uuid" in migration
     assert "ADD COLUMN IF NOT EXISTS last_outcome jsonb" in migration
     assert "last_run_at = CASE WHEN CAST(:executed AS boolean) THEN now() ELSE last_run_at END" in repository
-    assert "AND last_execution_id = CAST(:execution_id AS uuid)" in repository
+    assert "last_execution_id = CAST(:execution_id AS uuid)" in repository
+    assert "t.result_receipt->>'scheduled_cron_id' = :cron_id" in repository
+    assert "preserve_reviewed_execution" in repository
     assert "record_cron_enqueue_in_transaction" in repository
     assert "AND last_outcome->>'status' IS DISTINCT FROM 'enqueued'" in repository
     assert "reconcile_queued_cron_outcome" in repository
