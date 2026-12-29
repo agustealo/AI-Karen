@@ -14,6 +14,7 @@ import { Workflow, PlusCircle, Trash2, Info, Play, Bot, Network, CalendarClock, 
 import { JobScheduleDialog } from "@/components/automation/JobScheduleDialog";
 import { JobTemplateImportDialog } from "@/components/automation/JobTemplateImportDialog";
 import { JobWorkflowCanvas, workflowIssues, type WorkflowTask, type JobCondition, type JobStepInput, type LibraryTask } from "@/components/automation/JobWorkflowCanvas";
+import { JobLastRunRecord, type JobBindingReceipt, type JobStepResult } from "@/components/automation/JobLastRunRecord";
 import { activeTaskProvider, activeWorkflowProvider, fetchAutomationProviders, workflowCapabilitiesFor, type AutomationProviderState } from "@/components/automation/providerContracts";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -49,42 +50,6 @@ const stepEvidenceStates: Record<JobEvidence["steps"][number]["state"], string> 
   runtime_unsuccessful: "Unsuccessful runtime result observed",
   dispatch_without_result: "Dispatch recorded; outcome unknown",
   no_recorded_dispatch: "No recorded dispatch",
-};
-
-/** Mirrors the backend JobBindingReceiptResponse contract (pinned by test_binding_contract_parity.py). */
-type JobBindingReceipt = {
-  name: string;
-  source_step: number;
-  field: string;
-  path?: string;
-  type: string;
-  sha256: string;
-  bytes: number;
-  required: boolean;
-};
-
-/** Recorded outcome of one step of the most recent run, as persisted by JobService. */
-type JobStepResult = {
-  step?: string | null;
-  task_definition_id?: string | null;
-  success?: boolean | null;
-  accepted?: boolean | null;
-  runtime_task_id?: string | null;
-  status?: string | null;
-  response?: string | null;
-  degraded?: boolean | null;
-  degradation_reason?: string | null;
-  actual_provider?: string | null;
-  actual_model?: string | null;
-  source_count?: number | null;
-  citation_count?: number | null;
-  sources?: Array<{ title?: string | null; url?: string | null }> | null;
-  machine_verification?: {
-    status: "not_configured" | "passed" | "failed";
-    independently_verified: false;
-    reason?: string | null;
-  } | null;
-  input_bindings?: JobBindingReceipt[] | null;
 };
 
 interface Job {
@@ -170,6 +135,8 @@ function PrincipalJobsPage({ auth, principalScope }: {
   const [importOpen, setImportOpen] = React.useState(false);
   const [providerState, setProviderState] = React.useState<AutomationProviderState>({ status: "loading" });
   const [studioJob, setStudioJob] = React.useState<Job | null>(null);
+  const [libraryOpen, setLibraryOpen] = React.useState(true);
+  const [executionDrawerOpen, setExecutionDrawerOpen] = React.useState(false);
   const [editName, setEditName] = React.useState("");
   const [editDescription, setEditDescription] = React.useState("");
   const [editTasks, setEditTasks] = React.useState<WorkflowTask[]>([]);
@@ -621,7 +588,20 @@ function PrincipalJobsPage({ auth, principalScope }: {
   };
 
   const openJobInStudio = (job: Job) => {
-    if (!verifiedJobs || studioJob?.id === job.id || !canLeaveEditor()) return;
+    if (!verifiedJobs || !isWorkspaceCurrent() || editorRequest.current || deleting.current || creating.current.has(principal)) return;
+    if (studioJob?.id === job.id) {
+      const sameSnapshot =
+        studioJob.status === job.status &&
+        studioJob.revision === job.revision &&
+        studioJob.name === job.name &&
+        studioJob.description === job.description &&
+        JSON.stringify(studioJob.tasks ?? []) === JSON.stringify(job.tasks ?? []) &&
+        JSON.stringify(studioJob.last_results ?? []) === JSON.stringify(job.last_results ?? []);
+      if (sameSnapshot) return;
+      if (isStudioEditDirty && !window.confirm("Discard unsaved workflow changes?")) return;
+    } else if (!canLeaveEditor()) {
+      return;
+    }
     editorGeneration.current += 1;
     setEditorSnapshot(job);
   };
@@ -747,6 +727,14 @@ function PrincipalJobsPage({ auth, principalScope }: {
             )}
           </div>
           <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setLibraryOpen((open) => !open)}
+            >
+              {libraryOpen ? "Focus Studio" : `Workflow Library (${jobs.length})`}
+            </Button>
             {studioJob && (
               <Button type="button" variant="outline" size="sm" onClick={openNewDraft} disabled={editorBusy}>
                 New workflow draft
@@ -828,6 +816,28 @@ function PrincipalJobsPage({ auth, principalScope }: {
                 </Button>
               </div>
             )}
+            {!!studioJob.last_results?.length && (
+              <div className="rounded-xl border bg-card">
+                <div className="flex items-center justify-between px-4 py-2.5">
+                  <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                    Execution drawer · {studioJob.last_results.length} step{studioJob.last_results.length === 1 ? "" : "s"}
+                  </span>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setExecutionDrawerOpen((open) => !open)}
+                  >
+                    {executionDrawerOpen ? "Hide execution" : "Show execution"}
+                  </Button>
+                </div>
+                {executionDrawerOpen && (
+                  <div className="max-h-[320px] space-y-2 overflow-y-auto border-t p-4 text-xs" data-testid="studio-execution-drawer">
+                    <JobLastRunRecord results={studioJob.last_results} showHeading={false} defaultOpen />
+                  </div>
+                )}
+              </div>
+            )}
           </section>
         ) : (
         <section aria-label="New workflow studio" className="space-y-4">
@@ -857,7 +867,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
         </section>
         )}
 
-        <div className="min-w-0">
+        {libraryOpen && <div className="min-w-0">
           {/* Job List */}
           <div className="min-w-0 space-y-4 xl:col-span-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -966,59 +976,8 @@ function PrincipalJobsPage({ auth, principalScope }: {
                     </div>
                   )}
                   {!!job.last_results?.length && (
-                    <div className="mt-3 space-y-2">
-                      <Label className="text-xs font-semibold">Last run record</Label>
-                      <p className="text-xs text-muted-foreground">
-                        Runtime completion, schema verification and deliverable acceptance are separate outcomes.
-                        A completed runtime step is not an accepted deliverable, and a passed schema check does not
-                        verify external work.
-                      </p>
-                      {job.last_results.map((result, i) => (
-                        <details key={i} className="rounded-md border p-2 text-xs">
-                          <summary className="cursor-pointer break-words font-medium">
-                            Step {i + 1}: {result.step || "task"} — {result.accepted === true
-                              ? "accepted"
-                              : result.success
-                                ? "completed, not accepted"
-                                : "unsuccessful"}
-                            {result.degraded && ` · degraded fallback (${result.degradation_reason || "reason not recorded"})`}
-                            {result.machine_verification?.status === "failed" && " · machine verification failed"}
-                            {result.machine_verification?.status === "passed" && " · output schema passed (external work unverified)"}
-                          </summary>
-                          <div className="mt-2 space-y-1 break-words">
-                            {result.status && <p>Runtime status · {result.status}</p>}
-                            {result.actual_provider || result.actual_model
-                              ? <p>Provider · {result.actual_provider || "not recorded"} · Model · {result.actual_model || "not recorded"}</p>
-                              : <p className="text-muted-foreground">Provider and model identities were not recorded for this step.</p>}
-                            {result.response
-                              ? <div className="space-y-1">
-                                <p className="font-medium">Answer returned</p>
-                                <pre className="max-h-72 overflow-auto whitespace-pre-wrap rounded bg-muted/30 p-2 text-xs">{result.response}</pre>
-                              </div>
-                              : <p>No natural-language answer was returned for this step.</p>}
-                            {!!result.sources?.length && <div className="space-y-1">
-                              <p className="font-medium">Sources ({result.source_count ?? result.sources.length} recorded)</p>
-                              <ul className="space-y-1">
-                                {result.sources.map((source, index) => <li key={index} className="break-all">
-                                  {source.title || "Untitled source"}{source.url ? ` — ${source.url}` : ""}
-                                </li>)}
-                              </ul>
-                              {(result.source_count ?? result.sources.length) > result.sources.length &&
-                                <p className="text-muted-foreground">Showing the first {result.sources.length} of {result.source_count} recorded source references.</p>}
-                            </div>}
-                            {!!result.citation_count && <p>Citations recorded · {result.citation_count}</p>}
-                            {!!result.input_bindings?.length && <>
-                              <p className="font-medium">Input binding receipts</p>
-                              <ul className="space-y-1">
-                                {result.input_bindings.map(receipt => <li key={receipt.name} className="break-words">
-                                  {receipt.name} ({receipt.type}{receipt.required ? "" : ", optional"}) ← step {receipt.source_step + 1} · {receipt.path ? `${receipt.field}.${receipt.path}` : receipt.field} · {receipt.bytes} bytes · sha256 {receipt.sha256.slice(0, 12)}…
-                                </li>)}
-                              </ul>
-                            </>}
-                            {result.machine_verification?.reason && <p className="text-muted-foreground">Verification · {result.machine_verification.reason}</p>}
-                          </div>
-                        </details>
-                      ))}
+                    <div className="mt-3">
+                      <JobLastRunRecord results={job.last_results} />
                     </div>
                   )}
                   <Label className="text-xs font-semibold">Task & Agent Chain</Label>
@@ -1053,7 +1012,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
             ))}
           </div>
 
-        </div>
+        </div>}
 
         <Alert>
           <Info className="h-4 w-4" />
