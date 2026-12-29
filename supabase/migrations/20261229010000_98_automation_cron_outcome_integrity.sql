@@ -6,6 +6,7 @@ BEGIN;
 ALTER TABLE public.automation_cron_jobs
     ADD COLUMN IF NOT EXISTS last_scheduled_occurrence_at timestamptz,
     ADD COLUMN IF NOT EXISTS last_successful_delivery_at timestamptz,
+    ADD COLUMN IF NOT EXISTS last_execution_id uuid,
     ADD COLUMN IF NOT EXISTS last_outcome jsonb;
 
 COMMENT ON COLUMN public.automation_cron_jobs.last_scheduled_occurrence_at IS
@@ -16,6 +17,9 @@ COMMENT ON COLUMN public.automation_cron_jobs.last_run_at IS
 
 COMMENT ON COLUMN public.automation_cron_jobs.last_successful_delivery_at IS
     'UTC timestamp when the scheduled deliverable most recently reached accepted/successful delivery.';
+
+COMMENT ON COLUMN public.automation_cron_jobs.last_execution_id IS
+    'Execution attempt UUID produced by this schedule''s most recent actual target run, used to bind human review delivery confirmation strictly to the originating schedule.';
 
 COMMENT ON COLUMN public.automation_cron_jobs.last_outcome IS
     'Sanitized structured consumer outcome (status, reason_code, summary, correlation_id, target_status, recorded_at). Must never store raw internal exceptions.';

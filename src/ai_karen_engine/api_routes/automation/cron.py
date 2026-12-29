@@ -97,10 +97,30 @@ class CronJobResponse(CronJobRequest):
     last_scheduled_occurrence_at: Optional[datetime] = None
     last_run_at: Optional[datetime] = None
     last_successful_delivery_at: Optional[datetime] = None
+    last_execution_id: Optional[str] = None
     last_error: Optional[str] = None
     last_outcome: Optional[CronOutcomeResponse] = None
     current_blocker: Optional[CronBlockerResponse] = None
     created_at: datetime
+
+
+class _DispatchReceipt(str):
+    """Terminal status string carrying the originating execution UUID when available."""
+
+    execution_id: Optional[str]
+
+    def __new__(cls, status: str, *, execution_id: Optional[str] = None):
+        obj = super().__new__(cls, status)
+        obj.execution_id = execution_id if isinstance(execution_id, str) and execution_id.strip() else None
+        return obj
+
+
+class _QueuedTargetTerminalFailure(RuntimeError):
+    """Raised when a queued target completes with terminal status Failed."""
+
+    def __init__(self, *, execution_id: Optional[str] = None) -> None:
+        super().__init__("Scheduled target recorded terminal failure")
+        self.execution_id = execution_id
 
 
 async def get_cron_summary(*, user: UserData) -> Dict[str, Any]:
@@ -227,7 +247,8 @@ async def _dispatch_claimed_cron(job: Dict[str, Any]) -> str:
         occurrence_key=occurrence_key,
         source_claim=ScheduledSourceClaim("cron", cron_id, str(job.get("claim_token") or "")),
     )
-    return _terminal_dispatch_status(result, job_type=job_type, target_id=target_id)
+    status = _terminal_dispatch_status(result, job_type=job_type, target_id=target_id)
+    return _DispatchReceipt(status, execution_id=result.get("execution_id"))
 
 
 def _occurrence_correlation_id(job: Dict[str, Any]) -> str:
@@ -371,6 +392,7 @@ async def _handle_claimed_cron_job(
         now=datetime.now(timezone.utc),
         timezone_id=str(job.get("timezone_id") or "UTC"),
     )
+    execution_id = getattr(receipt, "execution_id", None) if executed else None
     completed = await repository.complete_cron_claim(
         cron_id,
         claim_token,
@@ -378,6 +400,7 @@ async def _handle_claimed_cron_job(
         last_error=error,
         executed=executed,
         delivered=delivered,
+        execution_id=execution_id,
         last_outcome=outcome,
     )
     if not completed:
@@ -410,6 +433,63 @@ async def _cron_executor_loop() -> None:
             logger.exception("automation.cron.worker.failed", extra={"worker_id": worker_id})
             await asyncio.sleep(_CRON_POLL_SECONDS)
 
+
+async def _reconcile_queued_cron_outcome(
+    item: QueueItem,
+    *,
+    reason_code: str,
+    executed: bool,
+    delivered: bool,
+    target_status: Optional[str] = None,
+    execution_id: Optional[str] = None,
+) -> None:
+    """Reconcile a queued cron occurrence back onto its originating schedule.
+
+    Only cron-originated queue items carrying `cron_id` and `occurrence_key`
+    are reconciled; updates are occurrence-bound by `correlation_id` so a late
+    worker never overwrites a newer occurrence's outcome.
+    """
+    payload = dict(item.payload or {})
+    cron_id = str(payload.get("cron_id") or "").strip()
+    occurrence_key = str(payload.get("occurrence_key") or "").strip()
+    tenant_id = str(payload.get("tenant_id") or "").strip()
+    created_by = str(payload.get("created_by") or "").strip()
+    if not (cron_id and occurrence_key and tenant_id and created_by):
+        return
+    correlation_id = f"automation:{occurrence_key}"
+    outcome = build_cron_outcome(
+        reason_code,
+        correlation_id=correlation_id,
+        target_status=target_status,
+    )
+    sanitized_error = format_sanitized_last_error(outcome)
+    try:
+        repo = get_automation_repository()
+        reconcile = getattr(repo, "reconcile_queued_cron_outcome", None)
+        if not callable(reconcile):
+            return
+        await reconcile(
+            cron_id,
+            tenant_id,
+            created_by=created_by,
+            correlation_id=correlation_id,
+            executed=executed,
+            delivered=delivered,
+            execution_id=execution_id,
+            last_outcome=outcome,
+            last_error=sanitized_error,
+        )
+    except Exception:
+        logger.warning(
+            "automation.queue.cron_reconciliation_failed",
+            extra={
+                "queue_item_id": item.id,
+                "cron_id": cron_id,
+                "correlation_id": correlation_id,
+                "reason_code": reason_code,
+            },
+            exc_info=True,
+        )
 
 
 async def _execute_claimed_queue_item(item: QueueItem) -> tuple[str, str]:
@@ -455,9 +535,10 @@ async def _execute_claimed_queue_item(item: QueueItem) -> tuple[str, str]:
     status = _terminal_dispatch_status(
         result, job_type=str(payload["job_type"]), target_id=str(payload["target_id"]),
     )
+    execution_id = result.get("execution_id")
     if status == "Failed":
-        raise RuntimeError("Scheduled target recorded terminal failure")
-    return tenant_id, status
+        raise _QueuedTargetTerminalFailure(execution_id=execution_id)
+    return tenant_id, _DispatchReceipt(status, execution_id=execution_id)
 
 
 async def _queue_worker_loop() -> None:
@@ -496,13 +577,28 @@ async def _queue_worker_loop() -> None:
                 )
                 if not ack.success or not ack.data:
                     raise RuntimeError(ack.error or "Queue acknowledgement claim was lost")
+                reason_by_status = {
+                    "Success": "scheduled_execution_succeeded",
+                    "ReviewRequired": "deliverable_awaiting_review",
+                    "Rejected": "scheduled_target_rejected",
+                }
+                reason_code = reason_by_status.get(str(target_status))
+                if reason_code:
+                    await _reconcile_queued_cron_outcome(
+                        item,
+                        reason_code=reason_code,
+                        executed=True,
+                        delivered=str(target_status) == "Success",
+                        target_status=str(target_status),
+                        execution_id=getattr(target_status, "execution_id", None),
+                    )
                 logger.info(
                     "automation.queue.delivery_acknowledged",
                     extra={
                         "queue_item_id": item.id,
                         "tenant_id": tenant_id,
                         "worker_id": worker_id,
-                        "target_status": target_status,
+                        "target_status": str(target_status),
                         "independently_verified": False,
                     },
                 )
@@ -515,6 +611,23 @@ async def _queue_worker_loop() -> None:
                     str(exc),
                     claim_token=item.claim_token,
                 )
+                if isinstance(exc, _QueuedTargetTerminalFailure):
+                    await _reconcile_queued_cron_outcome(
+                        item,
+                        reason_code="scheduled_target_failed",
+                        executed=True,
+                        delivered=False,
+                        target_status="Failed",
+                        execution_id=exc.execution_id,
+                    )
+                elif isinstance(exc, AutomationTaskAwaitingReview):
+                    await _reconcile_queued_cron_outcome(
+                        item,
+                        reason_code="blocked_awaiting_review",
+                        executed=False,
+                        delivered=False,
+                        target_status="ReviewRequired",
+                    )
                 logger.exception(
                     "automation.queue.processing.failed",
                     extra={

@@ -293,6 +293,7 @@ def _cron_row(row: Any) -> Dict[str, Any]:
         "last_scheduled_occurrence_at": data.get("last_scheduled_occurrence_at"),
         "last_run_at": data.get("last_run_at"),
         "last_successful_delivery_at": data.get("last_successful_delivery_at"),
+        "last_execution_id": str(data["last_execution_id"]) if data.get("last_execution_id") else None,
         "last_error": sanitized_error,
         "last_outcome": last_outcome,
         "current_blocker": current_blocker,
@@ -2661,8 +2662,10 @@ class SqlAutomationRepository:
         last_error: Optional[str] = None,
         executed: bool = True,
         delivered: bool = False,
+        execution_id: Optional[str] = None,
         last_outcome: Optional[Dict[str, Any]] = None,
     ) -> bool:
+        normalized_execution_id = _normalized_uuid(execution_id) if executed else None
         outcome_json = json.dumps(last_outcome) if last_outcome is not None else None
         async with async_transaction_scope() as session:
             await session.execute(text("SELECT set_config('app.scheduler_worker', '1', true)"))
@@ -2673,6 +2676,10 @@ class SqlAutomationRepository:
                     SET next_run_at = :next_run_at,
                         last_scheduled_occurrence_at = now(),
                         last_run_at = CASE WHEN :executed THEN now() ELSE last_run_at END,
+                        last_execution_id = CASE
+                            WHEN :executed AND :execution_id IS NOT NULL THEN CAST(:execution_id AS uuid)
+                            ELSE last_execution_id
+                        END,
                         last_successful_delivery_at = CASE
                             WHEN :delivered THEN now()
                             ELSE last_successful_delivery_at
@@ -2696,6 +2703,7 @@ class SqlAutomationRepository:
                     "next_run_at": next_run_at,
                     "executed": bool(executed),
                     "delivered": bool(delivered),
+                    "execution_id": normalized_execution_id,
                     "last_error": last_error,
                     "last_outcome": outcome_json,
                 },
@@ -2713,8 +2721,8 @@ class SqlAutomationRepository:
         """Record a sanitized reason why a claimed occurrence could not be admitted.
 
         Informational only: the fenced lease is preserved so the occurrence
-        can still be reclaimed after expiry for recovery. `last_run_at` and
-        `last_successful_delivery_at` are intentionally left untouched.
+        can still be reclaimed after expiry for recovery. `last_run_at`,
+        `last_execution_id`, and `last_successful_delivery_at` are left untouched.
         """
         outcome_json = json.dumps(last_outcome) if last_outcome is not None else None
         async with async_transaction_scope() as session:
@@ -2741,17 +2749,102 @@ class SqlAutomationRepository:
             )
             return result.scalar_one_or_none() is not None
 
+    async def reconcile_queued_cron_outcome(
+        self,
+        cron_id: str,
+        tenant_id: str,
+        *,
+        created_by: str,
+        correlation_id: str,
+        executed: bool,
+        delivered: bool,
+        execution_id: Optional[str] = None,
+        last_outcome: Optional[Dict[str, Any]] = None,
+        last_error: Optional[str] = None,
+    ) -> bool:
+        """Reconcile a queued occurrence's terminal outcome onto its cron schedule.
+
+        Occurrence-bound via `correlation_id`: if a newer occurrence has already
+        superseded `last_outcome`, its outcome and error are never overwritten.
+        """
+        normalized_execution_id = _normalized_uuid(execution_id) if executed else None
+        outcome_json = json.dumps(last_outcome) if last_outcome is not None else None
+        async with async_transaction_scope() as session:
+            await session.execute(text("SELECT set_config('app.scheduler_worker', '1', true)"))
+            result = await session.execute(
+                text(
+                    """
+                    UPDATE public.automation_cron_jobs
+                    SET last_run_at = CASE
+                            WHEN :executed
+                              AND (last_run_at IS NULL OR last_outcome->>'correlation_id' = :correlation_id)
+                            THEN now()
+                            ELSE last_run_at
+                        END,
+                        last_execution_id = CASE
+                            WHEN :executed AND :execution_id IS NOT NULL
+                              AND (last_execution_id IS NULL OR last_outcome->>'correlation_id' = :correlation_id)
+                            THEN CAST(:execution_id AS uuid)
+                            ELSE last_execution_id
+                        END,
+                        last_successful_delivery_at = CASE
+                            WHEN :delivered
+                              AND (last_successful_delivery_at IS NULL OR last_outcome->>'correlation_id' = :correlation_id)
+                            THEN now()
+                            ELSE last_successful_delivery_at
+                        END,
+                        last_outcome = CASE
+                            WHEN last_outcome->>'correlation_id' = :correlation_id
+                            THEN COALESCE(CAST(:last_outcome AS jsonb), last_outcome)
+                            ELSE last_outcome
+                        END,
+                        last_error = CASE
+                            WHEN last_outcome->>'correlation_id' = :correlation_id
+                            THEN :last_error
+                            ELSE last_error
+                        END,
+                        updated_at = now()
+                    WHERE cron_id = :cron_id
+                      AND tenant_id = CAST(:tenant_id AS uuid)
+                      AND created_by = CAST(:created_by AS uuid)
+                      AND (
+                          last_outcome->>'correlation_id' = :correlation_id
+                          OR (:executed AND last_run_at IS NULL)
+                          OR (:delivered AND last_successful_delivery_at IS NULL)
+                      )
+                    RETURNING cron_id
+                    """
+                ),
+                {
+                    "cron_id": cron_id,
+                    "tenant_id": tenant_id,
+                    "created_by": created_by,
+                    "correlation_id": correlation_id,
+                    "executed": bool(executed),
+                    "delivered": bool(delivered),
+                    "execution_id": normalized_execution_id,
+                    "last_outcome": outcome_json,
+                    "last_error": last_error,
+                },
+            )
+            return result.scalar_one_or_none() is not None
+
     async def sync_cron_after_task_review(
         self,
         task_id: str,
         tenant_id: str,
         *,
         created_by: str,
+        cron_id: str,
+        execution_id: str,
         decision: str,
     ) -> int:
-        """Reflect an owner's committed task review on matching task schedules."""
+        """Reflect an owner's committed task review strictly on the originating schedule."""
         if decision not in {"approve", "reject"}:
             raise ValueError("Invalid task review decision")
+        normalized_execution_id = _normalized_uuid(execution_id)
+        if not normalized_execution_id or not str(cron_id or "").strip():
+            return 0
         approved = decision == "approve"
         outcome = build_cron_outcome(
             "deliverable_reviewed_and_approved" if approved else "deliverable_reviewed_and_rejected",
@@ -2782,17 +2875,21 @@ class SqlAutomationRepository:
                             ELSE last_error
                         END,
                         updated_at = now()
-                    WHERE tenant_id = CAST(:tenant_id AS uuid)
+                    WHERE cron_id = :cron_id
+                      AND tenant_id = CAST(:tenant_id AS uuid)
                       AND created_by = CAST(:created_by AS uuid)
                       AND job_type = 'Task'
                       AND target_id = :task_id
+                      AND last_execution_id = CAST(:execution_id AS uuid)
                     RETURNING cron_id
                     """
                 ),
                 {
+                    "cron_id": cron_id,
                     "tenant_id": tenant_id,
                     "created_by": created_by,
                     "task_id": task_id,
+                    "execution_id": normalized_execution_id,
                     "approved": approved,
                     "reviewed_outcome": outcome_json,
                 },

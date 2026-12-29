@@ -232,6 +232,7 @@ async def test_cron_worker_interruption_preserves_due_occurrence(monkeypatch, ou
             last_error=None,
             executed=True,
             delivered=False,
+            execution_id=None,
             last_outcome=None,
         ):
             calls.append((

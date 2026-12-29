@@ -366,13 +366,17 @@ async def review_saved_task(
     )
     if reviewed is None:
         raise AutomationReviewConflict("The task attempt was already reviewed or replaced")
+    receipt = task.get("resultReceipt") or {}
+    scheduled_cron_id = bounded_evidence_ref(receipt.get("scheduled_cron_id"))
     sync_cron = getattr(repo, "sync_cron_after_task_review", None)
-    if callable(sync_cron):
+    if scheduled_cron_id and callable(sync_cron):
         try:
             await sync_cron(
                 task_id,
                 tenant_id,
                 created_by=user_id,
+                cron_id=scheduled_cron_id,
+                execution_id=normalized_attempt,
                 decision=decision,
             )
         except Exception:
@@ -380,7 +384,8 @@ async def review_saved_task(
                 "automation.task.review_cron_sync_failed",
                 extra={
                     "task_id": task_id, "tenant_id": tenant_id,
-                    "user_id": user_id, "decision": decision,
+                    "user_id": user_id, "cron_id": scheduled_cron_id,
+                    "execution_id": normalized_attempt, "decision": decision,
                 },
                 exc_info=True,
             )
@@ -658,6 +663,7 @@ async def _execute_scheduled_saved_task(
     user: UserData,
     occurrence_key: uuid.UUID,
     source_claim: ScheduledSourceClaim,
+    scheduled_cron_id: Optional[str] = None,
     request_id: Optional[str] = None,
     correlation_id: Optional[str] = None,
     repository: Optional[SqlAutomationRepository] = None,
@@ -668,7 +674,7 @@ async def _execute_scheduled_saved_task(
     return await _execute_saved_task(
         task_id, user=user, request_id=request_id, correlation_id=correlation_id,
         repository=repository, require_session=False, idempotency_key=occurrence_key,
-        source_claim=source_claim,
+        source_claim=source_claim, scheduled_cron_id=scheduled_cron_id,
     )
 
 
@@ -677,6 +683,7 @@ async def _execute_saved_task(
     correlation_id: Optional[str], repository: Optional[SqlAutomationRepository],
     require_session: bool, idempotency_key: uuid.UUID,
     source_claim: Optional[ScheduledSourceClaim] = None,
+    scheduled_cron_id: Optional[str] = None,
 ) -> SavedTaskExecution:
     """One durable execution lifecycle for manual and scheduled invocations."""
     repo = repository or get_automation_repository()
@@ -771,6 +778,19 @@ async def _execute_saved_task(
         result.status in {ChatExecutionStatus.OK, ChatExecutionStatus.DEGRADED}
         and bool(result.answer.strip())
     )
+    receipt_payload: Dict[str, Any] = {
+        **_runtime_result_receipt(result),
+        "execution_request_id": resolved_request_id,
+        "machine_verification": assess_structured_output(
+            task.get("verificationContract"),
+            result.structured_content,
+            runtime_status=result.status.value,
+            degraded=bool(result.metadata.degraded_mode),
+        ),
+    }
+    safe_cron_id = bounded_evidence_ref(scheduled_cron_id)
+    if safe_cron_id:
+        receipt_payload["scheduled_cron_id"] = safe_cron_id
     completed = await repo.complete_task(
         task_id, tenant_id,
         claim_token=claim_token,
@@ -781,16 +801,7 @@ async def _execute_saved_task(
             else "runtime_execution_failed"
         ),
         runtime_task_id=result.metadata.correlation_id,
-        result_receipt={
-            **_runtime_result_receipt(result),
-            "execution_request_id": resolved_request_id,
-            "machine_verification": assess_structured_output(
-                task.get("verificationContract"),
-                result.structured_content,
-                runtime_status=result.status.value,
-                degraded=bool(result.metadata.degraded_mode),
-            ),
-        },
+        result_receipt=receipt_payload,
     )
     if completed is None:
         raise AutomationTaskClaimLost(
@@ -870,11 +881,17 @@ async def _execute_automation_target(
     if not isinstance(occurrence_key, uuid.UUID) or occurrence_key.version != 5:
         raise ValueError("A stable scheduled occurrence key is required")
     correlation_id = f"automation:{occurrence_key}"
+    scheduled_cron_id: Optional[str] = None
+    if source_claim.kind == "cron":
+        scheduled_cron_id = source_claim.row_id
+    elif source_claim.kind == "queue" and source_id and source_id != source_claim.row_id:
+        scheduled_cron_id = source_id
     if job_type == "Task":
         outcome = await _execute_scheduled_saved_task(
             target_id,
             user=user,
             occurrence_key=occurrence_key, source_claim=source_claim,
+            scheduled_cron_id=scheduled_cron_id,
             request_id=correlation_id,
             correlation_id=correlation_id,
         )

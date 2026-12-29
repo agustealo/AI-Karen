@@ -252,4 +252,47 @@ describe("CronJobsPage outcome integrity and actionable recovery", () => {
       expect(container.querySelector('[data-focused-task="true"]')).not.toBeNull();
     });
   });
+
+  it("never fabricates schedule delivery timestamps from an unrelated manual task review", async () => {
+    mocks.get.mockImplementation((path: string) => {
+      if (path === "/api/automation/cron") {
+        return Promise.resolve([
+          {
+            id: "cron-paused-never-ran",
+            taskName: "Paused Briefing Schedule",
+            schedule: "0 7 * * *",
+            targetId: "task-manual-approved",
+            type: "Task",
+            enabled: false,
+            nextRun: "Disabled",
+            last_scheduled_occurrence_at: null,
+            last_run_at: null,
+            last_successful_delivery_at: null,
+            created_at: "2026-03-01T00:00:00+00:00",
+          },
+        ]);
+      }
+      if (path === "/api/tasks") {
+        return Promise.resolve([
+          {
+            id: "task-manual-approved",
+            name: "Paused Briefing Schedule",
+            status: "Success",
+            reviewedAt: "2026-03-02T14:00:00+00:00",
+          },
+        ]);
+      }
+      if (path === "/api/automation/jobs") {
+        return Promise.resolve([]);
+      }
+      throw new Error("Unexpected URL " + path);
+    });
+
+    render(<CronJobsPage />);
+
+    expect(await screen.findByText("Paused Briefing Schedule")).toBeTruthy();
+    expect(screen.getByText("Not evaluated yet")).toBeTruthy();
+    expect(screen.getByText("Not executed yet")).toBeTruthy();
+    expect(screen.getByText("None yet")).toBeTruthy();
+  });
 });

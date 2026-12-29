@@ -51,6 +51,7 @@ class FakeCronRepository:
         last_error=None,
         executed=True,
         delivered=False,
+        execution_id=None,
         last_outcome=None,
     ):
         self.completed.append({
@@ -60,6 +61,7 @@ class FakeCronRepository:
             "last_error": last_error,
             "executed": executed,
             "delivered": delivered,
+            "execution_id": execution_id,
             "last_outcome": last_outcome,
         })
         return True
@@ -307,11 +309,18 @@ async def test_jamaica_briefing_recurring_lifecycle_preserves_timestamps_and_rev
                 "last_scheduled_occurrence_at": None,
                 "last_run_at": None,
                 "last_successful_delivery_at": None,
+                "last_execution_id": None,
                 "last_error": None,
                 "last_outcome": None,
                 "claim_token": str(uuid.uuid4()),
                 "created_at": day1 - timedelta(hours=1),
                 "updated_at": day1 - timedelta(hours=1),
+            }
+            self.paused_sibling = {
+                **self.cron,
+                "cron_id": "cron-jamaica-paused-sibling",
+                "enabled": False,
+                "claim_token": None,
             }
 
         async def renew_cron_claim(self, cid, token):
@@ -326,6 +335,7 @@ async def test_jamaica_briefing_recurring_lifecycle_preserves_timestamps_and_rev
             last_error=None,
             executed=True,
             delivered=False,
+            execution_id=None,
             last_outcome=None,
         ):
             assert cid == cron_id and token == self.cron["claim_token"]
@@ -333,6 +343,8 @@ async def test_jamaica_briefing_recurring_lifecycle_preserves_timestamps_and_rev
             self.cron["last_scheduled_occurrence_at"] = clock[0]
             if executed:
                 self.cron["last_run_at"] = clock[0]
+                if execution_id:
+                    self.cron["last_execution_id"] = execution_id
             if delivered:
                 self.cron["last_successful_delivery_at"] = clock[0]
             self.cron["last_error"] = last_error
@@ -352,18 +364,23 @@ async def test_jamaica_briefing_recurring_lifecycle_preserves_timestamps_and_rev
             self.task["reviewedAt"] = clock[0].isoformat()
             return dict(self.task)
 
-        async def sync_cron_after_task_review(self, tid, ten_id, *, created_by, decision):
+        async def sync_cron_after_task_review(
+            self, tid, ten_id, *, created_by, cron_id: str, execution_id: str, decision: str,
+        ):
             assert tid == task_id and ten_id == tenant_id and created_by == owner_id
-            if decision == "approve":
-                self.cron["last_successful_delivery_at"] = clock[0]
-                self.cron["last_outcome"] = build_cron_outcome(
-                    "deliverable_reviewed_and_approved",
-                    target_status="Success",
-                    recorded_at=clock[0],
-                )
-                self.cron["last_error"] = None
-                return 1
-            return 0
+            updated = 0
+            for row in (self.cron, self.paused_sibling):
+                if row["cron_id"] == cron_id and row["last_execution_id"] == execution_id:
+                    if decision == "approve":
+                        row["last_successful_delivery_at"] = clock[0]
+                        row["last_outcome"] = build_cron_outcome(
+                            "deliverable_reviewed_and_approved",
+                            target_status="Success",
+                            recorded_at=clock[0],
+                        )
+                        row["last_error"] = None
+                    updated += 1
+            return updated
 
     repo = InMemoryLifecycleRepo()
 
@@ -382,8 +399,9 @@ async def test_jamaica_briefing_recurring_lifecycle_preserves_timestamps_and_rev
             "attachment_count": 0,
             "source_count": 0,
             "sources": [],
+            "scheduled_cron_id": cron_id,
         }
-        return "ReviewRequired"
+        return cron_routes._DispatchReceipt("ReviewRequired", execution_id=execution_id)
 
     next_runs = iter([day2, day3])
     monkeypatch.setattr(cron_routes, "_dispatch_claimed_cron", dispatch)
@@ -394,6 +412,7 @@ async def test_jamaica_briefing_recurring_lifecycle_preserves_timestamps_and_rev
     after_day1 = cron_routes.CronJobResponse(**_cron_row(repo.cron))
     assert after_day1.last_scheduled_occurrence_at == day1
     assert after_day1.last_run_at == day1
+    assert after_day1.last_execution_id == execution_id
     assert after_day1.last_successful_delivery_at is None
     assert after_day1.current_blocker is not None
     assert after_day1.current_blocker.code == "deliverable_awaiting_review"
@@ -407,6 +426,7 @@ async def test_jamaica_briefing_recurring_lifecycle_preserves_timestamps_and_rev
     after_day2 = cron_routes.CronJobResponse(**_cron_row(repo.cron))
     assert after_day2.last_scheduled_occurrence_at == day2
     assert after_day2.last_run_at == day1  # CRITICAL: NOT overwritten by Day 2 skip!
+    assert after_day2.last_execution_id == execution_id  # Preserved across skip!
     assert after_day2.last_successful_delivery_at is None
     assert after_day2.nextRun == day3.isoformat()
     assert after_day2.current_blocker is not None
@@ -415,7 +435,7 @@ async def test_jamaica_briefing_recurring_lifecycle_preserves_timestamps_and_rev
     assert after_day2.current_blocker.recommended_action == "review_deliverable"
     assert repo.task["status"] == "ReviewRequired"  # Explicit human acceptance preserved!
 
-    # Owner reviews and approves Day 1 briefing -> delivery timestamp set & blocker cleared
+    # Owner reviews and approves Day 1 briefing -> delivery timestamp set ONLY on originating schedule
     approval_time = day2 + timedelta(hours=2)
     clock[0] = approval_time
     owner = UserData(
@@ -443,3 +463,210 @@ async def test_jamaica_briefing_recurring_lifecycle_preserves_timestamps_and_rev
     assert after_review.last_error is None
     assert after_review.last_outcome is not None
     assert after_review.last_outcome.reason_code == "deliverable_reviewed_and_approved"
+
+    # Paused / never-run sibling schedule targeting the same task must NEVER receive delivery evidence.
+    sibling_after_review = cron_routes.CronJobResponse(**_cron_row(repo.paused_sibling))
+    assert sibling_after_review.last_run_at is None
+    assert sibling_after_review.last_successful_delivery_at is None
+    assert sibling_after_review.last_execution_id is None
+
+
+@pytest.mark.asyncio
+async def test_manual_task_review_never_stamps_schedule_delivery():
+    """Approving a manually executed task must never call sync_cron_after_task_review."""
+    tenant_id = str(uuid.uuid4())
+    owner_id = str(uuid.uuid4())
+    execution_id = str(uuid.uuid4())
+    sync_calls: list[dict] = []
+
+    class ManualReviewRepo:
+        async def get_task(self, tid, ten_id, *, created_by):
+            return {
+                "id": tid,
+                "created_by": owner_id,
+                "tenant_id": tenant_id,
+                "status": "ReviewRequired",
+                "executionId": execution_id,
+                "verificationContract": {},
+                "resultReceipt": {
+                    "answer_text": "Manual task execution result.",
+                    "answer_truncated": False,
+                    "source_refs_truncated": False,
+                    "artifact_count": 0,
+                    "attachment_count": 0,
+                    "source_count": 0,
+                    "sources": [],
+                },
+            }
+
+        async def review_task(self, tid, ten_id, *, user_id, execution_id, decision, note):
+            return {"id": tid, "status": "Success"}
+
+        async def sync_cron_after_task_review(self, *args, **kwargs):
+            sync_calls.append({"args": args, "kwargs": kwargs})
+            return 1
+
+    owner = UserData(
+        user_id=owner_id,
+        tenant_id=tenant_id,
+        email="owner@example.com",
+        roles=["user"],
+        is_active=True,
+        is_verified=True,
+    )
+    reviewed = await review_saved_task(
+        "task-manual-1",
+        user=owner,
+        execution_id=execution_id,
+        decision="approve",
+        repository=ManualReviewRepo(),
+    )
+    assert reviewed["status"] == "Success"
+    assert sync_calls == []
+
+
+@pytest.mark.asyncio
+async def test_queued_cron_execution_reconciles_without_overwriting_newer_occurrence(monkeypatch):
+    """Queued schedules reconcile execution & delivery when the worker finishes,
+    and a late worker for an older occurrence cannot overwrite a newer occurrence's outcome."""
+    import asyncio
+    from ai_karen_engine.services.automation.execution import scheduled_occurrence_key
+    from ai_karen_engine.services.database.repositories.base import RepositoryResult
+    from ai_karen_engine.services.database.repositories.queue_client import QueueItem
+
+    tenant_id = str(uuid.uuid4())
+    owner_id = str(uuid.uuid4())
+    cron_id = "cron-queued-1"
+    due_1 = datetime(2026, 3, 1, 7, 0, tzinfo=timezone.utc)
+    due_2 = datetime(2026, 3, 2, 7, 0, tzinfo=timezone.utc)
+    occ_1 = scheduled_occurrence_key(tenant_id=tenant_id, owner_id=owner_id, source_id=cron_id, due_at=due_1)
+    occ_2 = scheduled_occurrence_key(tenant_id=tenant_id, owner_id=owner_id, source_id=cron_id, due_at=due_2)
+    exec_1 = str(uuid.uuid4())
+
+    cron_row = {
+        "cron_id": cron_id,
+        "tenant_id": tenant_id,
+        "created_by": owner_id,
+        "task_name": "Queued Job",
+        "schedule": "0 7 * * *",
+        "timezone_id": "UTC",
+        "local_time": None,
+        "job_type": "Job",
+        "target_id": "job-1",
+        "enabled": True,
+        "action": "enqueue",
+        "next_run_at": due_2,
+        "last_scheduled_occurrence_at": due_1,
+        "last_run_at": None,
+        "last_successful_delivery_at": None,
+        "last_execution_id": None,
+        "last_error": None,
+        "last_outcome": build_cron_outcome("occurrence_enqueued", correlation_id=f"automation:{occ_1}"),
+        "claim_token": None,
+        "created_at": due_1,
+        "updated_at": due_1,
+    }
+
+    class QueuedReconcileRepo:
+        async def reconcile_queued_cron_outcome(
+            self,
+            cid,
+            ten_id,
+            *,
+            created_by,
+            correlation_id,
+            executed,
+            delivered,
+            execution_id=None,
+            last_outcome=None,
+            last_error=None,
+        ):
+            assert (cid, ten_id, created_by) == (cron_id, tenant_id, owner_id)
+            matches_current = (cron_row["last_outcome"] or {}).get("correlation_id") == correlation_id
+            if executed and (cron_row["last_run_at"] is None or matches_current):
+                cron_row["last_run_at"] = datetime.now(timezone.utc)
+                if execution_id:
+                    cron_row["last_execution_id"] = execution_id
+            if delivered and (cron_row["last_successful_delivery_at"] is None or matches_current):
+                cron_row["last_successful_delivery_at"] = datetime.now(timezone.utc)
+            if matches_current:
+                cron_row["last_outcome"] = last_outcome
+                cron_row["last_error"] = last_error
+                return True
+            return False
+
+    item_1 = QueueItem(
+        id=f"cron-occurrence:{occ_1}",
+        queue="automation",
+        tenant_id=tenant_id,
+        claim_token=str(uuid.uuid4()),
+        created_at=due_1,
+        available_at=due_1,
+        payload={
+            "cron_id": cron_id,
+            "tenant_id": tenant_id,
+            "created_by": owner_id,
+            "job_type": "Job",
+            "target_id": "job-1",
+            "due_at": due_1.isoformat(),
+            "occurrence_key": str(occ_1),
+        },
+    )
+
+    class OneShotQueue:
+        def __init__(self, items):
+            self._items = list(items)
+
+        async def dequeue(self, queue, worker_id):
+            if not self._items:
+                raise asyncio.CancelledError()
+            return RepositoryResult(success=True, data=self._items.pop(0))
+
+        async def renew_claim(self, queue, item_id, claim_token=None):
+            return RepositoryResult(success=True, data=True)
+
+        async def ack(self, queue, item_id, claim_token=None):
+            return RepositoryResult(success=True, data=True)
+
+        async def nack(self, queue, item_id, error, claim_token=None):
+            return RepositoryResult(success=True, data=True)
+
+    repo = QueuedReconcileRepo()
+    monkeypatch.setattr(cron_routes, "get_automation_repository", lambda: repo)
+    monkeypatch.setattr(cron_routes, "get_queue_client", lambda: OneShotQueue([item_1]))
+
+    async def resolve(*, user_id, tenant_id):
+        return UserData(user_id=user_id, tenant_id=tenant_id, roles=["user"])
+
+    async def execute_success(**kwargs):
+        return {"target_type": "Job", "target_id": "job-1", "status": "Success", "execution_id": exec_1}
+
+    monkeypatch.setattr(cron_routes, "resolve_scheduled_principal", resolve)
+    monkeypatch.setattr(cron_routes, "execute_automation_target", execute_success)
+
+    with pytest.raises(asyncio.CancelledError):
+        await cron_routes._queue_worker_loop()
+
+    # Normal queued completion updates execution, delivery, execution_id, and outcome.
+    assert cron_row["last_run_at"] is not None
+    assert cron_row["last_successful_delivery_at"] is not None
+    assert cron_row["last_execution_id"] == exec_1
+    assert cron_row["last_outcome"]["reason_code"] == "scheduled_execution_succeeded"
+
+    # Now suppose occurrence 2 superseded the schedule with a newer outcome,
+    # and a stale queued failure for occurrence 1 arrives late.
+    newer_outcome = build_cron_outcome("occurrence_enqueued", correlation_id=f"automation:{occ_2}")
+    cron_row["last_outcome"] = newer_outcome
+    cron_row["last_error"] = None
+
+    await cron_routes._reconcile_queued_cron_outcome(
+        item_1,
+        reason_code="scheduled_target_failed",
+        executed=True,
+        delivered=False,
+        target_status="Failed",
+        execution_id=exec_1,
+    )
+    # Newer occurrence's outcome & error must remain intact!
+    assert cron_row["last_outcome"] == newer_outcome
+    assert cron_row["last_error"] is None

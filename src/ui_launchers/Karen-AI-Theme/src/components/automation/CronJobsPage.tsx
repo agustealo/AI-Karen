@@ -110,7 +110,7 @@ function resolveBlocker(job: CronJob, targetTask?: Task): CronBlocker | null {
   if (backendBlocker) {
     return backendBlocker;
   }
-  if (targetTask?.status === "ReviewRequired") {
+  if (job.enabled && targetTask?.status === "ReviewRequired") {
     return {
       code: "deliverable_awaiting_review",
       title: "Awaiting your review",
@@ -416,10 +416,7 @@ export default function CronJobsPage({
               : undefined;
             const activeBlocker = resolveBlocker(job, targetTask);
             const isAwaitingReview = activeBlocker?.recommended_action === "review_deliverable";
-            const deliveryTimestamp =
-              job.last_successful_delivery_at ||
-              (targetTask?.status === "Success" ? targetTask.reviewedAt : null) ||
-              null;
+            const deliveryTimestamp = job.last_successful_delivery_at || null;
             const displayName = job.taskName || job.name || "Unnamed Task";
             const targetAction: CronTargetAction | null = resolvedTargetId
               ? { cronId: job.id, type: job.type, targetId: resolvedTargetId, taskName: displayName }
