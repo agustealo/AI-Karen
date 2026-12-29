@@ -87,7 +87,7 @@ export function ArticleReader({ source }: ArticleReaderProps) {
             type="button"
             aria-pressed={showOriginal}
             onClick={() => setShowOriginal(value => !value)}
-            className="min-h-10 rounded-xl border border-border/60 px-3 py-2 text-sm font-medium hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            className="min-h-10 rounded-xl border border-border/60 px-3 py-2 text-sm font-medium hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
           >
             {showOriginal ? 'Return to readable excerpts' : 'View original extracted text'}
           </button>

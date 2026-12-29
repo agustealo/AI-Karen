@@ -17,14 +17,14 @@ performed yet.
     real UI journey for results/inspector/library states.
   - `tests/visual/playwright.visual.config.ts` — isolated visual config
     (`toHaveScreenshot` thresholds, snapshot path, base URL from `KIS_BASE_URL`).
-  - `tests/intelligent-search-visual-contract.test.ts` — four Vitest guards over
-    the matrix, tolerances, mask policy and tokens.
+  - `tests/intelligent-search-visual-contract.test.ts` — Vitest guards over the
+    matrix, tolerances, mask policy, nav cells and tokens.
 
 ## Verified now
 
 - `tsc --noEmit` → 0 errors.
-- Vitest contract suite → 4/4 passed (25 unique cells; exact tolerances; masks
-  limited to status/aria-live/time/data-visual-mask; token values).
+- Vitest contract suite → passed (25 unique cells; exact tolerances; masks
+  limited to explicitly marked `data-visual-mask` nodes; token values).
 - `npx playwright test --config=tests/visual/playwright.visual.config.ts --list`
   → **25 tests in 1 file**.
 - Running the suite without an authenticated state → **25 skipped** with the
@@ -86,11 +86,12 @@ Then run without `--update-snapshots` on the candidate checkout to compare.
   (`bottom: -44px` at 768px), colliding with the Options row. Fixed by moving
   submission into the composer's action row (no absolute positioning);
   Enter-to-submit unchanged.
-- **Deterministic evidence states.** Paying for a live search in every
-  results/inspector cell made the matrix slow and load-sensitive (two cells
-  exceeded the 5-minute test timeout under contention). By default those cells
-  now restore the owner's most recent saved investigation through the real
-  restore path; `KIS_VISUAL_LIVE_SEARCH=1` opts back into the full live-search
-  variant when a run has the time budget for it.
+- **Deterministic evidence states (superseded by KIS-UX-12H).** Restoring the
+  owner's most recent saved investigation made evidence content vary between
+  runs and could restore citation-less evidence. The capture now seeds a fixed
+  fixture investigation through route interception
+  (`tests/visual/intelligentSearchFixture.ts`); `KIS_VISUAL_LIVE_SEARCH=1`
+  remains the opt-in live variant. See
+  `docs/handoff/KIS_UX12H_REMEDIATION.md`.
 
 `PRODUCTION_HOLD` unchanged; no deployment.

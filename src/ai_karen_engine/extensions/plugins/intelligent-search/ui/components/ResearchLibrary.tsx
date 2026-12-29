@@ -126,7 +126,7 @@ export function ResearchLibrary({ onClose, onOpen }: ResearchLibraryProps) {
           </p>
         </div>
         <button type="button" onClick={onClose} aria-label="Close research library"
-          className="inline-flex min-h-11 sm:min-h-9 items-center gap-1 rounded-lg px-2 py-1 text-sm text-muted-foreground hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+          className="inline-flex min-h-11 sm:min-h-9 items-center gap-1 rounded-lg px-2 py-1 text-sm text-muted-foreground hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
           <X className="h-4 w-4" aria-hidden="true" /> Close
         </button>
       </div>
@@ -135,14 +135,14 @@ export function ResearchLibrary({ onClose, onOpen }: ResearchLibraryProps) {
         <label htmlFor="library-search" className="sr-only">Search saved investigations</label>
         <input id="library-search" value={search} onChange={(event: React.ChangeEvent<HTMLInputElement>) => setSearch(event.target.value)}
           placeholder="Search saved investigations"
-          className="min-h-11 sm:min-h-10 min-w-0 flex-1 rounded-xl border border-border/70 bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary" />
+          className="min-h-11 sm:min-h-10 min-w-0 flex-1 rounded-xl border border-border/70 bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent" />
         {search && (
           <button type="button" onClick={clearSearch}
-            className="inline-flex min-h-11 sm:min-h-10 items-center rounded-xl px-3 py-2 text-sm text-muted-foreground hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+            className="inline-flex min-h-11 sm:min-h-10 items-center rounded-xl px-3 py-2 text-sm text-muted-foreground hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
             Clear
           </button>
         )}
-        <button type="submit" className="inline-flex min-h-11 sm:min-h-10 items-center gap-2 rounded-xl border border-border/70 px-4 py-2 text-sm font-medium hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+        <button type="submit" className="inline-flex min-h-11 sm:min-h-10 items-center gap-2 rounded-xl border border-border/70 px-4 py-2 text-sm font-medium hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
           <Search className="h-4 w-4" aria-hidden="true" /> Search
         </button>
       </form>
@@ -180,7 +180,9 @@ export function ResearchLibrary({ onClose, onOpen }: ResearchLibraryProps) {
                 <p className="truncate text-xs text-muted-foreground" title={investigation.query}>{investigation.query}</p>
                 <p className="text-xs text-muted-foreground">
                   {investigation.mode} · revision {investigation.current_revision}
-                  {formatInvestigationUpdated(investigation.updated_at) ? ` · ${formatInvestigationUpdated(investigation.updated_at)}` : ''}
+                  {formatInvestigationUpdated(investigation.updated_at)
+                    ? <span data-visual-mask> · {formatInvestigationUpdated(investigation.updated_at)}</span>
+                    : ''}
                 </p>
               </div>
 
@@ -189,7 +191,7 @@ export function ResearchLibrary({ onClose, onOpen }: ResearchLibraryProps) {
                   <label className="sr-only" htmlFor={`rename-${investigation.id}`}>Investigation title</label>
                   <input id={`rename-${investigation.id}`} value={renameValue} autoFocus onChange={(event: React.ChangeEvent<HTMLInputElement>) => setRenameValue(event.target.value)}
                     aria-label="Investigation title" maxLength={200}
-                    className="min-h-11 sm:min-h-9 w-full rounded-lg border border-border/70 bg-background px-2 py-1 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary" />
+                    className="min-h-11 sm:min-h-9 w-full rounded-lg border border-border/70 bg-background px-2 py-1 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent" />
                   <div className="flex flex-wrap items-center gap-2">
                     <button type="button" disabled={busyId === investigation.id} onClick={() => void commitRename(investigation)}
                       className="min-h-11 sm:min-h-9 rounded-lg border border-border/70 px-3 py-1 text-sm font-medium disabled:opacity-50">Save</button>
@@ -203,7 +205,7 @@ export function ResearchLibrary({ onClose, onOpen }: ResearchLibraryProps) {
                   <div className="flex flex-wrap items-center gap-2">
                     <button type="button" disabled={busyId === investigation.id}
                       onClick={() => void removeInvestigation(investigation.id)}
-                      className="min-h-11 sm:min-h-9 rounded-lg bg-destructive px-3 py-1 text-sm font-medium text-destructive-foreground hover:bg-destructive/90 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+                      className="min-h-11 sm:min-h-9 rounded-lg bg-destructive px-3 py-1 text-sm font-medium text-destructive-foreground hover:bg-destructive/90 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
                       {busyId === investigation.id ? 'Deleting…' : 'Confirm delete'}
                     </button>
                     <button type="button" onClick={() => setConfirmingDelete(null)}
@@ -214,16 +216,16 @@ export function ResearchLibrary({ onClose, onOpen }: ResearchLibraryProps) {
                 <div className="flex flex-wrap items-center gap-2">
                   <button type="button" disabled={openingId === investigation.id}
                     onClick={() => void openInvestigation(investigation.id)}
-                    className="inline-flex min-h-11 sm:min-h-9 items-center gap-1.5 rounded-lg border border-border/70 px-3 py-1 text-sm font-medium hover:bg-muted/60 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+                    className="inline-flex min-h-11 sm:min-h-9 items-center gap-1.5 rounded-lg border border-border/70 px-3 py-1 text-sm font-medium hover:bg-muted/60 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
                     <BookOpen className="h-3.5 w-3.5" aria-hidden="true" /> {openingId === investigation.id ? 'Opening…' : 'Open'}
                   </button>
                   <button type="button" aria-label={`Rename ${investigation.title}`} onClick={() => startRename(investigation)}
-                    className="inline-flex min-h-11 sm:min-h-9 min-w-11 sm:min-w-9 items-center rounded-lg px-2 py-1 text-sm text-muted-foreground hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+                    className="inline-flex min-h-11 sm:min-h-9 min-w-11 sm:min-w-9 items-center rounded-lg px-2 py-1 text-sm text-muted-foreground hover:bg-muted/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
                     <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
                   <button type="button" aria-label={`Delete ${investigation.title}`} disabled={busyId === investigation.id}
                     onClick={() => { setConfirmingDelete(investigation.id); setActionError(null); }}
-                    className="inline-flex min-h-11 sm:min-h-9 min-w-11 sm:min-w-9 items-center rounded-lg px-2 py-1 text-sm text-muted-foreground hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50">
+                    className="inline-flex min-h-11 sm:min-h-9 min-w-11 sm:min-w-9 items-center rounded-lg px-2 py-1 text-sm text-muted-foreground hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-50">
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
                 </div>

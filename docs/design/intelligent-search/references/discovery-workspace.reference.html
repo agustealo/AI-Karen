@@ -1,0 +1,295 @@
+<!DOCTYPE html><html class="dark" lang="en"><head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Intelligent Search — KARI OS</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  content: [
+    "./screens/**/*.{html,js}",
+    "./components/**/*.{html,js}",
+    "./*.html",
+  ],
+  theme: {
+    extend: {
+      colors: {
+        primary: '#000ba6',
+        'primary-hover': '#000dbf',
+        'on-primary': '#ffffff',
+        secondary: '#bec2ff',
+        neutral: '#1e293b',
+        accent: '#50d8e9',
+        surface: '#1e293b',
+        'on-surface': '#f8fafc',
+        'on-surface-variant': '#94a3b8',
+        'surface-dim': '#0f172a',
+        'surface-container': '#334155',
+        background: '#0f172a',
+        'text-primary': '#f8fafc',
+        'text-secondary': '#94a3b8',
+        'text-muted': '#64748b',
+        border: '#334155',
+        outline: '#334155',
+        'border-subtle': '#1e293b',
+        error: '#ef4444',
+        success: '#10b981',
+      },
+      fontFamily: {
+        sans: ['"Inter"', 'sans-serif'],
+        display: ['"Manrope"', 'sans-serif'],
+        headline: ['"Manrope"', 'sans-serif'],
+        title: ['"Manrope"', 'sans-serif'],
+        body: ['"Inter"', 'sans-serif'],
+        label: ['"Inter"', 'sans-serif'],
+      },
+      fontSize: {
+        'display-lg': ['48px', { lineHeight: '1.2', fontWeight: '700' }],
+        'display-lg-mobile': ['36px', { lineHeight: '1.25', fontWeight: '700' }],
+        'headline-lg': ['32px', { lineHeight: '1.25', fontWeight: '700' }],
+        'headline-md': ['28px', { lineHeight: '1.25', fontWeight: '600' }],
+        'headline-sm': ['24px', { lineHeight: '1.3', fontWeight: '600' }],
+        'title-lg': ['20px', { lineHeight: '1.3', fontWeight: '600' }],
+        'body-md': ['16px', { lineHeight: '1.5', fontWeight: '400' }],
+        'body-sm': ['14px', { lineHeight: '1.5', fontWeight: '400' }],
+        'label-sm': ['12px', { lineHeight: '1.5', fontWeight: '500' }],
+      },
+      borderRadius: {
+        sm: '2px',
+        DEFAULT: '4px',
+        md: '6px',
+        lg: '8px',
+        xl: '12px',
+        full: '9999px',
+      },
+      spacing: {
+        xs: '4px',
+        sm: '8px',
+        md: '16px',
+        lg: '24px',
+        xl: '32px',
+      },
+      transitionDuration: {
+        fast: '150ms',
+        standard: '250ms',
+      },
+      transitionTimingFunction: {
+        fast: 'ease-out',
+        standard: 'ease-in-out',
+      },
+    },
+  },
+  plugins: [],
+};</script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=Manrope:wght@600;700&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined {
+      display: inline-block;
+      width: 1em;
+      height: 1em;
+      line-height: 1 !important;
+      box-sizing: content-box;
+      overflow: hidden;
+      white-space: nowrap;
+      direction: ltr;
+      vertical-align: middle;
+    }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body class="bg-background text-text-primary font-body min-h-[1024px] flex flex-col antialiased selection:bg-primary selection:text-on-primary" data-stitch-vh="min-h-[1024px]===min-h-screen">
+
+  <!-- Top Bar -->
+  <header class="border-b border-border-subtle px-lg py-md flex items-center justify-between gap-md">
+    <div class="flex items-center gap-sm">
+      <span class="material-symbols-outlined text-accent text-title-lg">travel_explore</span>
+      <span class="font-title text-title-lg text-text-primary" data-design-text-token="title-lg">Intelligent Search</span>
+      <span class="text-label-sm text-text-secondary hidden sm:inline" data-design-text-token="label-sm">· Personal Research Library</span>
+    </div>
+
+    <nav class="flex items-center gap-sm" aria-label="Primary actions">
+      <a href="#recent-research" class="inline-flex items-center gap-xs bg-surface border border-border rounded-md px-sm py-xs text-label-sm font-medium text-text-secondary hover:text-text-primary transition-colors duration-fast">
+        <span class="material-symbols-outlined text-body-sm">bookmarks</span>
+        <span data-design-text-token="label-sm">History</span>
+      </a>
+    </nav>
+  </header>
+
+  <!-- Main Centered Discovery Stage -->
+  <main class="flex-1 flex flex-col items-center justify-center px-md py-xl gap-xl">
+
+    <section class="w-full max-w-3xl flex flex-col items-center text-center gap-lg">
+      <div class="flex flex-col gap-xs">
+        <h1 class="font-headline text-headline-lg text-text-primary text-balance" data-design-text-token="headline-lg">What do you want to explore?</h1>
+        <p class="text-body-md text-text-secondary text-pretty" data-design-text-token="body-md">Search, discover, investigate and understand.</p>
+      </div>
+
+      <!-- Conversational Search Composer -->
+      <form id="search-form" class="w-full bg-surface border border-border rounded-xl p-md flex flex-col gap-md text-left shadow-md">
+        <div class="flex items-center gap-sm">
+          <span class="material-symbols-outlined text-accent text-title-lg">search</span>
+          <input id="explore-input" type="text" placeholder="Ask a question or enter a website..." aria-label="Ask a question or enter a website" class="w-full bg-surface-dim border border-border rounded-lg px-md py-sm text-body-md text-text-primary placeholder:text-text-secondary focus:border-accent focus:outline-none focus-visible:ring-2 focus-visible:ring-accent">
+          <button type="submit" class="inline-flex items-center gap-xs bg-primary hover:bg-primary-hover text-on-primary rounded-lg px-md py-sm text-body-sm font-medium shrink-0 transition-colors duration-fast">
+            <span data-design-text-token="body-sm">Explore</span>
+            <span class="material-symbols-outlined text-body-md">arrow_forward</span>
+          </button>
+        </div>
+
+        <!-- Capability Mode Pills -->
+        <div class="flex flex-wrap items-center justify-between gap-sm pt-xs border-t border-border-subtle">
+          <div id="mode-pills" class="flex flex-wrap items-center gap-xs" role="tablist" aria-label="Search capability modes">
+            <button type="button" data-mode="Automatic" data-hint="Selects the best research lens and verified sources automatically." class="mode-pill px-sm py-xs rounded-full text-label-sm font-medium bg-primary text-on-primary inline-flex items-center gap-xs">
+              <span class="material-symbols-outlined text-label-sm">auto_awesome</span>
+              <span>Automatic</span>
+            </button>
+            <button type="button" data-mode="Latest news" data-hint="Chronological reporting, publisher filters, and recent vs. background coverage." class="mode-pill px-sm py-xs rounded-full text-label-sm font-medium bg-surface-dim border border-border text-text-secondary hover:text-text-primary inline-flex items-center gap-xs">
+              <span class="material-symbols-outlined text-label-sm">newspaper</span>
+              <span>Latest news</span>
+            </button>
+            <button type="button" data-mode="Research" data-hint="Multi-source synthesis, conflicting evidence, and reusable research report." class="mode-pill px-sm py-xs rounded-full text-label-sm font-medium bg-surface-dim border border-border text-text-secondary hover:text-text-primary inline-flex items-center gap-xs">
+              <span class="material-symbols-outlined text-label-sm">science</span>
+              <span>Research</span>
+            </button>
+            <button type="button" data-mode="Documentation" data-hint="Official-source identification, product versions, and code references." class="mode-pill px-sm py-xs rounded-full text-label-sm font-medium bg-surface-dim border border-border text-text-secondary hover:text-text-primary inline-flex items-center gap-xs">
+              <span class="material-symbols-outlined text-label-sm">menu_book</span>
+              <span>Documentation</span>
+            </button>
+            <button type="button" data-mode="Weather" data-hint="Location conditions, observation timestamps, and supported forecasts." class="mode-pill px-sm py-xs rounded-full text-label-sm font-medium bg-surface-dim border border-border text-text-secondary hover:text-text-primary inline-flex items-center gap-xs">
+              <span class="material-symbols-outlined text-label-sm">partly_cloudy_day</span>
+              <span>Weather</span>
+            </button>
+            <button type="button" data-mode="Markets" data-hint="Market research: company context, recent developments, and supporting filings." class="mode-pill px-sm py-xs rounded-full text-label-sm font-medium bg-surface-dim border border-border text-text-secondary hover:text-text-primary inline-flex items-center gap-xs">
+              <span class="material-symbols-outlined text-label-sm">query_stats</span>
+              <span>Markets</span>
+            </button>
+            <button type="button" data-mode="Extract data" data-hint="Visual field builder, per-field evidence, and CSV/JSON export." class="mode-pill px-sm py-xs rounded-full text-label-sm font-medium bg-surface-dim border border-border text-text-secondary hover:text-text-primary inline-flex items-center gap-xs">
+              <span class="material-symbols-outlined text-label-sm">table_chart</span>
+              <span>Extract data</span>
+            </button>
+          </div>
+
+          <!-- Progressive disclosure trigger -->
+          <button id="btn-scope-toggle" type="button" class="inline-flex items-center gap-xs text-label-sm text-text-secondary hover:text-text-primary">
+            <span class="material-symbols-outlined text-body-sm">tune</span>
+            <span>Options</span>
+          </button>
+        </div>
+
+        <!-- Progressive Disclosure Panel (Hidden by Default) -->
+        <div id="scope-panel" hidden class="pt-sm border-t border-border-subtle grid grid-cols-1 sm:grid-cols-2 gap-sm text-label-sm">
+          <div class="flex flex-col gap-xs">
+            <label for="opt-freshness" class="text-text-secondary font-medium">Time horizon</label>
+            <select id="opt-freshness" class="bg-surface-dim border border-border rounded-md px-sm py-xs text-body-sm text-text-primary focus:border-accent focus:outline-none focus-visible:ring-2 focus-visible:ring-accent">
+              <option selected>Any verified date</option>
+              <option>Past 24 hours</option>
+              <option>Past 30 days</option>
+            </select>
+          </div>
+          <div class="flex flex-col gap-xs">
+            <label for="opt-citation" class="text-text-secondary font-medium">Source preference</label>
+            <select id="opt-citation" class="bg-surface-dim border border-border rounded-md px-sm py-xs text-body-sm text-text-primary focus:border-accent focus:outline-none focus-visible:ring-2 focus-visible:ring-accent">
+              <option selected>Balanced web &amp; official</option>
+              <option>Official &amp; primary filings only</option>
+              <option>Academic &amp; technical docs</option>
+            </select>
+          </div>
+        </div>
+
+        <p id="mode-hint" class="text-label-sm text-text-secondary" data-design-text-token="label-sm">Selects the best research lens and verified sources automatically.</p>
+      </form>
+    </section>
+
+    <!-- Recent Research / Personal Research Library -->
+    <section id="recent-research" class="w-full max-w-3xl flex flex-col gap-md">
+      <div class="flex items-center justify-between gap-sm border-b border-border-subtle pb-sm">
+        <div class="flex items-center gap-sm">
+          <h2 class="font-title text-title-lg text-text-primary" data-design-text-token="title-lg">Recent research</h2>
+          <span class="px-sm py-xs rounded-full bg-surface border border-border text-label-sm text-text-secondary">History</span>
+        </div>
+        <p class="text-label-sm text-text-secondary" data-design-text-token="label-sm">Previous investigations appear here when saved.</p>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-md items-stretch">
+        <article class="bg-surface border border-border rounded-xl p-md flex flex-col justify-between gap-sm h-full">
+          <div class="flex flex-col gap-xs">
+            <div class="flex items-center justify-between gap-xs text-label-sm">
+              <span class="inline-flex items-center gap-xs text-accent font-medium">
+                <span class="material-symbols-outlined text-label-sm">science</span>
+                <span>Research</span>
+              </span>
+              <span class="text-text-secondary tabular-nums">12 sources</span>
+            </div>
+            <h3 class="font-title text-body-md font-semibold text-text-primary text-balance" data-design-text-token="body-md">Jamaica Renewable Energy Transition 2026</h3>
+            <p class="text-label-sm text-text-secondary">Saved investigation covering solar PPA targets and grid storage mandates.</p>
+          </div>
+          <div class="pt-xs border-t border-border-subtle flex items-center justify-between text-label-sm">
+            <span class="text-text-secondary tabular-nums">Dec 23, 2026</span>
+            <span class="text-secondary font-medium">Open</span>
+          </div>
+        </article>
+
+        <article class="bg-surface border border-border rounded-xl p-md flex flex-col justify-between gap-sm h-full">
+          <div class="flex flex-col gap-xs">
+            <div class="flex items-center justify-between gap-xs text-label-sm">
+              <span class="inline-flex items-center gap-xs text-secondary font-medium">
+                <span class="material-symbols-outlined text-label-sm">menu_book</span>
+                <span>Documentation</span>
+              </span>
+              <span class="text-text-secondary tabular-nums">v12.4 docs</span>
+            </div>
+            <h3 class="font-title text-body-md font-semibold text-text-primary text-balance" data-design-text-token="body-md">React Flow Custom Node State Sync</h3>
+            <p class="text-label-sm text-text-secondary">Official API reference for controlled edges and handle validation.</p>
+          </div>
+          <div class="pt-xs border-t border-border-subtle flex items-center justify-between text-label-sm">
+            <span class="text-text-secondary tabular-nums">Dec 21, 2026</span>
+            <span class="text-secondary font-medium">Open</span>
+          </div>
+        </article>
+
+        <article class="bg-surface border border-border rounded-xl p-md flex flex-col justify-between gap-sm h-full">
+          <div class="flex flex-col gap-xs">
+            <div class="flex items-center justify-between gap-xs text-label-sm">
+              <span class="inline-flex items-center gap-xs text-accent font-medium">
+                <span class="material-symbols-outlined text-label-sm">query_stats</span>
+                <span>Markets</span>
+              </span>
+              <span class="text-text-secondary tabular-nums">7 filings</span>
+            </div>
+            <h3 class="font-title text-body-md font-semibold text-text-primary text-balance" data-design-text-token="body-md">Caribbean Sovereign Debt &amp; Yield Context</h3>
+            <p class="text-label-sm text-text-secondary">Central bank briefings and Q4 fiscal outlook citations.</p>
+          </div>
+          <div class="pt-xs border-t border-border-subtle flex items-center justify-between text-label-sm">
+            <span class="text-text-secondary tabular-nums">Dec 19, 2026</span>
+            <span class="text-secondary font-medium">Open</span>
+          </div>
+        </article>
+      </div>
+    </section>
+
+  </main>
+
+  <script>
+    (function () {
+      const hintEl = document.getElementById('mode-hint');
+      document.querySelectorAll('.mode-pill').forEach((pill) => {
+        pill.addEventListener('click', () => {
+          document.querySelectorAll('.mode-pill').forEach((p) => {
+            p.classList.remove('bg-primary', 'text-on-primary');
+            p.classList.add('bg-surface-dim', 'border', 'border-border', 'text-text-secondary');
+          });
+          pill.classList.remove('bg-surface-dim', 'border', 'border-border', 'text-text-secondary');
+          pill.classList.add('bg-primary', 'text-on-primary');
+          hintEl.textContent = pill.dataset.hint;
+        });
+      });
+
+      const scopePanel = document.getElementById('scope-panel');
+      document.getElementById('btn-scope-toggle').addEventListener('click', () => {
+        scopePanel.hidden = !scopePanel.hidden;
+      });
+    })();
+  </script>
+
+
+</body></html>

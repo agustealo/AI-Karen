@@ -50,7 +50,7 @@ function SourceRowList({ rows, onSelectSource }: {
           <div className="flex flex-wrap items-start justify-between gap-2">
             <button type="button" onClick={() => onSelectSource(row.url)}
               aria-label={`Show source: ${row.title}`}
-              className="text-left text-sm font-medium text-foreground underline underline-offset-2 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+              className="text-left text-sm font-medium text-foreground underline underline-offset-2 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
               {row.title}
             </button>
             <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
@@ -87,7 +87,7 @@ export function CapabilityPresentation({ response, onSelectSource }: CapabilityP
           {buildExtractionCsv(response) && (
             <button type="button" aria-label="Export extracted fields as CSV"
               onClick={() => downloadCsv(exportFileName('fields', response.mode), buildExtractionCsv(response) as string)}
-              className="ml-auto inline-flex min-h-9 items-center rounded-lg border border-border/70 px-3 py-1 text-sm hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+              className="ml-auto inline-flex min-h-9 items-center rounded-lg border border-border/70 px-3 py-1 text-sm hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
               Export CSV
             </button>
           )}
@@ -151,7 +151,7 @@ export function CapabilityPresentation({ response, onSelectSource }: CapabilityP
         {buildSourcesCsv(response) && (
           <button type="button" aria-label="Export retrieved sources as CSV"
             onClick={() => downloadCsv(exportFileName('sources', response.mode), buildSourcesCsv(response) as string)}
-            className="ml-auto inline-flex min-h-9 items-center rounded-lg border border-border/70 px-3 py-1 text-sm hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
+            className="ml-auto inline-flex min-h-9 items-center rounded-lg border border-border/70 px-3 py-1 text-sm hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
             Export CSV
           </button>
         )}

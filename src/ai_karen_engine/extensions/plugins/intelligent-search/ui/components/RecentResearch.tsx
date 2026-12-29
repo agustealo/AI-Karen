@@ -59,7 +59,7 @@ export function RecentResearch({ onOpen, onViewAll, refreshKey }: RecentResearch
           <button
             type="button"
             onClick={onViewAll}
-            className="min-h-11 rounded-lg px-2 py-1 text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground sm:min-h-9 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            className="min-h-11 rounded-lg px-2 py-1 text-xs font-medium text-muted-foreground hover:bg-muted/60 hover:text-foreground sm:min-h-9 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
           >
             View all
           </button>
@@ -74,7 +74,7 @@ export function RecentResearch({ onOpen, onViewAll, refreshKey }: RecentResearch
           <button
             type="button"
             onClick={() => void load()}
-            className="mt-2 rounded-lg border border-border/70 px-3 py-1 text-sm hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            className="mt-2 rounded-lg border border-border/70 px-3 py-1 text-sm hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
           >
             Retry
           </button>
@@ -93,12 +93,12 @@ export function RecentResearch({ onOpen, onViewAll, refreshKey }: RecentResearch
                   type="button"
                   onClick={() => void open(investigation.id)}
                   disabled={openingId === investigation.id}
-                  className="h-full w-full rounded-xl border border-border/60 bg-card p-4 text-left transition-colors hover:border-primary/40 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                  className="h-full w-full rounded-xl border border-border/60 bg-card p-4 text-left transition-colors hover:border-primary/40 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                 >
                   <p className="truncate text-sm font-semibold text-foreground">{investigation.title}</p>
                   <p className="mt-1 text-xs text-muted-foreground">
                     {investigation.mode} · revision {investigation.current_revision}
-                    {updated ? ` · ${updated}` : ''}
+                    {updated ? <> · <span data-visual-mask>{updated}</span></> : ''}
                   </p>
                 </button>
               </li>
