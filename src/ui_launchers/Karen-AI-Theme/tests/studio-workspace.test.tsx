@@ -502,6 +502,83 @@ describe("KAS-UX-03B principal-scoped editor lifecycle", () => {
     expect(api.get).toHaveBeenCalledWith("/api/automation/jobs/", currentScope());
   });
 
+  it("refreshes a focused dirty editor without discarding it and blocks save on a changed revision", async () => {
+    const originalGet = api.get.getMockImplementation()!;
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    let refresh = false;
+    api.get.mockImplementation((path: string, scope: TestScope) =>
+      path === "/api/automation/jobs/" && refresh
+        ? Promise.resolve([job("job-1", "Changed elsewhere", "rev-2"), second])
+        : originalGet(path, scope));
+    render(<JobsPage />);
+    await openFirst();
+    fireEvent.click(screen.getByRole("button", { name: "Focus Studio" }));
+    refresh = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await screen.findByText("Revision conflict");
+    expect(screen.getByLabelText("Job name")).toHaveValue("Private draft");
+    expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+    expect(confirm).not.toHaveBeenCalled();
+    expect(api.put).not.toHaveBeenCalled();
+  });
+
+  it.each(["unavailable", "missing"])("retains the open draft but blocks saving when refresh is %s", async (failure) => {
+    const originalGet = api.get.getMockImplementation()!;
+    let refresh = false;
+    api.get.mockImplementation((path: string, scope: TestScope) =>
+      path === "/api/automation/jobs/" && refresh
+        ? failure === "missing" ? Promise.resolve([second]) : Promise.reject(new Error("offline"))
+        : originalGet(path, scope));
+    render(<JobsPage />);
+    await openFirst();
+    refresh = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await screen.findByText("Reload required");
+    expect(screen.getByLabelText("Job name")).toHaveValue("Private draft");
+    expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+    expect(api.put).not.toHaveBeenCalled();
+  });
+
+  it("retains a dirty draft on a same-definition refresh and updates recorded results", async () => {
+    const originalGet = api.get.getMockImplementation()!;
+    let refresh = false;
+    api.get.mockImplementation((path: string, scope: TestScope) =>
+      path === "/api/automation/jobs/" && refresh
+        ? Promise.resolve([{ ...first, last_results: [{ step: "Research", response: "New result", success: true }] }, second])
+        : originalGet(path, scope));
+    render(<JobsPage />);
+    await openFirst();
+    refresh = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Show execution" }));
+    expect(within(screen.getByTestId("studio-execution-drawer")).getByText("New result")).toBeTruthy();
+    expect(screen.getByLabelText("Job name")).toHaveValue("Private draft");
+    expect(screen.getByRole("button", { name: "Save changes" })).toBeEnabled();
+  });
+
+  it("locks a pending refresh and ignores its result after an identity transition", async () => {
+    const originalGet = api.get.getMockImplementation()!;
+    const response = deferred<ReturnType<typeof job>[]>();
+    let refresh = false;
+    api.get.mockImplementation((path: string, scope: TestScope) =>
+      path === "/api/automation/jobs/" && refresh && scope.user_id === "user-1"
+        ? response.promise : originalGet(path, scope));
+    const view = render(<JobsPage />);
+    await openFirst();
+    refresh = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(screen.getByRole("button", { name: "Refresh" })).toBeDisabled();
+    expect(screen.getByLabelText("Job name")).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+    api.principal = "user-2";
+    view.rerender(<JobsPage />);
+    await screen.findByRole("button", { name: "Open Different owner's workflow in Studio" });
+    await act(async () => response.resolve([job("job-1", "Old account refresh", "rev-2")]));
+    expect(screen.queryByText("Old account refresh")).toBeNull();
+    expect(screen.queryByDisplayValue("Private draft")).toBeNull();
+    expect(api.put).not.toHaveBeenCalled();
+  });
+
   it("requires a verified provider edit capability instead of permitting fallback defaults", async () => {
     const originalGet = api.get.getMockImplementation()!;
     api.get.mockImplementation((path: string, scope: TestScope) =>
@@ -630,7 +707,7 @@ describe("KAS-UX-03B principal-scoped editor lifecycle", () => {
     expect(screen.queryByLabelText("Editable workflow studio")).toBeNull();
   });
 
-  it("reopens a clean same-ID workflow with a refreshed non-running snapshot and toggles library focus (KAS-UX-03B2)", async () => {
+  it("refreshes a clean open workflow with a non-running snapshot and toggles library focus (KAS-UX-03B2)", async () => {
     let jobsFetchCount = 0;
     api.get.mockImplementation((path: string) => {
       if (path === "/api/automation/providers") {
@@ -704,8 +781,7 @@ describe("KAS-UX-03B principal-scoped editor lifecycle", () => {
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     await waitFor(() => expect(jobsFetchCount).toBeGreaterThanOrEqual(2));
 
-    // Reopening the same job ID adopts the refreshed Pending snapshot into editable mode
-    fireEvent.click(screen.getByRole("button", { name: "Open Morning Briefing in Studio" }));
+    // Refresh updates the open editor without requiring another library selection.
     expect(await screen.findByText("Revision rev-ready")).toBeTruthy();
 
     // Execution drawer is collapsible inside Studio
@@ -800,8 +876,7 @@ describe("KAS-UX-03B principal-scoped editor lifecycle", () => {
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     await waitFor(() => expect(jobsFetchCount).toBeGreaterThanOrEqual(2));
 
-    // Reopening the same job ID + same revision adopts the updated last_results snapshot
-    fireEvent.click(screen.getByRole("button", { name: "Open Morning Briefing in Studio" }));
+    // Refresh updates the open execution drawer without reopening the job.
     const drawer = screen.getByTestId("studio-execution-drawer");
     expect(await within(drawer).findByText("Fallback briefing complete.")).toBeTruthy();
     expect(within(drawer).getByText(/degraded fallback \(Primary model timed out\)/)).toBeTruthy();
