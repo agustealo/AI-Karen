@@ -153,6 +153,12 @@ function DashboardWorkspace() {
     'behavior' | 'model' | 'voice' | 'channels' | 'telegram-bot' | 'whatsapp-cloud'
   >('behavior');
   const [automationRefreshVersion, setAutomationRefreshVersion] = useState(0);
+  const [focusedTaskIntent, setFocusedTaskIntent] = useState<{
+    taskId: string;
+    mode: "review" | "execution";
+    nonce: number;
+  } | null>(null);
+  const taskFocusNonceRef = useRef(0);
   // A fixed, host-owned deep link from the Plugin Store opens the same
   // settings panel as Plugins & Tools. No execution or provider decisions
   // are inferred from URL parameters. Only this explicit route is accepted.
@@ -386,10 +392,46 @@ function DashboardWorkspace() {
       />,
       agentsOverview: <AgentsOverviewPage onManageTasks={() => setActiveMainView("tasks")} onManageSequences={() => setActiveMainView("jobs")} />,
       agents: <AgentWorkspaceView openChat={() => setActiveMainView("chat")} />,
-      tasks: <TasksPage refreshVersion={automationRefreshVersion} />,
+      tasks: (
+        <TasksPage
+          refreshVersion={automationRefreshVersion}
+          focusedTaskIntent={focusedTaskIntent}
+          onTaskReviewed={() => setAutomationRefreshVersion((version) => version + 1)}
+        />
+      ),
       jobs: <JobsPage />,
       calendar: <CalendarWorkspace />,
-      cronJobs: <CronJobsPage refreshVersion={automationRefreshVersion} />,
+      cronJobs: (
+        <CronJobsPage
+          refreshVersion={automationRefreshVersion}
+          onReviewTarget={(target) => {
+            if (target.type === "Task") {
+              taskFocusNonceRef.current += 1;
+              setFocusedTaskIntent({
+                taskId: target.targetId,
+                mode: "review",
+                nonce: taskFocusNonceRef.current,
+              });
+              setActiveMainView("tasks");
+            } else {
+              setActiveMainView("jobs");
+            }
+          }}
+          onInspectExecution={(target) => {
+            if (target.type === "Task") {
+              taskFocusNonceRef.current += 1;
+              setFocusedTaskIntent({
+                taskId: target.targetId,
+                mode: "execution",
+                nonce: taskFocusNonceRef.current,
+              });
+              setActiveMainView("tasks");
+            } else {
+              setActiveMainView("jobs");
+            }
+          }}
+        />
+      ),
       commsCenter: <CommsWorkspaceView
         onOpenAgents={() => setActiveMainView("agents")}
         onOpenTasks={() => setActiveMainView("tasks")}
@@ -398,7 +440,7 @@ function DashboardWorkspace() {
       account: <AccountPage />,
       growth: <GrowthPage />,
     }),
-    [settingsInitialSection, automationRefreshVersion, canAdmin],
+    [settingsInitialSection, automationRefreshVersion, focusedTaskIntent, canAdmin],
   );
 
   const currentViewContent = useMemo(() => {

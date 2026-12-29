@@ -134,3 +134,30 @@ def test_cron_iana_wall_time_and_utc_claim_remain_separate():
     # a caller's explicitly chosen scheduling timezone.
     assert "resolve_location" not in definitions
     assert "geolocat" not in definitions
+
+
+def test_cron_outcome_integrity_separates_timestamps_and_sanitizes_errors():
+    migration = _read(
+        "supabase/migrations/20261229010000_98_automation_cron_outcome_integrity.sql"
+    )
+    repository = _read(
+        "src/ai_karen_engine/persistence/repositories/automation_repository.py"
+    )
+    worker = _read("src/ai_karen_engine/api_routes/automation/cron.py")
+
+    assert "ADD COLUMN IF NOT EXISTS last_scheduled_occurrence_at timestamptz" in migration
+    assert "ADD COLUMN IF NOT EXISTS last_successful_delivery_at timestamptz" in migration
+    assert "ADD COLUMN IF NOT EXISTS last_execution_id uuid" in migration
+    assert "ADD COLUMN IF NOT EXISTS last_outcome jsonb" in migration
+    assert "last_run_at = CASE WHEN CAST(:executed AS boolean) THEN now() ELSE last_run_at END" in repository
+    assert "last_execution_id = CAST(:execution_id AS uuid)" in repository
+    assert "t.result_receipt->>'scheduled_cron_id' = :cron_id" in repository
+    assert "preserve_reviewed_execution" in repository
+    assert "record_cron_enqueue_in_transaction" in repository
+    assert "AND last_outcome->>'status' IS DISTINCT FROM 'enqueued'" in repository
+    assert "reconcile_queued_cron_outcome" in repository
+    assert "reconcile_queued_cron_outcome" in worker
+    assert "normalize_cron_outcome_for_consumer" in repository
+    assert "classify_cron_dispatch_exception" in worker
+    assert 'f"{type(exc).__name__}: {exc}"' not in worker
+    assert 'f"blocked: awaiting review' not in worker

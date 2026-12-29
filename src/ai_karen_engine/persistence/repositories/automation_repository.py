@@ -26,6 +26,11 @@ from ai_karen_engine.core.runtime.automation_receipt_contract import (
 from ai_karen_engine.core.runtime.outcome.contracts import UserFeedbackType, UserOutcome
 from ai_karen_engine.core.runtime.outcome.store import PostgresOutcomeStore
 from ai_karen_engine.persistence.postgres.transactions import async_transaction_scope
+from ai_karen_engine.services.automation.cron_outcomes import (
+    build_cron_outcome,
+    derive_cron_blocker,
+    normalize_cron_outcome_for_consumer,
+)
 
 _CRON_LEASE_SECONDS = 900
 
@@ -266,6 +271,11 @@ def _cron_row(row: Any) -> Dict[str, Any]:
     wall_time = data.get("local_time")
     if isinstance(wall_time, clock_time):
         wall_time = wall_time.strftime("%H:%M:%S")
+    last_outcome, sanitized_error = normalize_cron_outcome_for_consumer(
+        data.get("last_outcome"),
+        data.get("last_error"),
+    )
+    current_blocker = derive_cron_blocker(last_outcome)
     return {
         "id": data["cron_id"],
         "taskName": data["task_name"],
@@ -280,8 +290,13 @@ def _cron_row(row: Any) -> Dict[str, Any]:
         "action": data["action"],
         "nextRun": next_run.isoformat() if enabled and next_run else "Disabled",
         "next_run_at": next_run,
+        "last_scheduled_occurrence_at": data.get("last_scheduled_occurrence_at"),
         "last_run_at": data.get("last_run_at"),
-        "last_error": data.get("last_error"),
+        "last_successful_delivery_at": data.get("last_successful_delivery_at"),
+        "last_execution_id": str(data["last_execution_id"]) if data.get("last_execution_id") else None,
+        "last_error": sanitized_error,
+        "last_outcome": last_outcome,
+        "current_blocker": current_blocker,
         "claim_token": str(data["claim_token"]) if data.get("claim_token") else None,
         "created_at": data["created_at"],
         "updated_at": data["updated_at"],
@@ -2638,6 +2653,57 @@ class SqlAutomationRepository:
             )
             return result.scalar_one_or_none() is not None
 
+    @staticmethod
+    async def record_cron_enqueue_in_transaction(
+        session: AsyncSession,
+        *,
+        cron_id: str,
+        claim_token: str,
+        tenant_id: str,
+        created_by: str,
+        correlation_id: str,
+        enqueued_outcome: Dict[str, Any],
+    ) -> None:
+        """Persist enqueued occurrence identity atomically with queue insertion.
+
+        If a worker already recorded a terminal outcome for this same
+        occurrence (for example during crash recovery between enqueue and
+        recurrence completion), that terminal outcome is preserved.
+        """
+        await session.execute(
+            text(
+                """
+                UPDATE public.automation_cron_jobs
+                SET last_scheduled_occurrence_at = now(),
+                    last_outcome = CASE
+                        WHEN last_outcome->>'correlation_id' = CAST(:correlation_id AS text)
+                          AND last_outcome->>'status' IS DISTINCT FROM 'enqueued'
+                        THEN last_outcome
+                        ELSE CAST(:enqueued_outcome AS jsonb)
+                    END,
+                    last_error = CASE
+                        WHEN last_outcome->>'correlation_id' = CAST(:correlation_id AS text)
+                          AND last_outcome->>'status' IS DISTINCT FROM 'enqueued'
+                        THEN last_error
+                        ELSE NULL
+                    END,
+                    updated_at = now()
+                WHERE cron_id = :cron_id
+                  AND tenant_id = CAST(:tenant_id AS uuid)
+                  AND created_by = CAST(:created_by AS uuid)
+                  AND claim_token = CAST(:claim_token AS uuid)
+                """
+            ),
+            {
+                "cron_id": cron_id,
+                "claim_token": claim_token,
+                "tenant_id": tenant_id,
+                "created_by": created_by,
+                "correlation_id": correlation_id,
+                "enqueued_outcome": json.dumps(enqueued_outcome),
+            },
+        )
+
     async def complete_cron_claim(
         self,
         cron_id: str,
@@ -2645,7 +2711,27 @@ class SqlAutomationRepository:
         *,
         next_run_at: datetime,
         last_error: Optional[str] = None,
+        executed: bool = True,
+        delivered: bool = False,
+        execution_id: Optional[str] = None,
+        last_outcome: Optional[Dict[str, Any]] = None,
     ) -> bool:
+        normalized_execution_id = _normalized_uuid(execution_id) if executed else None
+        outcome_json = json.dumps(last_outcome) if last_outcome is not None else None
+        preserve_terminal = bool(
+            isinstance(last_outcome, Mapping)
+            and last_outcome.get("status") == "enqueued"
+            and last_outcome.get("correlation_id")
+        )
+        outcome_correlation_id = (
+            str(last_outcome.get("correlation_id")) if preserve_terminal else None
+        )
+        preserve_reviewed_execution = bool(
+            executed
+            and normalized_execution_id
+            and isinstance(last_outcome, Mapping)
+            and last_outcome.get("reason_code") == "deliverable_awaiting_review"
+        )
         async with async_transaction_scope() as session:
             await session.execute(text("SELECT set_config('app.scheduler_worker', '1', true)"))
             result = await session.execute(
@@ -2653,8 +2739,48 @@ class SqlAutomationRepository:
                     """
                     UPDATE public.automation_cron_jobs
                     SET next_run_at = :next_run_at,
-                        last_run_at = now(),
-                        last_error = :last_error,
+                        last_scheduled_occurrence_at = now(),
+                        last_run_at = CASE WHEN CAST(:executed AS boolean) THEN now() ELSE last_run_at END,
+                        last_execution_id = CASE
+                            WHEN CAST(:executed AS boolean) THEN COALESCE(CAST(:execution_id AS uuid), last_execution_id)
+                            ELSE last_execution_id
+                        END,
+                        last_successful_delivery_at = CASE
+                            WHEN CAST(:delivered AS boolean) THEN now()
+                            ELSE last_successful_delivery_at
+                        END,
+                        last_error = CASE
+                            WHEN (
+                                CAST(:preserve_terminal AS boolean)
+                                AND last_outcome->>'correlation_id' = CAST(:outcome_correlation_id AS text)
+                                AND last_outcome->>'status' IS DISTINCT FROM 'enqueued'
+                            ) OR (
+                                CAST(:preserve_reviewed_execution AS boolean)
+                                AND last_execution_id = CAST(:execution_id AS uuid)
+                                AND last_outcome->>'reason_code' IN (
+                                    'deliverable_reviewed_and_approved',
+                                    'deliverable_reviewed_and_rejected'
+                                )
+                            )
+                            THEN last_error
+                            ELSE CAST(:last_error AS text)
+                        END,
+                        last_outcome = CASE
+                            WHEN (
+                                CAST(:preserve_terminal AS boolean)
+                                AND last_outcome->>'correlation_id' = CAST(:outcome_correlation_id AS text)
+                                AND last_outcome->>'status' IS DISTINCT FROM 'enqueued'
+                            ) OR (
+                                CAST(:preserve_reviewed_execution AS boolean)
+                                AND last_execution_id = CAST(:execution_id AS uuid)
+                                AND last_outcome->>'reason_code' IN (
+                                    'deliverable_reviewed_and_approved',
+                                    'deliverable_reviewed_and_rejected'
+                                )
+                            )
+                            THEN last_outcome
+                            ELSE CAST(:last_outcome AS jsonb)
+                        END,
                         claim_token = NULL,
                         claimed_by = NULL,
                         claimed_at = NULL,
@@ -2670,34 +2796,247 @@ class SqlAutomationRepository:
                     "cron_id": cron_id,
                     "claim_token": claim_token,
                     "next_run_at": next_run_at,
+                    "executed": bool(executed),
+                    "delivered": bool(delivered),
+                    "execution_id": normalized_execution_id,
+                    "preserve_terminal": preserve_terminal,
+                    "outcome_correlation_id": outcome_correlation_id,
+                    "preserve_reviewed_execution": preserve_reviewed_execution,
                     "last_error": last_error,
+                    "last_outcome": outcome_json,
                 },
             )
             return result.scalar_one_or_none() is not None
 
     async def record_cron_claim_error(
-        self, cron_id: str, claim_token: str, *, error: str,
+        self,
+        cron_id: str,
+        claim_token: str,
+        *,
+        error: str,
+        last_outcome: Optional[Dict[str, Any]] = None,
     ) -> bool:
-        """Record why a claimed occurrence could not be admitted.
+        """Record a sanitized reason why a claimed occurrence could not be admitted.
 
         Informational only: the fenced lease is preserved so the occurrence
-        can still be reclaimed after expiry for recovery.
+        can still be reclaimed after expiry for recovery. `last_run_at`,
+        `last_execution_id`, and `last_successful_delivery_at` are left untouched.
         """
+        outcome_json = json.dumps(last_outcome) if last_outcome is not None else None
         async with async_transaction_scope() as session:
             await session.execute(text("SELECT set_config('app.scheduler_worker', '1', true)"))
             result = await session.execute(
                 text(
                     """
                     UPDATE public.automation_cron_jobs
-                    SET last_error = :error, updated_at = now()
+                    SET last_scheduled_occurrence_at = now(),
+                        last_error = CAST(:error AS text),
+                        last_outcome = COALESCE(CAST(:last_outcome AS jsonb), last_outcome),
+                        updated_at = now()
                     WHERE cron_id = :cron_id
                       AND claim_token = CAST(:claim_token AS uuid)
                     RETURNING cron_id
                     """
                 ),
-                {"cron_id": cron_id, "claim_token": claim_token, "error": error},
+                {
+                    "cron_id": cron_id,
+                    "claim_token": claim_token,
+                    "error": error,
+                    "last_outcome": outcome_json,
+                },
             )
             return result.scalar_one_or_none() is not None
+
+    async def reconcile_queued_cron_outcome(
+        self,
+        cron_id: str,
+        tenant_id: str,
+        *,
+        created_by: str,
+        correlation_id: str,
+        executed: bool,
+        delivered: bool,
+        execution_id: Optional[str] = None,
+        last_outcome: Optional[Dict[str, Any]] = None,
+        last_error: Optional[str] = None,
+    ) -> bool:
+        """Reconcile a queued occurrence's terminal outcome onto its cron schedule.
+
+        Historical execution/delivery timestamps advance monotonically even when
+        a newer occurrence was already enqueued while this worker ran, while
+        `last_outcome` and `last_error` are strictly occurrence-bound via
+        `correlation_id` so a late worker never clobbers a newer occurrence or
+        regresses an already-committed review for the same execution.
+        """
+        normalized_execution_id = _normalized_uuid(execution_id) if executed else None
+        outcome_json = json.dumps(last_outcome) if last_outcome is not None else None
+        preserve_reviewed_execution = bool(
+            executed
+            and normalized_execution_id
+            and isinstance(last_outcome, Mapping)
+            and last_outcome.get("reason_code") == "deliverable_awaiting_review"
+        )
+        async with async_transaction_scope() as session:
+            await session.execute(text("SELECT set_config('app.scheduler_worker', '1', true)"))
+            result = await session.execute(
+                text(
+                    """
+                    UPDATE public.automation_cron_jobs
+                    SET last_run_at = CASE
+                            WHEN CAST(:executed AS boolean)
+                            THEN GREATEST(COALESCE(last_run_at, '-infinity'::timestamptz), now())
+                            ELSE last_run_at
+                        END,
+                        last_execution_id = CASE
+                            WHEN CAST(:executed AS boolean)
+                            THEN COALESCE(CAST(:execution_id AS uuid), last_execution_id)
+                            ELSE last_execution_id
+                        END,
+                        last_successful_delivery_at = CASE
+                            WHEN CAST(:delivered AS boolean)
+                            THEN GREATEST(COALESCE(last_successful_delivery_at, '-infinity'::timestamptz), now())
+                            ELSE last_successful_delivery_at
+                        END,
+                        last_outcome = CASE
+                            WHEN CAST(:preserve_reviewed_execution AS boolean)
+                              AND last_execution_id = CAST(:execution_id AS uuid)
+                              AND last_outcome->>'reason_code' IN (
+                                  'deliverable_reviewed_and_approved',
+                                  'deliverable_reviewed_and_rejected'
+                              )
+                            THEN last_outcome
+                            WHEN last_outcome->>'correlation_id' = CAST(:correlation_id AS text)
+                            THEN COALESCE(CAST(:last_outcome AS jsonb), last_outcome)
+                            ELSE last_outcome
+                        END,
+                        last_error = CASE
+                            WHEN CAST(:preserve_reviewed_execution AS boolean)
+                              AND last_execution_id = CAST(:execution_id AS uuid)
+                              AND last_outcome->>'reason_code' IN (
+                                  'deliverable_reviewed_and_approved',
+                                  'deliverable_reviewed_and_rejected'
+                              )
+                            THEN last_error
+                            WHEN last_outcome->>'correlation_id' = CAST(:correlation_id AS text)
+                            THEN CAST(:last_error AS text)
+                            ELSE last_error
+                        END,
+                        updated_at = now()
+                    WHERE cron_id = :cron_id
+                      AND tenant_id = CAST(:tenant_id AS uuid)
+                      AND created_by = CAST(:created_by AS uuid)
+                      AND (
+                          CAST(:executed AS boolean)
+                          OR CAST(:delivered AS boolean)
+                          OR last_outcome->>'correlation_id' = CAST(:correlation_id AS text)
+                      )
+                    RETURNING cron_id
+                    """
+                ),
+                {
+                    "cron_id": cron_id,
+                    "tenant_id": tenant_id,
+                    "created_by": created_by,
+                    "correlation_id": correlation_id,
+                    "executed": bool(executed),
+                    "delivered": bool(delivered),
+                    "execution_id": normalized_execution_id,
+                    "preserve_reviewed_execution": preserve_reviewed_execution,
+                    "last_outcome": outcome_json,
+                    "last_error": last_error,
+                },
+            )
+            return result.scalar_one_or_none() is not None
+
+    async def sync_cron_after_task_review(
+        self,
+        task_id: str,
+        tenant_id: str,
+        *,
+        created_by: str,
+        cron_id: str,
+        execution_id: str,
+        decision: str,
+    ) -> int:
+        """Reflect an owner's committed task review strictly on the originating schedule.
+
+        Provenance is verified either via `last_execution_id` on the schedule row
+        or directly against the durable `automation_tasks` row when the review
+        commits before `complete_cron_claim` or queued reconciliation finishes.
+        """
+        if decision not in {"approve", "reject"}:
+            raise ValueError("Invalid task review decision")
+        normalized_execution_id = _normalized_uuid(execution_id)
+        if not normalized_execution_id or not str(cron_id or "").strip():
+            return 0
+        approved = decision == "approve"
+        outcome = build_cron_outcome(
+            "deliverable_reviewed_and_approved" if approved else "deliverable_reviewed_and_rejected",
+            target_status="Success" if approved else "Rejected",
+        )
+        outcome_json = json.dumps(outcome)
+        async with async_transaction_scope(tenant_id, user_id=created_by) as session:
+            result = await session.execute(
+                text(
+                    """
+                    UPDATE public.automation_cron_jobs
+                    SET last_run_at = COALESCE(last_run_at, now()),
+                        last_execution_id = CAST(:execution_id AS uuid),
+                        last_successful_delivery_at = CASE
+                            WHEN CAST(:approved AS boolean) THEN now()
+                            ELSE last_successful_delivery_at
+                        END,
+                        last_outcome = CASE
+                            WHEN last_execution_id IS DISTINCT FROM CAST(:execution_id AS uuid)
+                              OR last_outcome IS NULL
+                              OR last_outcome->>'status' = 'enqueued'
+                              OR last_outcome->>'reason_code' IN ('blocked_awaiting_review', 'deliverable_awaiting_review')
+                              OR last_error LIKE 'blocked: awaiting review%'
+                              OR last_error LIKE 'blocked_awaiting_review%'
+                            THEN CAST(:reviewed_outcome AS jsonb)
+                            ELSE last_outcome
+                        END,
+                        last_error = CASE
+                            WHEN last_execution_id IS DISTINCT FROM CAST(:execution_id AS uuid)
+                              OR last_outcome IS NULL
+                              OR last_outcome->>'status' = 'enqueued'
+                              OR last_outcome->>'reason_code' IN ('blocked_awaiting_review', 'deliverable_awaiting_review')
+                              OR last_error LIKE 'blocked: awaiting review%'
+                              OR last_error LIKE 'blocked_awaiting_review%'
+                            THEN NULL
+                            ELSE last_error
+                        END,
+                        updated_at = now()
+                    WHERE cron_id = :cron_id
+                      AND tenant_id = CAST(:tenant_id AS uuid)
+                      AND created_by = CAST(:created_by AS uuid)
+                      AND job_type = 'Task'
+                      AND target_id = :task_id
+                      AND (
+                          last_execution_id = CAST(:execution_id AS uuid)
+                          OR EXISTS (
+                              SELECT 1 FROM public.automation_tasks AS t
+                              WHERE t.task_id = :task_id
+                                AND t.tenant_id = CAST(:tenant_id AS uuid)
+                                AND t.created_by = CAST(:created_by AS uuid)
+                                AND t.execution_id = CAST(:execution_id AS uuid)
+                                AND t.result_receipt->>'scheduled_cron_id' = :cron_id
+                          )
+                      )
+                    RETURNING cron_id
+                    """
+                ),
+                {
+                    "cron_id": cron_id,
+                    "tenant_id": tenant_id,
+                    "created_by": created_by,
+                    "task_id": task_id,
+                    "execution_id": normalized_execution_id,
+                    "approved": approved,
+                    "reviewed_outcome": outcome_json,
+                },
+            )
+            return len(result.fetchall())
 
     async def find_equivalent_cron(
         self,

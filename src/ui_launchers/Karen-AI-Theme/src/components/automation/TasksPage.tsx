@@ -113,14 +113,24 @@ type ReviewHistoryEntry = {
   independently_verified: boolean;
 };
 
+export type FocusedTaskIntent = {
+  taskId: string;
+  mode: "review" | "execution";
+  nonce: number;
+};
+
 /**
  * @file TasksPage.tsx
  * @description Page for defining and managing Tasks for AI agents via /api/tasks.
  */
 export default function TasksPage({
   refreshVersion = 0,
+  focusedTaskIntent = null,
+  onTaskReviewed,
 }: {
   refreshVersion?: number;
+  focusedTaskIntent?: FocusedTaskIntent | null;
+  onTaskReviewed?: () => void;
 } = {}) {
   const { isAuthenticated, isLoading: isAuthLoading, user } = useAuth();
   const principal = isAuthenticated && user?.tenant_id && user.user_id
@@ -147,6 +157,9 @@ export default function TasksPage({
   const [tasksFetchError, setTasksFetchError] = useState(false);
   const historyRequestId = useRef(0);
   const toolReceiptRequestId = useRef(0);
+  const taskCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const handledFocusNonce = useRef<number>(0);
+  const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
   const [openToolReceiptsTask, setOpenToolReceiptsTask] = useState<string | null>(null);
   const [toolReceipts, setToolReceipts] = useState<GovernedToolReceipt[]>([]);
   const [toolReceiptError, setToolReceiptError] = useState("");
@@ -253,6 +266,8 @@ export default function TasksPage({
     setEditingConfig(null); setTempInstructions("");
     setOpenHistoryTask(null); setReviewHistory([]); setHistoryError("");
     setOpenToolReceiptsTask(null); setToolReceipts([]); setToolReceiptError("");
+    setHighlightedTaskId(null);
+    handledFocusNonce.current = 0;
   }, [principal]);
 
   const liveAgents = verifiedAgents ? agents : [];
@@ -460,11 +475,29 @@ export default function TasksPage({
       });
       if (principalRef.current !== actionPrincipal) return;
       await fetchLiveData();
+      onTaskReviewed?.();
     } catch (err: unknown) {
       if (principalRef.current !== actionPrincipal) return;
       setErrorMsg(err instanceof Error ? err.message : "Unable to review task.");
     }
   };
+
+  useEffect(() => {
+    if (!focusedTaskIntent || !verifiedTasks) return;
+    if (handledFocusNonce.current === focusedTaskIntent.nonce) return;
+    const target = tasks.find((task) => task.id === focusedTaskIntent.taskId);
+    if (!target) return;
+    handledFocusNonce.current = focusedTaskIntent.nonce;
+    setHighlightedTaskId(target.id);
+    taskCardRefs.current[target.id]?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+    if (focusedTaskIntent.mode === "execution") {
+      if (target.executionId && openToolReceiptsTask !== target.id) {
+        void handleShowToolReceipts(target);
+      } else if (!target.executionId && openHistoryTask !== target.id) {
+        void handleShowHistory(target.id);
+      }
+    }
+  }, [focusedTaskIntent, verifiedTasks, tasks]);
 
   const handleCreateTask = async () => {
     if (!principal || !verifiedAgents || formOwner !== principal) {
@@ -568,7 +601,12 @@ export default function TasksPage({
           ) : tasks.length === 0 ? (
             <AutomationListNotice kind="empty" message="No live task definitions yet." />
           ) : verifiedTasks && tasks.map((task: Task, index: number) => (
-            <Card className="karen-automation-card" key={task.id || index}>
+            <Card
+              ref={(el) => { taskCardRefs.current[task.id] = el; }}
+              data-focused-task={highlightedTaskId === task.id ? "true" : undefined}
+              className={`karen-automation-card${highlightedTaskId === task.id ? " ring-2 ring-primary/60" : ""}`}
+              key={task.id || index}
+            >
               <CardHeader>
                 <div className="flex flex-wrap items-start justify-between gap-3">
                     <div>
