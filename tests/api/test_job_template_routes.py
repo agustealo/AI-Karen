@@ -108,8 +108,40 @@ async def test_import_route_creates_job_through_service(principal):
 
 
 @pytest.mark.asyncio
+async def test_v2_route_transports_binding_declarations_without_rewriting(principal):
+    inputs = [{"name": "evidence", "type": "string", "source": {"step": 0, "field": "answer"}, "required": False}]
+    template = {**_TEMPLATE, "apiVersion": 2, "steps": [
+        {"task": "Research Jamaica news"}, {"task": "Write", "inputs": inputs},
+    ]}
+    mapping = {"Research Jamaica news": "local-research", "Write": "local-writer"}
+
+    class Service:
+        async def import_job_template(self, document, *, task_map, name, description, user_context):
+            assert user_context is principal
+            assert document == template
+            assert task_map == mapping
+            return {
+                "id": "job-imported", "name": document["name"], "description": document["description"],
+                "trigger": "Manual Run", "status": "Pending", "created_at": datetime.now(timezone.utc),
+                "tasks": [{"task_id": "local-research"}, {"task_id": "local-writer", "inputs": inputs}],
+            }
+
+    app = _app(principal, Service)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(jobs.router.prefix + "/import-template", json={
+            "template": template, "task_map": mapping,
+        })
+    assert response.status_code == 200
+    result = response.json()["tasks"][1]["inputs"][0]
+    assert result["name"] == "evidence"
+    assert result["source"]["step"] == 0
+    assert result["source"]["field"] == "answer"
+    assert result["required"] is False
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("error,code", [
-    (jobs.JobTemplateUnsupportedVersion("Unsupported apiVersion: 2"), "job_template_unsupported_version"),
+    (jobs.JobTemplateUnsupportedVersion("Unsupported apiVersion: 3"), "job_template_unsupported_version"),
     (jobs.JobTemplateUnsafeContent("template.steps[0] contains a forbidden structural key: 'api_key'"), "job_template_unsafe_content"),
     (jobs.JobTemplateReferenceUnresolved("Template step 1 primary task 'Research' has no saved task mapping"), "job_template_task_unresolved"),
 ])

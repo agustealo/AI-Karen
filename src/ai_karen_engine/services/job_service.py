@@ -441,11 +441,6 @@ class JobService:
 
         steps: List[JobTemplateStep] = []
         for index, raw_step in enumerate(raw_steps):
-            if raw_step.get("inputs"):
-                raise JobTemplateExportUnavailable(
-                    f"Job step {index + 1} has input bindings; template v1 cannot "
-                    "represent them and would lose the data flow"
-                )
             primary_name = await _library_name(raw_step.get("task_id"), index, "primary")
             condition = raw_step.get("when")
             alternate_name: Optional[str] = None

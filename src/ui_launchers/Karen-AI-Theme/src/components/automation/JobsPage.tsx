@@ -12,7 +12,7 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Workflow, PlusCircle, Trash2, Info, Play, Bot, Network, CalendarClock, Download } from "lucide-react";
 import { JobScheduleDialog } from "@/components/automation/JobScheduleDialog";
-import { JobTemplateImportDialog } from "@/components/automation/JobTemplateImportDialog";
+import { JobTemplateImportDialog, isSupportedTemplateVersion } from "@/components/automation/JobTemplateImportDialog";
 import { JobWorkflowCanvas, workflowIssues, type WorkflowTask, type JobCondition, type JobStepInput, type LibraryTask } from "@/components/automation/JobWorkflowCanvas";
 import { JobLastRunRecord, type JobBindingReceipt, type JobStepResult } from "@/components/automation/JobLastRunRecord";
 import { activeTaskProvider, activeWorkflowProvider, fetchAutomationProviders, workflowCapabilitiesFor, type AutomationProviderState } from "@/components/automation/providerContracts";
@@ -437,7 +437,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
         `/api/automation/jobs/${encodeURIComponent(job.id)}/template`, scope,
       );
       if (!isWorkspaceCurrent() || !isCurrentApiPrincipalScope(scope)) return;
-      if (!template || template.kind !== "karen.job-template" || template.apiVersion !== 1 ||
+      if (!template || template.kind !== "karen.job-template" || !isSupportedTemplateVersion(template.apiVersion) ||
           !Array.isArray(template.steps) || template.steps.length === 0) {
         setTemplateNotice({ scope, message: `The template for ${job.name} could not be verified. Nothing was downloaded.` });
         return;

@@ -28,6 +28,18 @@ const TEMPLATE = {
   source: { product: "AI-Karen" },
 };
 
+const V2_TEMPLATE = {
+  ...TEMPLATE,
+  apiVersion: 2,
+  steps: [
+    { task: "Research", instructions: "Focus on Kingston" },
+    { task: "Write", inputs: [
+      { name: "evidence", type: "string", source: { step: 0, field: "answer" }, required: true },
+      { name: "citations", type: "array", source: { step: 0, field: "citations" }, required: false },
+    ] },
+  ],
+};
+
 const JOBS = [{ id: "job1", name: "Saved job", description: "Existing", tasks: [{ task_id: "research", name: "Research" }] }];
 
 beforeAll(() => {
@@ -73,6 +85,79 @@ describe("Job template portability", () => {
       reader.readAsText(blob);
     });
     expect(downloaded).toBe(JSON.stringify(TEMPLATE, null, 2));
+  });
+
+  it("previews and downloads a bound V2 template without changing its input declarations", async () => {
+    const originalGet = api.get.getMockImplementation()!;
+    api.get.mockImplementation((path: string, scope: unknown) =>
+      path === "/api/automation/jobs/job1/template" ? Promise.resolve(V2_TEMPLATE) : originalGet(path, scope));
+    render(<JobsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Export template Saved job" }));
+    expect((await screen.findByLabelText("Template contents")).textContent).toBe(JSON.stringify(V2_TEMPLATE, null, 2));
+    expect(createObjectURL).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByLabelText("I reviewed the template for sensitive content"));
+    fireEvent.click(screen.getByRole("button", { name: "Download reviewed template" }));
+    const blob = createObjectURL.mock.calls[0][0];
+    const downloaded = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = reject;
+      reader.readAsText(blob);
+    });
+    expect(JSON.parse(downloaded)).toEqual(V2_TEMPLATE);
+  });
+
+  it("previews typed V2 bindings and submits the original document with local mapping", async () => {
+    api.post.mockResolvedValueOnce({ id: "new", name: "Morning briefing", status: "Pending", tasks: [] });
+    render(<JobsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Import template" }));
+    fireEvent.change(screen.getByLabelText("Template JSON"), { target: { value: JSON.stringify(V2_TEMPLATE) } });
+    fireEvent.click(screen.getByRole("button", { name: "Inspect template" }));
+    expect(await screen.findByText("evidence (string, required) · from step 1: answer")).toBeTruthy();
+    expect(screen.getByText("citations (array, optional) · from step 1: citations")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Create job from template" }));
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith("/api/automation/jobs/import-template",
+      { template: V2_TEMPLATE, task_map: { Research: "research", Write: "write" } },
+      {}, { tenant_id: "tenant", user_id: "A", revision: 1 }));
+  });
+
+  it("reuses local mapped source contract checks before importing structured bindings", async () => {
+    const originalGet = api.get.getMockImplementation()!;
+    api.get.mockImplementation((path: string, scope: unknown) => path === "/api/tasks/"
+      ? Promise.resolve([
+        { id: "research", name: "Research" }, { id: "write", name: "Write" },
+        { id: "qualified", name: "Qualified research", verificationContract: {
+          schema: { type: "object", properties: { ready: { type: "boolean" } } },
+        } },
+      ]) : originalGet(path, scope));
+    const template = { ...V2_TEMPLATE, steps: [V2_TEMPLATE.steps[0], {
+      task: "Write", inputs: [
+        { name: "ready", type: "boolean", source: { step: 0, field: "structured", path: "ready" } },
+      ],
+    }] };
+    render(<JobsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Import template" }));
+    fireEvent.change(screen.getByLabelText("Template JSON"), { target: { value: JSON.stringify(template) } });
+    fireEvent.click(screen.getByRole("button", { name: "Inspect template" }));
+    expect(await screen.findByText("ready (boolean, required) · from step 1: structured.ready")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("path is not declared by the source task contract");
+    const create = screen.getByRole("button", { name: "Create job from template" }) as HTMLButtonElement;
+    expect(create.disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText("Research"), { target: { value: "qualified" } });
+    expect(create.disabled).toBe(false);
+    fireEvent.click(create);
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith("/api/automation/jobs/import-template",
+      { template, task_map: { Research: "qualified", Write: "write" } }, {}, expect.anything()));
+  });
+
+  it.each([1, 3])("rejects unsupported binding template version %i before submission", async (apiVersion) => {
+    render(<JobsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Import template" }));
+    fireEvent.change(screen.getByLabelText("Template JSON"), { target: { value: JSON.stringify({ ...V2_TEMPLATE, apiVersion }) } });
+    fireEvent.click(screen.getByRole("button", { name: "Inspect template" }));
+    expect(screen.getByRole("alert").textContent).toContain(apiVersion === 1 ? "V1 cannot declare input bindings" : "Unsupported template version: 3");
+    expect((screen.getByRole("button", { name: "Create job from template" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(api.post).not.toHaveBeenCalled();
   });
 
   it("does not download a dismissed or previous-principal export preview", async () => {
