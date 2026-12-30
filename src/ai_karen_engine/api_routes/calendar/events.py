@@ -82,16 +82,21 @@ async def calendar_capabilities(
 
 @router.get("/agenda", response_model=AgendaPage)
 async def unified_agenda(
+    request: Request,
     from_: datetime = Query(alias="from", description="Window start, tz-aware ISO"),
     to: datetime = Query(description="Window end, tz-aware ISO"),
     timezone: str = Query(description="Viewer IANA zone"),
     sources: list[str] | None = Query(
-        default=None, description="calendar, planner, scheduler",
+        default=None, description="calendar, planner, scheduler, execution",
     ),
     limit: int = Query(default=200, ge=1, le=500),
     user: UserData = Depends(get_current_user),
 ) -> AgendaPage:
-    """Read-only unified projection; mutations route back to each authority."""
+    """Read-only unified projection; mutations route back to each authority.
+
+    Advertised actions follow this principal's real write authority, including
+    the calendar write feature gate that controls the write router.
+    """
     try:
         requested = (
             [AgendaSourceType(value) for value in sources]
@@ -100,6 +105,9 @@ async def unified_agenda(
         return await TemporalAgendaService().agenda(
             user=user, window_start=from_, window_end=to, timezone=timezone,
             sources=requested, limit=limit,
+            calendar_write_enabled=bool(
+                getattr(request.app.state, "calendar_write_enabled", False)
+            ),
         )
     except (CalendarAuthorizationError, ValueError) as exc:
         raise _calendar_http_error(exc) from exc

@@ -44,6 +44,7 @@ CALENDAR_CAPABILITIES = frozenset({
     "calendar.cancel", "calendar.availability",
 })
 CONFIRM_TTL_SECONDS = 300
+AGENDA_SUMMARY_LIMIT = 20
 MAX_TITLE_WORDS = 8
 
 _WEEKDAYS = {
@@ -324,14 +325,21 @@ async def execute_calendar_capability(
                     timezone=zone_name,
                 )
                 if not page.items:
-                    summary = f"You have nothing scheduled for {day.isoformat()}."
+                    # A partial read and an empty day are different answers.
+                    if page.partial:
+                        summary = (
+                            f"I could not build a complete agenda for {day.isoformat()}."
+                        )
+                    else:
+                        summary = f"You have nothing scheduled for {day.isoformat()}."
                 else:
                     labels = {
                         "calendar": "Event", "planner": "Due",
                         "scheduler": "Automation", "execution": "Run",
                     }
                     lines = []
-                    for item in page.items[:20]:
+                    shown = page.items[:AGENDA_SUMMARY_LIMIT]
+                    for item in shown:
                         if item.starts_at is not None:
                             when = item.starts_at.astimezone(zone).strftime("%a %H:%M")
                         elif item.start_date is not None:
@@ -340,9 +348,21 @@ async def execute_calendar_capability(
                             when = "no time"
                         lines.append(f"- {when}: [{labels.get(item.source_type.value, item.source_type.value)}] {item.title}")
                     summary = "Agenda for " + day.isoformat() + ":\n" + "\n".join(lines)
+                    if len(page.items) > len(shown):
+                        summary += (
+                            f"\nShowing the first {len(shown)} of {len(page.items)} entries."
+                        )
                 failed = [s.source_type.value for s in page.sources if s.status != "ok"]
                 if failed:
                     summary += "\nSome sources were unavailable: " + ", ".join(failed) + "."
+                truncated = [
+                    s.source_type.value for s in page.sources
+                    if s.status == "ok" and not s.complete
+                ]
+                if truncated:
+                    summary += (
+                        "\nSome results were truncated: " + ", ".join(truncated) + "."
+                    )
                 return result(
                     success=True, text=summary, payload={
                         "agenda_items": [item.model_dump(mode="json") for item in page.items],

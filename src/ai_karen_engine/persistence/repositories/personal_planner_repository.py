@@ -32,6 +32,12 @@ class PlannerNotFoundError(LookupError):
 _COLUMNS = """id, tenant_id, owner_id, project_id, title, description, status,
 priority, due_at, timezone, revision, created_at, updated_at"""
 
+# Interactive reads stay small; composed projections (the unified agenda) must
+# be able to retrieve a whole due range before presenting it as complete. The
+# bound is explicit and still fails closed above it.
+DEFAULT_PLANNER_READ_LIMIT = 20
+MAX_PLANNER_READ_LIMIT = 200
+
 
 def _fingerprint(operation: str, fields: dict[str, object]) -> str:
     encoded = json.dumps({"operation": operation, "fields": fields}, sort_keys=True, default=str)
@@ -39,14 +45,20 @@ def _fingerprint(operation: str, fields: dict[str, object]) -> str:
 
 
 class PersonalPlannerRepository:
-    async def list_owned(self, *, tenant_id: UUID, owner_id: UUID, limit: int = 20,
+    async def list_owned(self, *, tenant_id: UUID, owner_id: UUID, limit: int = DEFAULT_PLANNER_READ_LIMIT,
                          due_range: tuple[datetime, datetime] | None = None,
                          due_before: datetime | None = None,
                          undated: bool = False,
                          statuses: list[str] | None = None) -> list[PersonalCommitment]:
         """Read bounded canonical commitments, never across ownership scopes."""
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 20:
-            raise ValueError("Planner read limit must be between 1 and 20")
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= MAX_PLANNER_READ_LIMIT
+        ):
+            raise ValueError(
+                f"Planner read limit must be between 1 and {MAX_PLANNER_READ_LIMIT}"
+            )
         # Validate the window before touching storage so callers always get a
         # deterministic contract error, never an empty-looking result.
         predicates = sum(
