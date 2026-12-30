@@ -425,6 +425,9 @@ async def update_user_model_selection(
             for item in (getattr(provider_config, "models", None) or [])
             if str(getattr(item, "id", "")).strip()
         }
+        default_model = str(getattr(provider_config, "default_model", "") or "").strip()
+        if default_model and default_model.lower() != "auto":
+            configured_models.add(default_model)
         if configured_models and model not in configured_models:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
