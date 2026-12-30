@@ -176,6 +176,8 @@ class JobService:
                 "name": task.get("name"),
                 "primaryAgent": task.get("primaryAgent"),
                 "instructions": instructions,
+                # Preserve definition semantics for normalized provider edit.
+                "instruction_override": str(step.get("instructions") or "").strip(),
                 **(
                     {"when": step.get("when"), "else_task_id": step.get("else_task_id")}
                     if step.get("when") is not None else {}

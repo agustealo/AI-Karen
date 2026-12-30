@@ -117,7 +117,7 @@ class NormalizedTaskRecord(_AutomationRecord):
 class NormalizedWorkflowBinding(_AutomationRecord):
     """Typed data binding between workflow nodes (provider-neutral)."""
 
-    name: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_]*$")
+    name: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z][A-Za-z0-9_]*$")
     source_node_id: str = Field(min_length=1, max_length=128)
     field: str = Field(min_length=1, max_length=32)
     path: Optional[str] = Field(default=None, max_length=256)
@@ -143,7 +143,7 @@ class NormalizedWorkflowEdge(_AutomationRecord):
     edge_id: str = Field(min_length=1, max_length=128)
     source_node_id: str = Field(min_length=1, max_length=128)
     target_node_id: str = Field(min_length=1, max_length=128)
-    condition_field: Optional[str] = Field(default=None, max_length=64)
+    condition_field: Optional[str] = Field(default=None, max_length=128)
     label: Optional[str] = Field(default=None, max_length=120)
 
 
@@ -156,7 +156,7 @@ class NormalizedWorkflowDefinition(_AutomationRecord):
     description: str = Field(default="", max_length=4000)
     nodes: tuple[NormalizedWorkflowNode, ...] = ()
     edges: tuple[NormalizedWorkflowEdge, ...] = ()
-    revision: int = Field(default=1, ge=1)
+    revision: Optional[str] = Field(default=None, min_length=1, max_length=128, strict=True)
     read_only: StrictBool = False
     schema_version: str = Field(default="1.0.0", min_length=1, max_length=32)
 
@@ -298,6 +298,7 @@ class WorkflowProviderAdapter(Protocol):
         connection: AutomationProviderConnection,
         workflow_id: str,
         definition: NormalizedWorkflowDefinition,
+        expected_revision: Optional[str] = None,
     ) -> NormalizedWorkflowDefinition: ...
 
     async def validate_workflow(

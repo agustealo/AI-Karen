@@ -185,6 +185,7 @@ async def test_hydrate_job_resolves_saved_definition_instructions_and_not_inline
             "name": "First",
             "primaryAgent": "assistant",
             "instructions": "Saved instructions",
+            "instruction_override": "",
         },
         {
             "task_id": "task-missing",

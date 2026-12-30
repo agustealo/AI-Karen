@@ -132,4 +132,4 @@ jobs:
         run: pytest tests/services/automation/test_job_template_binding_contract.py tests/services/automation/test_job_templates.py tests/services/automation/test_job_bindings.py tests/api/test_job_template_routes.py -q
 
       - name: Prove native automation capability discovery and adapter contracts
-        run: pytest tests/extensions/test_native_automation_adapters.py -k "native_task_provider or native_workflow_provider or capability_discovery" -q
+        run: pytest tests/extensions/test_native_automation_adapters.py tests/services/automation/test_job_update_lifecycle.py -k "native_task_provider or native_workflow_provider or capability_discovery or native_normalized" -q

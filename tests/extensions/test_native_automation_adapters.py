@@ -148,16 +148,19 @@ async def test_native_workflow_provider_projects_bindings_and_receipts():
                 "id": "job-1",
                 "name": "Jamaica Briefing",
                 "description": "Two-step briefing",
-                "steps": [
-                    {"task_definition_id": "t-research", "task_name": "Research"},
+                "revision": "rev-1",
+                "trigger": "Manual Run",
+                "tasks": [
+                    {"task_id": "t-research", "name": "Research", "primaryAgent": "researcher", "instruction_override": ""},
                     {
-                        "task_definition_id": "t-synth",
-                        "task_name": "Synthesize",
+                        "task_id": "t-synth",
+                        "name": "Synthesize",
+                        "primaryAgent": "writer",
+                        "instruction_override": "",
                         "inputs": [
                             {
                                 "name": "research_answer",
-                                "source_step": 0,
-                                "field": "answer",
+                                "source": {"step": 0, "field": "answer"},
                                 "type": "string",
                                 "required": True,
                             }
@@ -235,13 +238,16 @@ async def test_native_workflow_provider_projects_bindings_and_receipts():
     assert receipt.actual_provider == "ollama"
     assert receipt.binding_receipts[0].sha256 == "b" * 64
 
+    job_service.get_job = AsyncMock(return_value=job_service.list_jobs.return_value[0])
     job_service.update_job = AsyncMock(
         return_value={
             "id": "job-1",
             "name": "Jamaica Briefing v2",
             "description": "Two-step briefing",
-            "steps": [
-                {"task_definition_id": "t-research", "task_name": "Research"},
+            "revision": "rev-2",
+            "trigger": "Manual Run",
+            "tasks": [
+                {"task_id": "t-research", "name": "Research", "primaryAgent": "researcher", "instruction_override": ""},
             ],
         }
     )
@@ -253,6 +259,8 @@ async def test_native_workflow_provider_projects_bindings_and_receipts():
         expected_revision="rev-1",
     )
     assert updated_wf.name == "Jamaica Briefing v2"
+    assert updated_wf.revision == "rev-2"
+    assert job_service.update_job.await_args.kwargs["expected_revision"] == "rev-1"
     with pytest.raises(AutomationUnsupportedOperationError):
         await provider.cancel_execution(connection=conn, run_id="run-1")
 
