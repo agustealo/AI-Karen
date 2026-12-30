@@ -1059,8 +1059,9 @@ export default function ModelSettings() {
         <Alert role="status" className="border-border/60">
           <ShieldCheck className="h-4 w-4" aria-hidden="true" />
           <AlertDescription className="text-sm">
+            Shared provider connections and shared API credentials are administered by your workspace.{' '}
             {allowUserModelSwitching
-              ? 'You can choose any enabled provider and model below as your active model, or add your own personal API key above. Shared workspace defaults remain administrator-managed.'
+              ? 'You can choose any enabled provider and model below as your active model, or add your own personal API key above.'
               : 'Model switching is currently disabled by your administrator. Your chats use the workspace default model.'}
           </AlertDescription>
         </Alert>

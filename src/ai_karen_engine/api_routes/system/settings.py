@@ -387,7 +387,7 @@ async def update_user_model_selection(
     if selection.provider is None and selection.model is None:
         payload = {"provider": None, "model": None}
     else:
-        from ai_karen_engine.config.settings_manager import get_settings_manager
+        from ai_karen_engine.services.formatting.settings_manager import get_settings_manager
 
         user_roles = set(getattr(current_user, "roles", None) or [])
         if (
