@@ -2,9 +2,11 @@
 
 Repo: https://github.com/agustealo/AI-Karen · base: `main@456e869de7d3` · **PRODUCTION_HOLD = true**
 
-Rules for the agent are in `/AGENTS.md`. This file is the work queue and evidence ledger.
+Rules for the agent are in `/AGENTS.md`. This file preserves historical queues and evidence. Start live reconciliation with [the resume index](../../context/06-progress-tracker.md) after reading this handoff.
 
-## Open PR queue (priority order)
+## Historical PR queue (2026-12-14)
+
+The instructions below describe the original queue. [#1549](https://github.com/agustealo/AI-Karen/pull/1549) merged on December 14. Do not replay the merge sequence.
 
 | PR | Branch | Purpose | State at handoff |
 |----|--------|---------|------------------|

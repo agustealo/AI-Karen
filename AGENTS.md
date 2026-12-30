@@ -40,8 +40,7 @@ Companion: `docs/handoff/LOCAL_ENGINEERING_DIRECTIVE.md`.
   excluded checks with reasons, acceptance receipt, risk/rollback.
 - Automation Studio order: portable template V1 stays task-reference mapping.
   KAS-02 typed data binding is the next priority; do not expand the canvas or
-  add specialized nodes before binding is proven. PR #1648 needs independent
-  review before merge; redistribution needs a content preview and sensitive-value
+  add specialized nodes before binding is proven. PR #1648 merged on 2026-12-23. For subsequent changes, redistribution needs a content preview and sensitive-value
   qualification before it is presented as credential-safe.
 
 ## First-release V1 engineering mandate (owner decision, 2026-12-14)
@@ -115,3 +114,7 @@ layer for earlier development iterations.
 - No local Docker stack, Ollama, PostgreSQL or Redis: only run unit/contract tests (`pytest`, `vitest`, `tsc`). Live/browser proof stays with the local team.
 - Frontend: `cd src/ui_launchers/Karen-AI-Theme && npm ci && npx tsc --noEmit && npx vitest run <paths>`.
 - Branch naming: `fix/…`, `ux/…`, `feat/…`; one reviewable concern per PR; open PRs against `main`.
+
+## Context protocol
+
+After the mandatory handoff read, read context/01 through 06 in order, then the applicable scoped instructions and spec. Treat dated queue entries and priority statements as snapshots. Reconcile them with live work before acting. All standing policy, proof requirements and release restrictions above remain binding.
