@@ -199,10 +199,10 @@ def test_normalize_search_capability_config_validates_schema_and_weather_bounds(
     with pytest.raises(ValueError, match="Unsupported"):
         normalize_workflow_capability_config(INTELLIGENT_SEARCH_CAPABILITY_ID, {"query": "x", "unknown": 1})
 
-    with pytest.raises(ValueError, match="Weather"):
+    with pytest.raises(ValueError, match="Unsupported search mode"):
         normalize_workflow_capability_config(
             INTELLIGENT_SEARCH_CAPABILITY_ID,
-            {"query": "Kingston", "mode": "weather", "time_range": "day"},
+            {"query": "Kingston", "mode": "weather"},
         )
 
 
@@ -684,3 +684,79 @@ def test_search_options_are_sent_in_dispatcher_context():
     assert _search_parameters_from_config(
         {"query": "Jamaica news", "mode": "news", **options}
     ) == {"query": "Jamaica news", "mode": "news", "context": options}
+
+
+@pytest.mark.asyncio
+async def test_search_options_propagate_through_real_news_handler():
+    import importlib.util
+    from pathlib import Path
+    from ai_karen_engine.extensions.platform.core.host.base import ExtensionContext
+    from ai_karen_engine.services.automation.workflow_capabilities import (
+        _search_parameters_from_config,
+    )
+
+    plugin_dir = (
+        Path(__file__).resolve().parents[3]
+        / "src" / "ai_karen_engine" / "extensions" / "plugins" / "intelligent-search"
+    )
+    handlers_dir = plugin_dir / "handlers"
+    base_spec = importlib.util.spec_from_file_location(
+        "intelligent_search_handlers.base", handlers_dir / "base.py"
+    )
+    assert base_spec and base_spec.loader
+    import sys, types
+
+    module_names = (
+        "intelligent_search_handlers",
+        "intelligent_search_handlers.base",
+        "intelligent_search_handlers.news_handler",
+    )
+    previous_modules = {name: sys.modules.get(name) for name in module_names}
+    try:
+        pkg = types.ModuleType("intelligent_search_handlers")
+        pkg.__path__ = [str(handlers_dir)]
+        sys.modules["intelligent_search_handlers"] = pkg
+        base_mod = importlib.util.module_from_spec(base_spec)
+        sys.modules["intelligent_search_handlers.base"] = base_mod
+        base_spec.loader.exec_module(base_mod)
+
+        news_spec = importlib.util.spec_from_file_location(
+            "intelligent_search_handlers.news_handler", handlers_dir / "news_handler.py"
+        )
+        assert news_spec and news_spec.loader
+        news_mod = importlib.util.module_from_spec(news_spec)
+        sys.modules["intelligent_search_handlers.news_handler"] = news_mod
+        news_spec.loader.exec_module(news_mod)
+
+        manifest = SimpleNamespace(
+            id="intelligent-search",
+            name="intelligent-search",
+            settings={},
+            rbac=SimpleNamespace(default_enabled=True),
+        )
+        handler = news_mod.NewsHandler(
+            manifest,
+            ExtensionContext(plugin_router=None, db_session=None, app_instance=None),
+        )
+        params = _search_parameters_from_config(
+            {
+                "query": "Jamaica news",
+                "mode": "news",
+                "max_urls": 3,
+                "time_range": "week",
+                "allowed_domains": ["jamaica-gleaner.com"],
+                "blocked_domains": ["ads.example.org"],
+            }
+        )
+        prepared = await handler.prepare(params["query"], params["context"])
+        assert prepared["max_urls"] == 3
+        assert prepared["time_policy"]["time_range"] == "week"
+        assert prepared["domain_policy"]["allowed_domains"] == ["jamaica-gleaner.com"]
+        assert prepared["domain_policy"]["blocked_domains"] == ["ads.example.org"]
+    finally:
+        for name, previous in previous_modules.items():
+            if previous is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = previous
+

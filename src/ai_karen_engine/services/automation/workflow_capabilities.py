@@ -39,7 +39,7 @@ INTELLIGENT_SEARCH_DESCRIPTION = (
     "and produce verified sources and citations for downstream steps."
 )
 
-_ALLOWED_SEARCH_MODES = ("general", "news", "docs", "deep_research", "weather")
+_ALLOWED_SEARCH_MODES = ("general", "news", "docs", "deep_research")
 _ALLOWED_TIME_RANGES = ("day", "week", "month", "year")
 _ALLOWED_SEARCH_ROLES = frozenset({"user", "admin", "developer"})
 _DOMAIN_PATTERN = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
@@ -261,13 +261,6 @@ def normalize_workflow_capability_config(
             domains = _normalize_domain_entries(raw_config[domain_key], field_name=domain_key)
             if domains:
                 normalized[domain_key] = domains
-
-    if mode == "weather" and any(
-        key in normalized for key in ("time_range", "allowed_domains", "blocked_domains")
-    ):
-        raise ValueError(
-            "Weather search mode does not support time_range or domain restrictions"
-        )
 
     return normalized
 

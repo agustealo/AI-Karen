@@ -285,13 +285,6 @@ export function capabilityConfigProblems(
       }
     }
   }
-  if (config.mode === "weather" && (
-    config.time_range ||
-    (Array.isArray(config.allowed_domains) && config.allowed_domains.length > 0) ||
-    (Array.isArray(config.blocked_domains) && config.blocked_domains.length > 0)
-  )) {
-    problems.push("Weather mode does not support time range or domain filters.");
-  }
   return problems;
 }
 

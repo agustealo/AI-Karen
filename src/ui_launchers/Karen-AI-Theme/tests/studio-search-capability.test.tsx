@@ -26,7 +26,7 @@ const SEARCH_INPUT_SCHEMA = {
       type: "string",
       title: "Search mode",
       description: "Retrieval strategy to run.",
-      enum: ["general", "news", "docs", "deep_research", "weather"],
+      enum: ["general", "news", "docs", "deep_research"],
       default: "news",
     },
     max_urls: {
@@ -144,10 +144,10 @@ describe("P4B Governed Web Search Studio projection and schema-driven inspector"
 
     const badWeather: WorkflowTask = {
       ...emptyStep,
-      config: { query: "Kingston", mode: "weather", time_range: "day" },
+      config: { query: "Kingston", mode: "weather" },
     };
     expect(capabilityConfigProblems(badWeather, searchDef)).toContain(
-      "Weather mode does not support time range or domain filters.",
+      "Search mode must be one of general, news, docs, deep_research.",
     );
 
     const validStep: WorkflowTask = {
