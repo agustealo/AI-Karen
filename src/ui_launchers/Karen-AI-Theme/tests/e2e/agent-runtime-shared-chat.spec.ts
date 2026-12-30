@@ -17,6 +17,23 @@ test.describe('Karen shared conversation workspace', () => {
     await expect(conversation).toBeHidden();
 
     const launcher = page.getByRole('button', { name: 'Ask Karen', exact: true }).last();
+    const actions = page.getByTestId('workspace-conversation-actions');
+    const region = page.getByTestId('workspace-scroll-region');
+    await expect(actions).toBeVisible();
+    const original = page.viewportSize();
+    for (const width of [320, 390, 768, 1024, 1440]) {
+      await page.setViewportSize({ width, height: 820 });
+      await expect.poll(async () => {
+        const content = await region.boundingBox();
+        const bar = await actions.boundingBox();
+        const button = await launcher.boundingBox();
+        return !!content && !!bar && !!button && content.height > 0 &&
+          content.y + content.height <= bar.y + 0.5 &&
+          button.x >= 0 && button.x + button.width <= width + 0.5 &&
+          button.y + button.height <= 820.5;
+      }).toBe(true);
+    }
+    if (original) await page.setViewportSize(original);
     await launcher.click();
     await expect(conversation).toBeVisible();
     await expect(conversation).toHaveAttribute('role', 'dialog');

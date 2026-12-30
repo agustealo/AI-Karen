@@ -39,3 +39,14 @@ describe("persistent Karen workspace shell", () => {
     expect(source).toContain('activeMainView === "chat" ? null : currentViewContent');
   });
 });
+
+it("reserves launcher space after the scroll region within the workspace inset", () => {
+  const start = source.indexOf('data-testid="workspace-conversation-actions"');
+  expect(start).toBeGreaterThan(source.indexOf('data-testid="workspace-scroll-region"'));
+  expect(start).toBeLessThan(source.indexOf("</SidebarInset>"));
+  const actions = source.slice(start, source.indexOf("</SidebarInset>"));
+  expect(actions).toContain("shrink-0");
+  expect(actions).toContain("safe-area-inset-bottom");
+  expect(actions).toContain("ref={karenLauncherRef}");
+  expect(actions).not.toMatch(/\b(fixed|absolute)\b/);
+});

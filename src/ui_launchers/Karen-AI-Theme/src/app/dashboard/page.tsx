@@ -555,7 +555,7 @@ function DashboardWorkspace() {
                 <h1 className="font-mono text-sm font-bold uppercase tracking-[0.18em] text-foreground md:text-[15px]">
                   KAREN
                 </h1>
-                <span className="hidden font-mono text-[9px] font-semibold uppercase tracking-[0.16em] text-primary/80 sm:inline">
+                <span className="hidden font-mono text-[9px] font-semibold uppercase tracking-[0.16em] text-primary/80 lg:inline">
                   Local-first runtime
                 </span>
               </div>
@@ -673,15 +673,15 @@ function DashboardWorkspace() {
                   </div>
                 </div>
               </div>
+              {activeMainView !== "chat" && backendStatus === "ready" && (
+                <div data-testid="workspace-conversation-actions" className="flex shrink-0 flex-wrap justify-end gap-2 px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:px-3">
+                  {karenPanelOpen && <Button type="button" variant="outline" onClick={() => { setKarenPanelOpen(false); karenLauncherRef.current?.focus(); }} aria-label="Collapse Karen conversation">Close panel</Button>}
+                  <Button ref={karenLauncherRef} type="button" onClick={() => setKarenPanelOpen((open) => !open)} aria-expanded={karenPanelOpen} aria-controls="persistent-karen-panel">
+                    <MessageSquare className="mr-2 h-4 w-4" /> {karenPanelOpen ? "Hide Karen" : "Ask Karen"}
+                  </Button>
+                </div>
+              )}
             </SidebarInset>
-            {activeMainView !== "chat" && backendStatus === "ready" && (
-              <div className="fixed bottom-4 right-4 z-[60] flex gap-2">
-                {karenPanelOpen && <Button type="button" variant="outline" onClick={() => setKarenPanelOpen(false)} aria-label="Collapse Karen conversation">Close panel</Button>}
-                <Button ref={karenLauncherRef} type="button" onClick={() => setKarenPanelOpen((open) => !open)} aria-expanded={karenPanelOpen} aria-controls="persistent-karen-panel">
-                  <MessageSquare className="mr-2 h-4 w-4" /> {karenPanelOpen ? "Hide Karen" : "Ask Karen"}
-                </Button>
-              </div>
-            )}
           </div>
         </div>
       </SidebarProvider>
