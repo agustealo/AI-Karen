@@ -62,9 +62,9 @@ Karen's native Task Management and Jobs services are transitioning to first-part
 | **KAS-UX-01** | Provider-independent Automation Studio workspace transformation | Merged (`#1686`, `98ee9004`) |
 | **KAS-UX-02** | Editable saved workflow lifecycle & revision protection | Merged (`#1687`, `c5409f45`) |
 | **KAS-UX-03** | Single spatial canvas and truthful ordered-sequence projection | Merged (`#1688`, `7a270689`; final head `ffa69090`); browser/pixel acceptance NOT_RUN |
-| **KAS-UX-03B** | JobsPage layout completion (dedicated browse/edit modes, unified toolbar, panels, responsive drawers) | `KAS-UX-03B1` merged (`#1690`, `954a0fb9`); `KAS-UX-03B2` merged (`#1699`, `85e08290`); `KAS-UX-03B3` source candidate (explicit refresh convergence); local browser proof outstanding |
+| **KAS-UX-03B** | JobsPage layout completion (dedicated browse/edit modes, unified toolbar, panels, responsive drawers) | `KAS-UX-03B1` merged (`#1690`, `954a0fb9`); `KAS-UX-03B2` merged (`#1699`, `85e08290`); `KAS-UX-03B3` merged (#1706, `8f1b427c`; explicit refresh convergence); local browser proof outstanding |
 | **KAS-EXT-02B** | Durable PostgreSQL provider selection & ownership resolution | Merged (#1702, `4cd128ed`; migrations 96 + 97; local acceptance not established by this audit) |
-| **KAS-02E** | Portable workflow template V2 (provider-neutral + typed bindings) | Pending |
+| **KAS-02E** | Portable workflow template V2 (provider-neutral + typed bindings) | KAS-02E1 source candidate (safe transfer and mapping); V2 binding serialization pending |
 | **KAS-03** | Registry-backed capability discovery | Pending |
 | **KAS-04** | Extension-contributed configuration inspectors | Pending |
 | **KAS-05** | Governed graph composition | Pending |
@@ -104,3 +104,15 @@ Evidence: six selected regressions failed on the prior JobsPage with the revised
 5. KAS-07/08/09: durable run-by-run monitoring, cancellation/reconciliation, conversational composition via canonical runtime, second-provider acceptance and responsive authenticated browser proof. Existing last-results drawer is a snapshot, not a live execution stream or full run history.
 
 PRODUCTION_HOLD = true.
+
+## KAS-02E1 · Portable template transfer integrity · source candidate
+
+Pinned merged main `8f1b427ca9c9e20fbc63d02bd6b44925b19d4388`. #1706 independently reviewed on head `130e6331` with no findings; DEV_FAST and Main Quality green before squash. Local signed-in acceptance is still outstanding.
+
+V1 export formerly downloaded the response immediately, without allowing the user to inspect private free-text content. The Studio now displays the exact serialized owner-scoped JSON in a read-only review dialog, with an explicit sensitive-content acknowledgement before a one-shot download of that same snapshot. Dismissal, review reset, scope invalidation or failed retrieval cannot initiate a download. This is a user review boundary, **not automated credential detection**; the backend structural allowlist and guard remain as-is. Do not describe templates as credential-safe.
+
+Import formerly retained the inspected document when the text changed, silently chose the last same-name task, and could throw on a prototype-shaped reference. Changing text or selecting a file now invalidates inspection, mappings and overrides immediately; late file reads are fenced by a document revision and principal. The modal is locked during import. Mapping uses a Map (not inherited object properties), auto-maps only an unambiguous eligible name, identifies duplicate names by their actual task IDs, and checks every selection against the current eligible task list before submitting the original validated-by-server document. No client authorization grant, new store, API or execution path. The existing backend create gates remain mandatory for imported definitions.
+
+Local acceptance (ordinary account, existing Docker Compose stack only): export a harmless owned workflow, review the exact JSON, cancel and verify no file, reopen/acknowledge and compare the downloaded document. Import it, edit the raw text before Create and verify that reinspection is required; choose between two same-name task definitions explicitly, reject review-required tasks, and verify the new manual definition does not run or schedule. Switch accounts with a preview open and confirm no private preview persists. Signed-in acceptance NOT_RUN here. No credentials or real personal content in fixtures or receipts.
+
+Native workflow acceptance remains independent: verify migration versions 96–98 on the local stack and the manually run research→typed synthesis→accepted report journey before enabling delivery. The V1 document still rejects jobs with typed bindings rather than lose data flow. KAS-02E2 must reuse canonical StepInput validation and local task remapping to transport typed bindings in version 2, with explicit version gating and a round-trip through canonical create. KAS-03 registry discovery remains next after safe portable binding support. PRODUCTION_HOLD=true.
