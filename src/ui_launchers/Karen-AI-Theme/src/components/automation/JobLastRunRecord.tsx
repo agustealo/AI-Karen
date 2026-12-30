@@ -18,7 +18,9 @@ export type JobBindingReceipt = {
 /** Recorded outcome of one step of the most recent run, as persisted by JobService. */
 export type JobStepResult = {
   step?: string | null;
+  step_kind?: "task" | "capability" | null;
   task_definition_id?: string | null;
+  capability_id?: string | null;
   success?: boolean | null;
   accepted?: boolean | null;
   runtime_task_id?: string | null;
@@ -77,9 +79,13 @@ export function JobLastRunRecord({
           </summary>
           <div className="mt-2 space-y-1 break-words">
             {result.status && <p>Runtime status · {result.status}</p>}
-            {result.actual_provider || result.actual_model
-              ? <p>Provider · {result.actual_provider || "not recorded"} · Model · {result.actual_model || "not recorded"}</p>
-              : <p className="text-muted-foreground">Provider and model identities were not recorded for this step.</p>}
+            {result.step_kind === "capability"
+              ? (result.actual_provider
+                  ? <p>Search provider · {result.actual_provider}</p>
+                  : <p className="text-muted-foreground">Capability provider identity was not recorded for this step.</p>)
+              : (result.actual_provider || result.actual_model
+                  ? <p>Provider · {result.actual_provider || "not recorded"} · Model · {result.actual_model || "not recorded"}</p>
+                  : <p className="text-muted-foreground">Provider and model identities were not recorded for this step.</p>)}
             {result.response
               ? <div className="space-y-1">
                 <p className="font-medium">Answer returned</p>

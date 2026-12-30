@@ -36,6 +36,9 @@ from ai_karen_engine.core.runtime.task_output_verification import (
     OutputVerificationContractError,
     validate_contract,
 )
+from ai_karen_engine.services.automation.workflow_capabilities import (
+    discover_native_workflow_capabilities,
+)
 from ai_karen_engine.services.job_service import (
     JobReviewRequired,
     JobService,
@@ -266,9 +269,11 @@ class KarenNativeWorkflowProvider:
         self,
         job_service: Optional[JobService] = None,
         task_service: Optional[AutomationDefinitionService] = None,
+        plugin_service: Optional[Any] = None,
     ) -> None:
         self._jobs = job_service or get_job_service()
         self._tasks = task_service or get_automation_definition_service()
+        self._plugins = plugin_service
 
     def capabilities(self) -> WorkflowCapabilitySet:
         return WorkflowCapabilitySet(
@@ -326,6 +331,10 @@ class KarenNativeWorkflowProvider:
                     supported=supported,
                 )
             )
+        native_capabilities = await discover_native_workflow_capabilities(
+            principal, plugin_service=self._plugins,
+        )
+        descriptors.extend(native_capabilities)
         return tuple(descriptors)
 
     async def validate_config(self, settings: Mapping[str, Any]) -> None:

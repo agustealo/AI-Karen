@@ -1686,10 +1686,25 @@ class SqlAutomationRepository:
             steps = candidate["tasks"]
             if not isinstance(steps, list) or not steps or any(
                 not isinstance(step, dict)
-                or not isinstance(step.get("task_id"), str)
-                or not step["task_id"].strip()
-                or step["task_id"] != step["task_id"].strip()
-                or len(step["task_id"]) > 128
+                or (
+                    step.get("step_kind") == "capability"
+                    and (
+                        not isinstance(step.get("capability_id"), str)
+                        or not step["capability_id"].strip()
+                        or step["capability_id"] != step["capability_id"].strip()
+                        or len(step["capability_id"]) > 128
+                        or not isinstance(step.get("config"), dict)
+                    )
+                )
+                or (
+                    step.get("step_kind") != "capability"
+                    and (
+                        not isinstance(step.get("task_id"), str)
+                        or not step["task_id"].strip()
+                        or step["task_id"] != step["task_id"].strip()
+                        or len(step["task_id"]) > 128
+                    )
+                )
                 for step in steps
             ):
                 raise JobReferenceRecoveryRequired(
@@ -1902,13 +1917,22 @@ class SqlAutomationRepository:
             if suffix in item:
                 raise ValueError("Duplicate persisted job step phase")
             task_definition_id = metadata.get("task_definition_id")
+            step_row = first["job_tasks"][index]
+            expected_step_ref = (
+                step_row.get("capability_id")
+                if isinstance(step_row, dict) and step_row.get("step_kind") == "capability"
+                else (step_row.get("task_id") if isinstance(step_row, dict) else None)
+            )
+            expected_alternate_ref = (
+                step_row.get("else_task_id")
+                if isinstance(step_row, dict)
+                and step_row.get("step_kind") != "capability"
+                and step_row.get("when") is not None
+                else None
+            )
             if task_definition_id is not None and (
                 not isinstance(task_definition_id, str) or not task_definition_id.strip()
-                or task_definition_id not in (
-                    first["job_tasks"][index].get("task_id"),
-                    first["job_tasks"][index].get("else_task_id")
-                    if first["job_tasks"][index].get("when") is not None else None,
-                )
+                or task_definition_id not in (expected_step_ref, expected_alternate_ref)
             ):
                 raise ValueError("Invalid persisted job task definition identity")
             if suffix == "observed":
@@ -2039,8 +2063,13 @@ class SqlAutomationRepository:
             if authorize_start is not None:
                 await authorize_start(session)
             locked = (await session.execute(text("""
-                SELECT tasks->CAST(:step_index AS integer)->>'task_id' AS task_definition_id,
-                       CASE WHEN tasks->CAST(:step_index AS integer)->'when' IS NOT NULL
+                SELECT CASE
+                           WHEN tasks->CAST(:step_index AS integer)->>'step_kind' = 'capability'
+                           THEN tasks->CAST(:step_index AS integer)->>'capability_id'
+                           ELSE tasks->CAST(:step_index AS integer)->>'task_id'
+                       END AS task_definition_id,
+                       CASE WHEN COALESCE(tasks->CAST(:step_index AS integer)->>'step_kind', 'task') = 'task'
+                            AND tasks->CAST(:step_index AS integer)->'when' IS NOT NULL
                             AND tasks->CAST(:step_index AS integer)->'when' != 'null'::jsonb
                             THEN tasks->CAST(:step_index AS integer)->>'else_task_id'
                             ELSE NULL END AS alternate_task_id

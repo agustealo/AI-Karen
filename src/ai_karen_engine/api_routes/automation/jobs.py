@@ -7,12 +7,15 @@ from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, UUID4, StrictBool, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, UUID4, StrictBool, StrictInt, model_validator
 
 from ai_karen_engine.auth.models import UserData
 from ai_karen_engine.auth.session import get_current_user, get_current_user_with_session_witness
 from ai_karen_engine.services.automation.execution import (
     AutomationTaskExecutionForbidden, TaskExecutionRequestConflict,
+)
+from ai_karen_engine.services.automation.workflow_capabilities import (
+    WorkflowCapabilityUnavailable,
 )
 from ai_karen_engine.services.job_service import (
     JobExecutionError,
@@ -78,19 +81,35 @@ class JobTaskInput(BaseModel):
 
 
 class JobTask(BaseModel):
-    # The browser selects an existing owner-scoped Task Definition. The server
-    # resolves its name and registered primary agent; clients cannot choose an
-    # arbitrary execution agent.
+    # Saved-task steps reference an owner-scoped Task Definition; capability
+    # steps reference an explicit first-party capability ID without inventing a
+    # synthetic task_id. Omitted step_kind defaults to "task" for compatibility.
+    step_kind: Literal["task", "capability"] = Field(
+        "task",
+        description="Discriminator for saved task vs native executable capability step",
+    )
     task_id: Optional[str] = Field(
         None, min_length=1, max_length=128,
-        description="Saved Task Definition ID selected for this step",
+        description="Saved Task Definition ID selected for a saved-task step",
+    )
+    capability_id: Optional[str] = Field(
+        None, min_length=1, max_length=128,
+        description="Canonical capability ID for a capability step",
+    )
+    provider_id: Optional[str] = Field(
+        None, min_length=1, max_length=64,
+        description="Workflow provider ID owning the capability step",
+    )
+    config: Optional[Dict[str, Any]] = Field(
+        None,
+        description="Schema-validated step configuration for a capability step",
     )
     instructions: Optional[str] = Field(
         None, max_length=4000,
         description="Optional step-local instruction override",
     )
     name: Optional[str] = Field(
-        None, description="Server-populated task name; ignored on create",
+        None, description="Server-populated step name; ignored on create",
     )
     primaryAgent: Optional[str] = Field(
         None, description="Server-populated registered primary agent",
@@ -99,6 +118,20 @@ class JobTask(BaseModel):
     else_task_id: Optional[str] = Field(None, min_length=1, max_length=128, description="Alternate saved task when the condition is false")
     when: Optional[JobCondition] = Field(None, description="Run only when a verified earlier boolean matches")
     inputs: List[JobTaskInput] = Field(default_factory=list, description="Typed values bound from earlier steps")
+
+    @model_validator(mode="after")
+    def _validate_step_kind_exclusivity(self) -> "JobTask":
+        if self.step_kind == "capability":
+            if self.task_id is not None:
+                raise ValueError("Capability steps cannot specify task_id")
+            if not self.capability_id:
+                raise ValueError("Capability steps require capability_id")
+            if self.when is not None or self.else_task_id is not None:
+                raise ValueError("Capability steps do not support conditional alternate tasks")
+        else:
+            if self.capability_id is not None or self.config is not None:
+                raise ValueError("Saved-task steps cannot specify capability_id or config")
+        return self
 
 
 class JobDefinitionRequest(BaseModel):
@@ -158,7 +191,9 @@ class JobStepResultResponse(BaseModel):
     """
 
     step: Optional[str] = None
+    step_kind: Optional[Literal["task", "capability"]] = None
     task_definition_id: Optional[str] = None
+    capability_id: Optional[str] = None
     success: Optional[StrictBool] = None
     accepted: Optional[StrictBool] = None
     runtime_task_id: Optional[str] = None
@@ -239,6 +274,17 @@ def _acceptance_error(exc: JobExecutionError) -> HTTPException:
     return HTTPException(status_code=409, detail={"code": code, "message": str(exc)})
 
 
+def _capability_unavailable_error(exc: WorkflowCapabilityUnavailable) -> HTTPException:
+    return HTTPException(
+        status_code=409,
+        detail={
+            "code": "workflow_capability_unavailable",
+            "reason": exc.reason_code,
+            "message": str(exc),
+        },
+    )
+
+
 @router.post("/", response_model=JobDefinitionResponse)
 async def create_job(
     request: JobDefinitionRequest,
@@ -250,6 +296,8 @@ async def create_job(
         return JobDefinitionResponse(**record)
     except LegacyAutomationMigrationRequired as exc:
         raise _migration_required(exc) from exc
+    except WorkflowCapabilityUnavailable as exc:
+        raise _capability_unavailable_error(exc) from exc
     except (JobReviewRequired, JobConditionsNotQualified, JobVerificationContractInvalid) as exc:
         raise _acceptance_error(exc) from exc
     except PermissionError as exc:
@@ -289,6 +337,8 @@ async def update_job(
         ) from exc
     except LegacyAutomationMigrationRequired as exc:
         raise _migration_required(exc) from exc
+    except WorkflowCapabilityUnavailable as exc:
+        raise _capability_unavailable_error(exc) from exc
     except (JobReviewRequired, JobConditionsNotQualified, JobVerificationContractInvalid) as exc:
         raise _acceptance_error(exc) from exc
     except PermissionError as exc:
@@ -531,6 +581,8 @@ async def execute_job(
         }) from exc
     except (JobBusyError, JobClaimLost) as exc:
         raise HTTPException(status_code=409, detail="Job has an active or unreconciled execution") from exc
+    except WorkflowCapabilityUnavailable as exc:
+        raise _capability_unavailable_error(exc) from exc
     except (JobReviewRequired, JobVerificationFailed, JobVerificationContractInvalid) as exc:
         raise _acceptance_error(exc) from exc
     except JobExecutionError as exc:
