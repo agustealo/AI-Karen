@@ -204,6 +204,7 @@ class ModelSettingsResponse(BaseModel):
     default_model: str = "auto"
     fallback_hierarchy: List[str]
     chat_response_mode: Literal["streaming_first", "auto", "non_streaming"] = "streaming_first"
+    allow_user_model_switching: bool = True
 
 
 class ModelSettingsUpdateRequest(BaseModel):
@@ -222,6 +223,7 @@ class ModelSettingsUpdateRequest(BaseModel):
     custom_headers: Optional[Dict[str, str]] = None
     runtime_source: Optional[Literal["host", "container"]] = None
     chat_response_mode: Optional[Literal["streaming_first", "auto", "non_streaming"]] = None
+    allow_user_model_switching: Optional[bool] = None
 
 
 class ProviderChatAccessRequest(BaseModel):
@@ -1081,6 +1083,7 @@ async def update_model_settings(
             request.api_key_header,
             request.api_key_prefix,
             request.custom_headers,
+            request.allow_user_model_switching,
         )
     ) or bool(request.clear_api_key)
     # A missing tenant claim never grants infrastructure mutation authority.
@@ -1178,7 +1181,23 @@ async def update_model_settings(
         ) if value is not None
     }
     companion_updates: Dict[str, Any] = {}
+    mutates_provider_connection = any(
+        value is not None
+        for value in (
+            request.base_url,
+            request.runtime_source,
+            request.api_key,
+            request.api_key_header,
+            request.api_key_prefix,
+            request.custom_headers,
+        )
+    ) or bool(request.clear_api_key)
     if mutates_global_infra:
+        if request.allow_user_model_switching is not None:
+            companion_updates["llm_providers.allow_user_model_switching"] = bool(
+                request.allow_user_model_switching
+            )
+    if mutates_provider_connection:
         if not request.provider:
             raise HTTPException(status_code=400, detail="Provider ID is required for connection settings")
         provider_id = _normalize_provider_id(request.provider)
@@ -1253,11 +1272,11 @@ async def update_model_settings(
             except Exception:
                 logger.warning("provider_cache_invalidation_unavailable")
 
-        if companion_updates and not settings.apply_settings(companion_updates):
-            raise HTTPException(
-                status_code=503,
-                detail="Settings persistence unavailable. Provider changes may already be committed; refresh before retrying.",
-            )
+    if companion_updates and not settings.apply_settings(companion_updates):
+        raise HTTPException(
+            status_code=503,
+            detail="Settings persistence unavailable. Provider changes may already be committed; refresh before retrying.",
+        )
 
     persisted_tenant_settings: Optional[Dict[str, Any]] = None
     if tenant_updates:
@@ -2023,6 +2042,7 @@ async def build_model_settings_payload(
             "builtin_transformers", "fallback", "openai", "gemini"
         ]),
         "chat_response_mode": tenant_ws.get("chat_response_mode") or settings.get_setting("chat_response_mode", "streaming_first"),
+        "allow_user_model_switching": bool(settings.get_setting("llm_providers.allow_user_model_switching", True)),
     }
 
 

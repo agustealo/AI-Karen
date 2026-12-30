@@ -70,9 +70,19 @@ interface WorkspacePreferenceReceipt {
   runtime_authorized: false;
 }
 
+interface UserModelSelectionReceipt {
+  role?: 'conversation';
+  revision: number;
+  state?: 'saved' | 'automatic' | 'invalid';
+  mode: 'custom' | 'inherit' | 'invalid';
+  model_selection: { provider: string | null; model: string | null };
+  runtime_authorized?: false;
+}
+
 type ModelSettingsResponse = RuntimeSettingsResponse & {
   chat_response_mode?: unknown;
   workspace_preference?: WorkspacePreferenceReceipt;
+  allow_user_model_switching?: boolean;
 };
 
 export function isWorkspacePreferenceReceipt(value: WorkspacePreferenceReceipt | undefined): value is WorkspacePreferenceReceipt {
@@ -295,6 +305,9 @@ export default function ModelSettings() {
   const [isLoadingModels, setIsLoadingModels] = useState(false);
   const [isClearingKey, setIsClearingKey] = useState(false);
   const [isUpdatingChatAccess, setIsUpdatingChatAccess] = useState(false);
+  const [isUpdatingUserSwitchPolicy, setIsUpdatingUserSwitchPolicy] = useState(false);
+  const [userModelSelection, setUserModelSelection] = useState<UserModelSelectionReceipt | null>(null);
+  const [isSavingUserModel, setIsSavingUserModel] = useState(false);
   const [chatResponseMode, setChatResponseMode] = useState<ChatResponseMode>('streaming_first');
 
   // Custom Provider State
@@ -321,6 +334,8 @@ export default function ModelSettings() {
   const workspaceReceipt = isWorkspacePreferenceReceipt(rawWorkspaceReceipt)
     ? rawWorkspaceReceipt : null;
   const canManageRuntime = Boolean(user?.roles?.some((role) => role === 'admin' || role === 'super_admin'));
+  const allowUserModelSwitching = settings?.allow_user_model_switching !== false;
+  const canUsePersonalModelSwitch = allowUserModelSwitching || canManageRuntime;
 
   const normalizedSettings = useMemo(
     () => (settings ? normalizeModelSettingsResponse(settings) : null),
@@ -472,6 +487,14 @@ export default function ModelSettings() {
       if (!isCurrentApiPrincipalScope(scope)) return;
       settingsScopeRef.current = scope;
       applyNormalizedSettings(response);
+      try {
+        const selectionResponse = await apiClient.get<UserModelSelectionReceipt>('/api/settings/model-selection', scope);
+        if (isCurrentApiPrincipalScope(scope) && selectionResponse && typeof selectionResponse.revision === 'number') {
+          setUserModelSelection(selectionResponse);
+        }
+      } catch {
+        // Personal model-selection endpoint is optional in isolated test environments.
+      }
     } catch (error) {
       const message = formatErrorMessage(error, 'Karen could not load the saved model configuration.');
       setSettingsLoadError(message);
@@ -889,6 +912,82 @@ export default function ModelSettings() {
     }
   };
 
+  const handleSaveUserModelSelection = async (clear = false) => {
+    if (!canUsePersonalModelSwitch || isSavingUserModel) return;
+    const scope = settingsScopeRef.current;
+    if (!scope || !isCurrentApiPrincipalScope(scope)) return;
+    const expectedRevision = userModelSelection?.revision ?? 0;
+    if (!clear && (!selectedProvider || !selectedModel.trim())) {
+      toast({
+        title: 'Choose a provider and model',
+        description: 'Select an enabled provider and model before saving your active selection.',
+        variant: 'destructive',
+      });
+      return;
+    }
+    setIsSavingUserModel(true);
+    try {
+      const confirmed = await apiClient.put<UserModelSelectionReceipt>(
+        '/api/settings/model-selection',
+        clear
+          ? { provider: null, model: null, expected_revision: expectedRevision }
+          : { provider: selectedProvider, model: selectedModel.trim(), expected_revision: expectedRevision },
+        {},
+        scope,
+      );
+      if (!isCurrentApiPrincipalScope(scope)) return;
+      setUserModelSelection(confirmed);
+      toast({
+        title: clear ? 'Reset to workspace default' : 'Active model updated',
+        description: clear
+          ? 'Your chats will now follow the workspace default model.'
+          : `Your active model is now ${selectedProviderLabel || selectedProvider} / ${selectedModel.trim()}.`,
+      });
+    } catch (error) {
+      toast({
+        title: 'Could not update active model',
+        description: formatErrorMessage(error, 'Karen could not save your model selection.'),
+        variant: 'destructive',
+      });
+      await loadSettings();
+    } finally {
+      setIsSavingUserModel(false);
+    }
+  };
+
+  const handleGlobalUserModelSwitchingChange = async (enabled: boolean) => {
+    if (!canManageRuntime || isUpdatingUserSwitchPolicy) return;
+    const scope = settingsScopeRef.current;
+    if (!scope || !isCurrentApiPrincipalScope(scope)) return;
+    setIsUpdatingUserSwitchPolicy(true);
+    try {
+      const confirmed = await apiClient.put<ModelSettingsResponse>(
+        '/api/settings/model',
+        { allow_user_model_switching: enabled },
+        {},
+        scope,
+      );
+      if (!isCurrentApiPrincipalScope(scope)) return;
+      currentSettingsRef.current = confirmed;
+      setSettings(confirmed);
+      toast({
+        title: enabled ? 'User model switching enabled' : 'User model switching disabled',
+        description: enabled
+          ? 'Signed-in users can switch between authorized providers and models.'
+          : 'Non-admin users are locked to the workspace default model.',
+      });
+    } catch (error) {
+      toast({
+        title: 'Policy update not confirmed',
+        description: formatErrorMessage(error, 'Karen could not update user model switching policy.'),
+        variant: 'destructive',
+      });
+      await loadSettings();
+    } finally {
+      setIsUpdatingUserSwitchPolicy(false);
+    }
+  };
+
   const handleCreateCustomProvider = async () => {
     if (!canManageRuntime) return;
     if (!customProviderForm.name.trim() || !customProviderForm.displayName.trim() || !customProviderForm.baseUrl.trim() || !customProviderForm.model.trim()) {
@@ -960,12 +1059,36 @@ export default function ModelSettings() {
         <Alert role="status" className="border-border/60">
           <ShieldCheck className="h-4 w-4" aria-hidden="true" />
           <AlertDescription className="text-sm">
-            Shared provider connections and shared API credentials are administered by your workspace.
-            This panel shows their backend-reported status. You can choose any verified,
-            authorized provider and model from your conversation&apos;s model controls;
-            contact an administrator to configure additional providers.
+            {allowUserModelSwitching
+              ? 'You can choose any enabled provider and model below as your active model, or add your own personal API key above. Shared workspace defaults remain administrator-managed.'
+              : 'Model switching is currently disabled by your administrator. Your chats use the workspace default model.'}
           </AlertDescription>
         </Alert>
+      )}
+      {canUsePersonalModelSwitch && (
+        <div role="status" className="rounded-xl border border-primary/30 bg-primary/5 px-4 py-3 text-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-semibold">
+              My active model:{' '}
+              {userModelSelection?.mode === 'custom' && userModelSelection.model_selection.provider && userModelSelection.model_selection.model
+                ? `${getRuntimeDisplayName(userModelSelection.model_selection.provider)} / ${userModelSelection.model_selection.model}`
+                : `Inheriting workspace default (${workspaceDefault.label})`}
+            </p>
+            {userModelSelection?.mode === 'custom' && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={isSavingUserModel}
+                onClick={() => void handleSaveUserModelSelection(true)}
+              >
+                Reset to workspace default
+              </Button>
+            )}
+          </div>
+          <p className="mt-1 text-muted-foreground">
+            Pick any enabled provider and model below, then click <span className="font-medium text-foreground">Use as my active model</span>.
+          </p>
+        </div>
       )}
       <div role="status" className="rounded-xl border border-border/60 bg-muted/20 px-4 py-3 text-sm">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -982,6 +1105,17 @@ export default function ModelSettings() {
             ? 'New default chosen but not saved. Use Set as workspace default after this model becomes ready.'
             : 'Browsing a provider below does not change the workspace default. Only live-ready models are offered for chat.'}
         </p>
+        {canManageRuntime && (
+          <label htmlFor="admin-allow-user-model-switching" className="mt-3 flex items-center gap-3 border-t border-border/40 pt-3 text-sm">
+            <Checkbox
+              id="admin-allow-user-model-switching"
+              checked={allowUserModelSwitching}
+              disabled={isUpdatingUserSwitchPolicy}
+              onCheckedChange={(checked) => void handleGlobalUserModelSwitchingChange(checked === true)}
+            />
+            <span>Allow users to switch providers and models globally</span>
+          </label>
+        )}
       </div>
       <div className={cn("grid gap-8 pb-32", !isMobile && "grid-cols-12")}>
         {/* Main Configuration Card */}
@@ -1256,6 +1390,45 @@ export default function ModelSettings() {
                   </SelectContent>
                 </Select>
               </div>
+
+              {(selectedProvider === 'nous' || selectedProvider === 'hermes_proxy') && (
+                <div
+                  role="region"
+                  aria-label="Hermes connection mode"
+                  className="rounded-xl border border-primary/25 bg-primary/5 p-4 space-y-3"
+                >
+                  <div className="flex flex-col gap-1">
+                    <p className="text-sm font-semibold">Hermes connection mode</p>
+                    <p className="text-xs text-muted-foreground">
+                      Choose whether to call Nous Portal directly with an API key or route through your locally installed Hermes CLI (already signed into Nous Portal).
+                    </p>
+                  </div>
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <Button
+                      type="button"
+                      variant={selectedProvider === 'nous' ? 'default' : 'outline'}
+                      className="h-auto flex-col items-start gap-1 py-3 px-4 text-left"
+                      onClick={() => setSelectedProvider('nous')}
+                    >
+                      <span className="font-semibold text-sm">Nous Portal (API Key)</span>
+                      <span className="text-[11px] font-normal opacity-80 whitespace-normal">
+                        Direct cloud API using your personal or workspace NOUS_API_KEY.
+                      </span>
+                    </Button>
+                    <Button
+                      type="button"
+                      variant={selectedProvider === 'hermes_proxy' ? 'default' : 'outline'}
+                      className="h-auto flex-col items-start gap-1 py-3 px-4 text-left"
+                      onClick={() => setSelectedProvider('hermes_proxy')}
+                    >
+                      <span className="font-semibold text-sm">Local Hermes Proxy</span>
+                      <span className="text-[11px] font-normal opacity-80 whitespace-normal">
+                        Use locally installed Hermes (hermes proxy start) signed into Nous Portal.
+                      </span>
+                    </Button>
+                  </div>
+                </div>
+              )}
 
               {canManageRuntime && selectedProviderDetails &&
                 selectedProviderDetails.provider_type !== 'builtin' &&
@@ -1633,22 +1806,44 @@ export default function ModelSettings() {
                     </div>
 
                   <div className="flex flex-wrap justify-end gap-3 pt-4">
-                    <Button
-                      variant="outline"
-                      onClick={() => void handleSave(false)}
-                      disabled={!canManageRuntime || isSaving || !canSaveProviderConnection}
-                      className="h-11 w-full sm:w-auto"
-                    >
-                      {isSaving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}
-                      Save provider connection
-                    </Button>
-                    <Button
-                      onClick={() => void handleSave(true)}
-                      disabled={!canManageRuntime || isSaving || !canSetWorkspaceDefault || !workspaceReceipt}
-                      className="h-11 w-full sm:w-auto px-6 font-semibold"
-                    >
-                      Set as workspace default
-                    </Button>
+                    {canUsePersonalModelSwitch && (
+                      <Button
+                        type="button"
+                        variant={canManageRuntime ? 'secondary' : 'default'}
+                        onClick={() => void handleSaveUserModelSelection(false)}
+                        disabled={
+                          isSavingUserModel ||
+                          !selectedProvider ||
+                          !selectedModel.trim() ||
+                          selectedProviderDetails.enabled === false ||
+                          selectedProviderDetails.chat_enabled === false
+                        }
+                        className="h-11 w-full sm:w-auto px-6 font-semibold"
+                      >
+                        {isSavingUserModel ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <CheckCircle2 className="mr-2 h-4 w-4" />}
+                        Use as my active model
+                      </Button>
+                    )}
+                    {canManageRuntime && (
+                      <>
+                        <Button
+                          variant="outline"
+                          onClick={() => void handleSave(false)}
+                          disabled={isSaving || !canSaveProviderConnection}
+                          className="h-11 w-full sm:w-auto"
+                        >
+                          {isSaving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}
+                          Save provider connection
+                        </Button>
+                        <Button
+                          onClick={() => void handleSave(true)}
+                          disabled={isSaving || !canSetWorkspaceDefault || !workspaceReceipt}
+                          className="h-11 w-full sm:w-auto px-6 font-semibold"
+                        >
+                          Set as workspace default
+                        </Button>
+                      </>
+                    )}
                   </div>
                 </div>
               )}

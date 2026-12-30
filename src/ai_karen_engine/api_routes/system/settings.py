@@ -387,6 +387,17 @@ async def update_user_model_selection(
     if selection.provider is None and selection.model is None:
         payload = {"provider": None, "model": None}
     else:
+        from ai_karen_engine.config.settings_manager import get_settings_manager
+
+        user_roles = set(getattr(current_user, "roles", None) or [])
+        if (
+            not (user_roles & {"admin", "super_admin"})
+            and not bool(get_settings_manager().get_setting("llm_providers.allow_user_model_switching", True))
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Model switching is disabled by your administrator",
+            )
         # Preserve whitespace normalization of the existing write endpoint.
         payload = {
             "provider": selection.provider.strip() if selection.provider is not None else None,
