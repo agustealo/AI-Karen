@@ -32,7 +32,7 @@ vi.mock("@/lib/api", () => ({
 
 import JobsPage from "@/components/automation/JobsPage";
 import { buildStudioProjection, StudioGraphCanvas } from "@/components/automation/StudioGraphCanvas";
-import type { WorkflowTask } from "@/components/automation/JobWorkflowCanvas";
+import { JobWorkflowCanvas, type WorkflowTask } from "@/components/automation/JobWorkflowCanvas";
 import { fetchAutomationProviders } from "@/components/automation/providerContracts";
 
 beforeEach(() => {
@@ -883,4 +883,52 @@ describe("KAS-UX-03B principal-scoped editor lifecycle", () => {
     expect(within(drawer).getByText(/Provider · ollama · Model · qwen2\.5:1\.5b/)).toBeTruthy();
   });
 
+});
+
+
+describe("KAS-UX-04 canvas-first responsive workspace", () => {
+  it("opens the real task palette from the graph, adds a saved task and preserves its inspector", () => {
+    function Harness() {
+      const [tasks, setTasks] = React.useState<WorkflowTask[]>([]);
+      return <JobWorkflowCanvas tasks={tasks} library={[{ id: "research", name: "Research" }]}
+        libraryState="ready" onChange={setTasks} onRetry={() => {}} />;
+    }
+    render(<Harness />);
+    const compact = within(screen.getByLabelText("Compact workspace panels"));
+    expect(compact.getByRole("button", { name: "Canvas" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Add first task" }));
+    expect(compact.getByRole("button", { name: "Tasks" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByLabelText("Search task library")).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Add Research" }));
+    expect(compact.getByRole("button", { name: "Canvas" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "Step 1: Research" })).toBeTruthy();
+    fireEvent.click(compact.getByRole("button", { name: "Step 1" }));
+    expect(compact.getByRole("button", { name: "Step 1" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.change(screen.getByLabelText("Step instructions"), { target: { value: "Verify sources" } });
+    fireEvent.click(compact.getByRole("button", { name: "Canvas" }));
+    fireEvent.click(compact.getByRole("button", { name: "Step 1" }));
+    expect(screen.getByLabelText("Step instructions")).toHaveValue("Verify sources");
+  });
+
+  it("collapses desktop panels independently and reopens the inspector when a node is selected", () => {
+    render(<JobWorkflowCanvas tasks={[{ id: "r", name: "Research" }]}
+      library={[{ id: "r", name: "Research" }]} libraryState="ready" onChange={() => {}} onRetry={() => {}} />);
+    const library = screen.getByRole("button", { name: "Toggle task library" });
+    const inspector = screen.getByRole("button", { name: "Toggle step inspector" });
+    fireEvent.click(library);
+    fireEvent.click(inspector);
+    expect(library).toHaveAttribute("aria-expanded", "false");
+    expect(inspector).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(screen.getByRole("button", { name: "Step 1: Research" }));
+    expect(inspector).toHaveAttribute("aria-expanded", "true");
+    expect(library).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("never advertises editable node creation in read-only inspection", () => {
+    render(<JobWorkflowCanvas tasks={[]} library={[]} libraryState="ready"
+      readOnly onChange={() => {}} onRetry={() => {}} />);
+    expect(screen.queryByRole("button", { name: "Add first task" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Toggle task library" })).toBeNull();
+    expect(screen.getByText("No saved steps")).toBeTruthy();
+  });
 });

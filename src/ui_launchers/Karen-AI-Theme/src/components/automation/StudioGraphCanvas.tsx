@@ -14,7 +14,7 @@ import {
   type NodeProps,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
-import { Bot, Flag, Layers, Lock } from "lucide-react";
+import { Bot, Flag, Layers, Lock, Plus } from "lucide-react";
 import type { LibraryTask, WorkflowTask } from "@/components/automation/JobWorkflowCanvas";
 
 type StepNodeData = {
@@ -218,6 +218,7 @@ export function StudioGraphCanvas({
   tasks,
   selectedIndex,
   onSelectStep,
+  onAddTask,
   readOnly = false,
   supportsGraphPositions = false,
   startLabel = "Manual start",
@@ -226,6 +227,7 @@ export function StudioGraphCanvas({
   tasks: WorkflowTask[];
   selectedIndex: number;
   onSelectStep?: (index: number) => void;
+  onAddTask?: () => void;
   readOnly?: boolean;
   supportsGraphPositions?: boolean;
   startLabel?: string;
@@ -245,12 +247,14 @@ export function StudioGraphCanvas({
     [tasks, selectedIndex, readOnly, supportsGraphPositions, libraryById, onSelectStep],
   );
 
+  const canvasRef = React.useRef<HTMLDivElement>(null);
+
   // Restore the focus handoff the legacy strip provided: when selection
   // changes from outside the canvas (e.g. "Steps needing attention"), move
   // focus to the selected step button. A no-op when focus is already there.
   React.useEffect(() => {
     if (selectedIndex < 0) return;
-    const wrapper = document.querySelector<HTMLElement>(`.react-flow__node[data-id="step-${selectedIndex}"]`);
+    const wrapper = canvasRef.current?.querySelector<HTMLElement>(`.react-flow__node[data-id="step-${selectedIndex}"]`);
     const button = wrapper?.querySelector("button");
     if (button && !button.contains(document.activeElement)) button.focus();
   }, [selectedIndex]);
@@ -259,7 +263,8 @@ export function StudioGraphCanvas({
 
   return (
     <div
-      className="relative h-full min-h-[520px] w-full flex-1 overflow-hidden rounded-lg border border-border bg-background"
+      ref={canvasRef}
+      className="relative h-full min-h-[520px] w-full flex-1 overflow-hidden bg-background"
       data-testid="studio-graph-canvas"
     >
       <div className="pointer-events-none absolute left-3 top-2 z-10 flex flex-wrap gap-2 text-[11px] text-muted-foreground">
@@ -283,8 +288,14 @@ export function StudioGraphCanvas({
         )}
       </div>
       {!tasks.length && (
-        <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-6 text-center text-sm text-muted-foreground">
-          Add a capability from the library to begin.
+        <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center p-6">
+          <div className="flex max-w-[280px] flex-col items-center gap-3 rounded-xl border border-dashed bg-card/95 px-5 py-6 text-center shadow-sm">
+            <div className="rounded-lg bg-muted p-3 text-muted-foreground"><Layers className="size-6" /></div>
+            <p className="text-sm font-semibold">{readOnly ? "No saved steps" : "Build your workflow"}</p>
+            <p className="text-xs text-muted-foreground">{readOnly ? "No executable steps are available to inspect." : "Start with a saved task, then connect its outputs to later steps."}</p>
+            {!readOnly && onAddTask && <button type="button" className="pointer-events-auto inline-flex items-center gap-2 rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
+              onClick={onAddTask}><Plus className="size-4" /> Add first task</button>}
+          </div>
         </div>
       )}
       <ReactFlow

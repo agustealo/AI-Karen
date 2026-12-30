@@ -1,13 +1,14 @@
 "use client";
 
 import React from "react";
-import { ArrowLeft, ArrowRight, CopyPlus, Layers, Plus, Search, Trash2 } from "lucide-react";
+import { ArrowLeft, ArrowRight, CopyPlus, Layers, PanelLeft, PanelRight, Plus, Search, Trash2, Workflow } from "lucide-react";
 import { DEFAULT_WORKFLOW_CAPABILITIES, type WorkflowCapabilitySet } from "@/components/automation/providerContracts";
 import { StudioGraphCanvas } from "@/components/automation/StudioGraphCanvas";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import styles from "./StudioWorkspace.module.css";
 
 export type JobCondition = { source_step: number; field: string; equals: boolean };
 
@@ -231,6 +232,26 @@ type Props = {
 export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRetry, readOnly = false, startLabel = "Manual start", conditionsEnabled = false, capabilities = DEFAULT_WORKFLOW_CAPABILITIES }: Props) {
   const [selected, setSelected] = React.useState<number | null>(null);
   const [query, setQuery] = React.useState("");
+  const [libraryVisible, setLibraryVisible] = React.useState(true);
+  const [inspectorVisible, setInspectorVisible] = React.useState(true);
+  const [compactPanel, setCompactPanel] = React.useState<"library" | "canvas" | "inspector">("canvas");
+  const libraryPanelId = React.useId();
+  const inspectorPanelId = React.useId();
+  const canvasPanelId = React.useId();
+  const librarySearchRef = React.useRef<HTMLInputElement>(null);
+  const focusLibrary = React.useRef(false);
+  const revealLibrary = () => {
+    focusLibrary.current = true;
+    setLibraryVisible(true);
+    setCompactPanel("library");
+  };
+  React.useEffect(() => {
+    if (focusLibrary.current && compactPanel === "library" && libraryVisible) {
+      focusLibrary.current = false;
+      librarySearchRef.current?.focus();
+    }
+  }, [compactPanel, libraryVisible]);
+  const selectStep = (index: number) => { setSelected(index); setInspectorVisible(true); };
   const [addingInput, setAddingInput] = React.useState(false);
   const emptyDraft = { step: "", field: "", path: "", name: "", required: true };
   const [inputDraft, setInputDraft] = React.useState(emptyDraft);
@@ -289,7 +310,8 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
   const add = (task: LibraryTask) => {
     if (task.acceptanceCriteria?.trim()) return;
     onChange([...tasks, { id: task.id, name: task.name, primaryAgent: task.primaryAgent }]);
-    setSelected(tasks.length);
+    selectStep(tasks.length);
+    setCompactPanel("canvas");
   };
   const move = (offset: number) => {
     if (selected === null || selected + offset < 0 || selected + offset >= tasks.length) return;
@@ -354,29 +376,58 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
     ? inputProblemsForStep(active, selected, tasks, byId) : [];
 
   return (
-    <section aria-label="Workflow editor" className="overflow-hidden rounded-xl border bg-card shadow-sm">
+    <section aria-label="Workflow editor" className={`${styles.workspace} overflow-hidden rounded-xl border bg-card shadow-sm`}>
       <div className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3">
         <div>
           <h3 className="font-semibold">Workflow canvas</h3>
           <p className="text-xs text-muted-foreground">{tasks.length ? `${tasks.length} steps · ${tasks.filter(step => step.when).length} conditions · ${tasks.reduce((count, step) => count + (step.inputs?.length ?? 0), 0)} input bindings` : "Choose the first task to run."}</p>
         </div>
+        <div className={styles.desktopControls} aria-label="Workspace panels">
+          {!readOnly && <Button type="button" size="sm" variant="ghost" aria-controls={libraryPanelId}
+            aria-label="Toggle task library" aria-expanded={libraryVisible} onClick={() => setLibraryVisible(value => !value)}>
+            <PanelLeft className="mr-1.5 size-4" /> Tasks
+          </Button>}
+          <Button type="button" size="sm" variant="ghost" aria-controls={inspectorPanelId}
+            aria-label="Toggle step inspector" aria-expanded={inspectorVisible} onClick={() => setInspectorVisible(value => !value)}>
+            <PanelRight className="mr-1.5 size-4" /> Inspector
+          </Button>
+        </div>
+      </div>
+      <div className={styles.compactControls} aria-label="Compact workspace panels">
+        {!readOnly && <Button type="button" size="sm" variant={compactPanel === "library" ? "secondary" : "ghost"}
+          aria-pressed={compactPanel === "library"} aria-controls={libraryPanelId} onClick={revealLibrary}>
+          <Layers className="mr-1.5 size-4" /> Tasks
+        </Button>}
+        <Button type="button" size="sm" variant={compactPanel === "canvas" ? "secondary" : "ghost"}
+          aria-pressed={compactPanel === "canvas"} aria-controls={canvasPanelId} onClick={() => setCompactPanel("canvas")}>
+          <Workflow className="mr-1.5 size-4" /> Canvas
+        </Button>
+        <Button type="button" size="sm" variant={compactPanel === "inspector" ? "secondary" : "ghost"}
+          aria-pressed={compactPanel === "inspector"} aria-controls={inspectorPanelId}
+          onClick={() => { setInspectorVisible(true); setCompactPanel("inspector"); }}>
+          <PanelRight className="mr-1.5 size-4" /> {selected === null ? "Inspector" : `Step ${selected + 1}`}
+        </Button>
       </div>
       {issues.some(Boolean) && <div aria-label="Steps needing attention" className="space-y-1 border-b bg-muted/40 px-4 py-2">
         {issues.map((issue, index) => issue && <button key={index} type="button"
           className="block text-left text-sm underline underline-offset-4"
-          onClick={() => setSelected(index)}>Step {index + 1} · {issue}</button>)}
+          onClick={() => { selectStep(index); setCompactPanel("inspector"); }}>Step {index + 1} · {issue}</button>)}
       </div>}
-      <div className={readOnly ? "grid min-w-0 xl:grid-cols-[minmax(0,1fr)_360px]" : "grid min-w-0 lg:grid-cols-[272px_minmax(0,1fr)] xl:grid-cols-[272px_minmax(0,1fr)_360px]"}>
-        {!readOnly && <aside className="min-w-0 space-y-3 border-b p-4 lg:border-b-0 lg:border-r">
-          <h4 className="flex items-center gap-2 text-sm font-semibold"><Layers className="h-4 w-4" /> Capability &amp; task library</h4>
+      <div className={styles.panels} data-compact-panel={readOnly && compactPanel === "library" ? "canvas" : compactPanel}
+        data-library-visible={!readOnly && libraryVisible} data-inspector-visible={inspectorVisible}>
+        {!readOnly && <aside id={libraryPanelId} aria-label="Saved task library" className={`${styles.library} min-w-0 space-y-3 p-3`}>
+          <div>
+            <h4 className="flex items-center gap-2 text-sm font-semibold"><Layers className="h-4 w-4" /> Saved tasks</h4>
+            <p className="mt-1 text-xs text-muted-foreground">Choose an existing task definition to add to this sequence.</p>
+          </div>
           <div className="relative">
             <Search className="absolute left-2.5 top-3 h-4 w-4 text-muted-foreground" />
-            <Input aria-label="Search task library" placeholder="Search tasks" className="pl-8" value={query} onChange={e => setQuery(e.target.value)} />
+            <Input ref={librarySearchRef} aria-label="Search task library" placeholder="Search tasks" className="pl-8" value={query} onChange={e => setQuery(e.target.value)} />
           </div>
           {libraryState === "loading" ? <p role="status" className="text-sm text-muted-foreground">Loading tasks…</p> :
             libraryState === "unavailable" ? <div className="space-y-2"><p role="status" className="text-sm">Task library unavailable.</p><Button type="button" variant="outline" size="sm" onClick={onRetry}>Retry</Button></div> :
             matches.length === 0 ? <p className="text-sm text-muted-foreground">{query ? "No matching tasks." : "No saved capabilities available yet."}</p> :
-            <div className="max-h-96 space-y-2 overflow-y-auto">
+            <div className="space-y-2">
               {matches.map(task => <div key={task.id} className="rounded-lg border bg-background p-2.5">
                 <p className="break-words text-sm font-medium">{task.name}</p>
                 {task.primaryAgent && <p className="break-words text-xs text-muted-foreground">{task.primaryAgent}</p>}
@@ -388,18 +439,19 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
               </div>)}
             </div>}
         </aside>}
-        <div className="flex min-h-[520px] min-w-0 flex-col bg-muted/30 p-4 xl:min-h-[600px]">
+        <div id={canvasPanelId} className={`${styles.canvas} flex min-w-0 flex-col bg-muted/20`}>
           <StudioGraphCanvas
             tasks={tasks}
             selectedIndex={selected ?? -1}
-            onSelectStep={(idx) => setSelected(idx)}
+            onSelectStep={selectStep}
+            onAddTask={readOnly ? undefined : revealLibrary}
             readOnly={readOnly}
             supportsGraphPositions={capabilities.supports_graph_positions}
             startLabel={startLabel}
             libraryById={byId}
           />
         </div>
-        <aside aria-label="Step inspector" className="min-w-0 space-y-3 border-t p-4 xl:border-l xl:border-t-0">
+        <aside id={inspectorPanelId} aria-label="Step inspector" className={`${styles.inspector} min-w-0 space-y-3 p-3`}>
           <h4 className="text-sm font-semibold">Step inspector</h4>
           {active && selected !== null ? <>
             <p className="break-words text-sm font-medium">Step {selected + 1} · {active.name}</p>
