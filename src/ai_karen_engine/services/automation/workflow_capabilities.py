@@ -428,18 +428,17 @@ def _search_parameters_from_config(
     config: Mapping[str, Any],
 ) -> Dict[str, Any]:
     """Build the governed ``intelligent-search`` plugin payload from validated config."""
-    params: Dict[str, Any] = {
+    context: Dict[str, Any] = {"max_urls": int(config.get("max_urls") or 5)}
+    if config.get("time_range"):
+        context["time_range"] = str(config["time_range"])
+    for field in ("allowed_domains", "blocked_domains"):
+        if config.get(field):
+            context[field] = list(config[field])
+    return {
         "query": str(config["query"]),
         "mode": str(config.get("mode") or "news"),
-        "max_urls": int(config.get("max_urls") or 5),
+        "context": context,
     }
-    if config.get("time_range"):
-        params["time_range"] = str(config["time_range"])
-    if config.get("allowed_domains"):
-        params["allowed_domains"] = list(config["allowed_domains"])
-    if config.get("blocked_domains"):
-        params["blocked_domains"] = list(config["blocked_domains"])
-    return params
 
 
 def _bounded_source_entry(raw: Any) -> Optional[Dict[str, Any]]:

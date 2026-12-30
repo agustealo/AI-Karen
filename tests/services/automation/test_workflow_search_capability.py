@@ -668,3 +668,19 @@ async def test_capability_step_rejects_unconsumable_bindings_and_revalidates_bou
             await service.execute_job(created["id"], user, idempotency_key=uuid.uuid4())
     plugin_service.execute_plugin.assert_not_awaited()
 
+
+
+def test_search_options_are_sent_in_dispatcher_context():
+    from ai_karen_engine.services.automation.workflow_capabilities import (
+        _search_parameters_from_config,
+    )
+
+    options = {
+        "max_urls": 3,
+        "time_range": "week",
+        "allowed_domains": ["example.org"],
+        "blocked_domains": ["ads.example.org"],
+    }
+    assert _search_parameters_from_config(
+        {"query": "Jamaica news", "mode": "news", **options}
+    ) == {"query": "Jamaica news", "mode": "news", "context": options}
