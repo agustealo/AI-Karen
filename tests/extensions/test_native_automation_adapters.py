@@ -53,8 +53,10 @@ async def test_native_task_provider_delegates_and_fails_closed():
                 "status": "ready",
                 "primaryAgent": "research",
                 "taskType": "research",
-                "requiresHumanReview": False,
-                "outputVerificationContract": {"type": "object"},
+                "acceptanceCriteria": "",
+                "verificationContract": {
+                    "version": "structured-output.v1", "schema": {"type": "object"},
+                },
             }
         ]
     )
@@ -123,14 +125,18 @@ async def test_native_workflow_provider_projects_bindings_and_receipts():
                 "id": "t-research",
                 "name": "Research",
                 "description": "Collect sources",
-                "requiresHumanReview": False,
-                "outputVerificationContract": {"required_fields": ["summary"]},
+                "acceptanceCriteria": "",
+                "verificationContract": {
+                    "version": "structured-output.v1",
+                    "schema": {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]},
+                },
             },
             {
                 "id": "t-review",
                 "name": "Sensitive Action",
                 "description": "Needs approval",
-                "requiresHumanReview": True,
+                "acceptanceCriteria": "Review the result before accepting it.",
+                "verificationContract": {},
             },
         ]
     )
@@ -210,6 +216,7 @@ async def test_native_workflow_provider_projects_bindings_and_receipts():
         "karen.task.t-review",
     ]
     assert descriptors[0].supported is True
+    assert descriptors[0].output_schema == task_service.list_tasks.return_value[0]["verificationContract"]["schema"]
     assert descriptors[1].requires_approval is True
     assert descriptors[1].supported is False
 
@@ -248,6 +255,67 @@ async def test_native_workflow_provider_projects_bindings_and_receipts():
     assert updated_wf.name == "Jamaica Briefing v2"
     with pytest.raises(AutomationUnsupportedOperationError):
         await provider.cancel_execution(connection=conn, run_id="run-1")
+
+
+def test_capability_discovery_uses_persisted_task_contract_and_scope():
+    from ai_karen_engine.persistence.repositories.automation_repository import _task_row
+    from ai_karen_engine.services.job_service import JobService
+
+    schema = {"type": "object", "properties": {"ready": {"type": "boolean"}}}
+    contract = {"version": "structured-output.v1", "schema": schema}
+    def row(task_id, criteria="", verification=None):
+        return _task_row({
+            "task_id": task_id, "name": task_id, "description": "Test task",
+            "acceptance_criteria": criteria, "verification_contract": verification or {},
+            "primary_agent": "researcher", "primary_agent_instructions": "",
+            "task_type": "research", "status": "Pending",
+            "created_at": None, "updated_at": None,
+            "created_by": "user-1", "tenant_id": "tenant-1",
+        })
+
+    tasks = [
+        row("plain", "  "),
+        row("structured", verification=contract),
+        row("review", "Human acceptance required", contract),
+        row("invalid", verification={"version": "unexpected", "schema": schema}),
+    ]
+    task_service = MagicMock()
+    task_service.list_tasks = AsyncMock(return_value=tasks)
+    provider = KarenNativeWorkflowProvider(job_service=MagicMock(), task_service=task_service)
+    native_tasks = KarenNativeTaskProvider(task_service)
+    gateway = AutomationGateway(native_workflows=provider, native_tasks=native_tasks)
+    app = FastAPI()
+    app.include_router(providers_router, prefix="/api")
+    app.dependency_overrides[get_automation_gateway] = lambda: gateway
+    user = _user()
+    app.dependency_overrides[get_current_user] = lambda: user
+    client = TestClient(app)
+    response = client.get("/api/automation/providers/capabilities")
+    assert response.status_code == 200
+    assert response.json()["provider_id"] == "karen-jobs"
+    descriptors = response.json()["capabilities"]
+    assert [(d["supported"], d["requires_approval"], d["output_schema"]) for d in descriptors] == [
+        (True, False, {}),
+        (True, False, schema),
+        (False, True, {}),
+        (False, False, {}),
+    ]
+    task_service.list_tasks.assert_awaited_once_with(user=user)
+    assert JobService._validate_unattended_step(tasks[1], 0) == contract
+    task_conn = gateway.connection_for(
+        tenant_id="tenant-1", provider_id="karen-tasks", kind=AutomationProviderKind.TASK_MANAGEMENT,
+    )
+    normalized = asyncio.run(native_tasks.list_tasks(connection=task_conn, user=user))
+    assert [(t.metadata["requires_human_review"], t.metadata["has_verification_contract"]) for t in normalized] == [
+        (False, False), (False, True), (True, True), (False, False),
+    ]
+    foreign = gateway.connection_for(
+        tenant_id="tenant-2", provider_id="karen-jobs", kind=AutomationProviderKind.WORKFLOW_AUTOMATION,
+    )
+    task_service.list_tasks.reset_mock()
+    with pytest.raises(PermissionError, match="Tenant mismatch"):
+        asyncio.run(provider.discover_capabilities(connection=foreign, user=user))
+    task_service.list_tasks.assert_not_awaited()
 
 
 def test_gateway_selection_rejects_unqualified_providers_and_routes_enforce_rbac():

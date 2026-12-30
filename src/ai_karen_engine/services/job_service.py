@@ -121,7 +121,8 @@ class JobService:
         assert_legacy_job_cutover_complete()
 
     @staticmethod
-    def _validate_unattended_step(task: Dict[str, Any], index: int) -> Dict[str, Any]:
+    def _validate_unattended_step(task: Mapping[str, Any], index: int) -> Dict[str, Any]:
+        """Shared saved-step admission for execution, authoring and discovery."""
         # Explicit human acceptance criteria have a standalone governed review
         # path. Jobs do not yet have a resumable, owner-bound review state.
         if str(task.get("acceptanceCriteria") or "").strip():

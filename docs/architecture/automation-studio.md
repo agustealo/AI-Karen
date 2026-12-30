@@ -64,8 +64,8 @@ Karen's native Task Management and Jobs services are transitioning to first-part
 | **KAS-UX-03** | Single spatial canvas and truthful ordered-sequence projection | Merged (`#1688`, `7a270689`; final head `ffa69090`); browser/pixel acceptance NOT_RUN |
 | **KAS-UX-03B** | JobsPage layout completion (dedicated browse/edit modes, unified toolbar, panels, responsive drawers) | `KAS-UX-03B1` merged (`#1690`, `954a0fb9`); `KAS-UX-03B2` merged (`#1699`, `85e08290`); `KAS-UX-03B3` merged (#1706, `8f1b427c`; explicit refresh convergence); local browser proof outstanding |
 | **KAS-EXT-02B** | Durable PostgreSQL provider selection & ownership resolution | Merged (#1702, `4cd128ed`; migrations 96 + 97; local acceptance not established by this audit) |
-| **KAS-02E** | Portable workflow template V2 (provider-neutral + typed bindings) | KAS-02E1 merged (#1707, `4ea8f2f6`); KAS-02E2 V2 binding portability source candidate |
-| **KAS-03** | Registry-backed capability discovery | Pending |
+| **KAS-02E** | Portable workflow template V2 (provider-neutral + typed bindings) | KAS-02E1 merged (#1707, `4ea8f2f6`); KAS-02E2 merged (#1708, `a26bb2b0`) |
+| **KAS-03** | Registry-backed capability discovery | KAS-03A discovery contract convergence source candidate; registry-backed palette pending |
 | **KAS-04** | Extension-contributed configuration inspectors | Pending |
 | **KAS-05** | Governed graph composition | Pending |
 | **KAS-06** | Specialized capability integrations (approval, channels, tools) | Pending |
@@ -135,3 +135,12 @@ Local acceptance (ordinary authenticated account, existing local stack):
 5. Run imported workflow once manually and compare actual accepted deliverable and binding receipts to the original journey; verify isolation and restart through existing authorities. Do not enable a schedule or delivery before manual proof.
 
 Next KAS-03: registry-backed capability discovery (actual eligible tools, extensions, agents, model/persona contracts), then KAS-04 inspector composition. Native end-to-end acceptance remains an independent local gate. PRODUCTION_HOLD=true.
+
+
+## KAS-03A · Native capability discovery contract convergence · source candidate
+
+Pinned main `a26bb2b0d18574010214d150882e2b473030154a` (#1708 squash; Main Quality, First-Boot and Automation Authority passed post-merge). The existing `/api/automation/providers/capabilities` uses the selected provider and authenticated owner-scoped Task service. Previously the adapter consumed invented `requiresHumanReview` and `outputVerificationContract` keys; actual repository rows carry `acceptanceCriteria` and `verificationContract`. The old mocked fixtures repeated the mismatch.
+
+Native discovery now invokes the existing JobService unattended-step validator: explicit standalone review is unsupported and marked approval-required; corrupt verification contracts are unsupported; valid structured-content schemas are projected without the version envelope, not a promise of successful output. Normalized task metadata uses canonical review criteria and validated nonempty contracts. The adapter does not grant execution or establish per-request RuntimePolicy eligibility. Ownership, admission, actual execution, review and verification remain with existing services. No new endpoints, stores, registries, execution paths or UI controls.
+
+Focused regression uses actual repository row mapping, canonical verification and admission checks, capability route and tenant mismatch denial. The existing Automation Authority gate now explicitly includes directly relevant native adapter tests and paths. Local cloud runner lacks pytest/SQLAlchemy; compile and exact-head gate receipts required. Local acceptance: ordinary authenticated user creates an unbound task, structured task and review-required task; inspect the existing discovery endpoint, verify truthful metadata, reject review-required job creation, verify another account cannot see those definitions. No deployment; PRODUCTION_HOLD=true. KAS-03B consumes this provider projection and existing runtime registries only as qualified by real node execution contracts.
