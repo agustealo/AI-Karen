@@ -18,8 +18,72 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  classifier-burn:
+  change-scope:
     if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ci:merge-gate'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      scope: ${{ steps.classify.outputs.scope }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: classify
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 -I - <<'PY'
+          import os
+          import re
+          import subprocess
+
+          def git(*args):
+              return subprocess.check_output(["git", *args])
+
+          def classify():
+              if os.environ["GITHUB_EVENT_NAME"] != "pull_request":
+                  return "full"
+              base = os.environ["BASE"]
+              parents = git("show", "-s", "--format=%P", "HEAD").decode().split()
+              if parents != [base, os.environ["HEAD_SHA"]]:
+                  return "full"
+              raw = git("diff", "--no-renames", "--raw", "-z", base, "HEAD")
+              entries = raw.split(b"\0")[:-1]
+              if not entries or len(entries) % 2:
+                  return "full"
+              for i in range(0, len(entries), 2):
+                  old, new, _, _, status = entries[i].split()
+                  path = entries[i + 1].decode()
+                  if (old, new, status) not in {
+                      (b":100644", b"100644", b"M"), (b":000000", b"100644", b"A")
+                  }:
+                      return "full"
+                  if path == ".gitignore":
+                      suffix = b"\n# Local engineering diagnostics\n/context/current-issues.md\n/context/screenshots/\n"
+                      if git("show", "HEAD:.gitignore") != git("show", base + ":.gitignore") + suffix:
+                          return "full"
+                  elif path not in {"AGENTS.md", "docs/handoff/CHATGPT_AGENT_HANDOFF.md"} and not re.fullmatch(
+                      r"context/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.md", path
+                  ):
+                      return "full"
+                  elif not git("show", "HEAD:" + path).decode().strip():
+                      raise ValueError("Empty context document")
+              git("diff", "--check", base, "HEAD")
+              return "context"
+
+          scope = classify()
+          print("Main quality scope", scope)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("scope=" + scope, file=output)
+          PY
+
+  classifier-burn:
+    needs: change-scope
+    if: needs.change-scope.outputs.scope == 'full'
     name: classifier-burn
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -40,6 +104,9 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements/ci/runtime-contract.txt
 
+      - name: Verify merge scope decisions
+        run: python tests/ci/test_kctx_gate.py
+
       - name: Compile classifier surfaces
         run: |
           python -m compileall -q \
@@ -56,7 +123,8 @@ jobs:
         run: pytest tests/core/intelligence/test_intelligence_runtime_classify_burn.py -q
 
   backend-quality:
-    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ci:merge-gate'))
+    needs: change-scope
+    if: needs.change-scope.outputs.scope == 'full'
     name: backend-quality
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -455,7 +523,8 @@ jobs:
           test -z "$refs" || { echo "$refs"; exit 1; }
 
   frontend-quality:
-    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ci:merge-gate'))
+    needs: change-scope
+    if: needs.change-scope.outputs.scope == 'full'
     name: frontend-quality
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -562,7 +631,8 @@ jobs:
         run: npm run build
 
   deployment-contract:
-    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ci:merge-gate'))
+    needs: change-scope
+    if: needs.change-scope.outputs.scope == 'full'
     name: deployment-contract
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -655,11 +725,14 @@ jobs:
     name: main-quality-gate
     runs-on: ubuntu-latest
     needs:
+      - change-scope
       - classifier-burn
       - backend-quality
       - frontend-quality
       - deployment-contract
     env:
+      SCOPE_RESULT: ${{ needs.change-scope.result }}
+      SCOPE: ${{ needs.change-scope.outputs.scope }}
       ACCEPTANCE_REQUESTED: ${{ github.event_name != 'pull_request' || (!github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'ci:merge-gate')) }}
       CLASSIFIER_RESULT: ${{ needs.classifier-burn.result }}
       BACKEND_RESULT: ${{ needs.backend-quality.result }}
@@ -674,6 +747,13 @@ jobs:
             echo "::error::Merge acceptance not requested; apply ci:merge-gate to a ready PR"
             exit 1
           fi
+          [[ "$SCOPE_RESULT" == "success" ]] || exit 1
+          if [[ "$SCOPE" == "context" ]]; then
+            [[ "$CLASSIFIER_RESULT:$BACKEND_RESULT:$FRONTEND_RESULT:$DEPLOYMENT_RESULT" == "skipped:skipped:skipped:skipped" ]] || exit 1
+            echo "Context checks passed. Runtime suites out of scope."
+            exit 0
+          fi
+          [[ "$SCOPE" == "full" ]] || exit 1
           for result in "$CLASSIFIER_RESULT" "$BACKEND_RESULT" "$FRONTEND_RESULT" "$DEPLOYMENT_RESULT"; do
             if [[ "$result" != "success" ]]; then
               echo "::error::Main Quality prerequisite is not successful: $result"
