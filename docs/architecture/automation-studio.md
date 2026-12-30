@@ -168,3 +168,9 @@ Reuse JobWorkflowCanvas and StudioGraphCanvas, no second canvas, registry, store
 - KAS-UX-04B: unify browse/editor header and expose selected saved workflow's current run/save/schedule/export actions using existing guarded handlers, with dirty/uncertain state and real execution evidence. KAS-03B: normalize native provider read/write/revision/condition/override contracts; KAS-03C: consume verified registry capability discovery. Then extension-contributed inspectors, executable graph and optional approval/delivery nodes. No duplicate engine or placeholder controls.
 
 Evidence on source candidate: 63 focused Vitest cases passed across Studio, canvas integration and template UI (3 new). Typecheck and scoped lint receipts in PR. Attempted real Chromium component probe on local Vite: launcher failed because Chromium binary was absent at /usr/lib/chromium/chromium. No visual screenshots or authenticated UI acceptance claimed. No hosted dependency or deployment. PRODUCTION_HOLD=true.
+
+## KAS-UX-04A-R1 · Shared conversation launcher clearance
+
+Base a73d4b47 (#1710). DashboardWorkspace places the launcher in a non-shrinking row below the scroll region for non-chat views. The row reserves the device bottom inset and trades a small amount of vertical space for clear controls. The optional runtime tagline moves to large widths. The existing chat controller stays mounted.
+
+Local proof pending. After verifying local migration history and schema for 96–98 and authenticated provider reads, run the shared conversation Playwright smoke at the existing local dashboard. In Studio scroll to Import template and Save job definition, verify hit targets and keyboard focus at 320/390/768/1024/1440px with sidebar expanded and collapsed. Check panel close and Escape focus return. Record screenshots and revision. Mobile drawer opening and first-screen content remain separate investigations. PRODUCTION_HOLD unchanged.
