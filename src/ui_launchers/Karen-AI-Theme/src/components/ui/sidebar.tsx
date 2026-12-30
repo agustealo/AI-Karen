@@ -88,6 +88,30 @@ const SidebarProvider = React.forwardRef<
       [setOpenProp, open]
     )
 
+    // Ensure mobile drawer never opens unintentionally on viewport resize.
+    React.useEffect(() => {
+      setOpenMobile(false)
+    }, [isMobile])
+
+    // Collapse desktop sidebar by default on tablet viewports (< 1024px) to avoid cramping embedded workspaces.
+    React.useEffect(() => {
+      if (typeof window === "undefined" || typeof window.matchMedia !== "function") return
+      const tabletMql = window.matchMedia("(min-width: 768px) and (max-width: 1023px)")
+      const collapseOnTablet = (matches: boolean) => {
+        if (matches) {
+          if (setOpenProp) {
+            setOpenProp(false)
+          } else {
+            _setOpen(false)
+          }
+        }
+      }
+      collapseOnTablet(tabletMql.matches)
+      const onChange = (event: MediaQueryListEvent) => collapseOnTablet(event.matches)
+      tabletMql.addEventListener("change", onChange)
+      return () => tabletMql.removeEventListener("change", onChange)
+    }, [setOpenProp])
+
     const toggleSidebar = React.useCallback(() => {
       return isMobile
         ? setOpenMobile((open) => !open)
