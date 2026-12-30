@@ -109,15 +109,15 @@ export function StudioWorkflowToolbar({
     <div
       role="region"
       aria-label="Unified workflow toolbar"
-      className="sticky top-0 z-10 rounded-xl border bg-card/95 shadow-sm backdrop-blur supports-[backdrop-filter]:bg-card/85"
+      className="sticky top-0 z-30 rounded-xl border bg-card shadow-sm"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 sm:px-4">
+      <div className="flex flex-col gap-2 px-3 py-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:px-4">
         {/* Left: Workflow name + Description toggle */}
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+        <div className="flex w-full min-w-0 flex-wrap items-center gap-2 sm:w-auto sm:flex-1">
           {isReadOnly ? (
             <span className="truncate text-sm font-semibold">{name}</span>
           ) : (
-            <div className="min-w-[180px] flex-1 sm:max-w-[280px]">
+            <div className="min-w-0 flex-1 sm:min-w-[180px] sm:max-w-[280px]">
               <Label htmlFor={nameInputId} className="sr-only">
                 Job name
               </Label>
