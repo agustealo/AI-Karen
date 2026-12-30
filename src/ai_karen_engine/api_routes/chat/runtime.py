@@ -1755,6 +1755,23 @@ async def stream_ag_ui_chat(
         raise HTTPException(
             status_code=422, detail="Invalid attachment references or model connection",
         ) from None
+    if requested_scope == "shared" and (
+        requested_provider is not None or requested_model is not None
+    ):
+        from ai_karen_engine.services.formatting.settings_manager import get_settings_manager
+
+        user_roles = set(user.get("roles") or [])
+        if (
+            not (user_roles & {"admin", "super_admin"})
+            and not bool(
+                get_settings_manager().get_setting(
+                    "llm_providers.allow_user_model_switching", True
+                )
+            )
+        ):
+            requested_provider = None
+            requested_model = None
+            model_selection = None
     # Reject ungoverned client-provided tools, shared state and context.
     if request.tools or request.state or request.context:
         raise HTTPException(

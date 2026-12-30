@@ -93,8 +93,7 @@
     "active_engine": "local",
     "fallback_order": [
       "local",
-      "ollama",
-      "builtin"
+      "ollama"
     ],
     "policies": {
       "allow_third_party": true,
@@ -110,14 +109,6 @@
         "fallback_eligible": true,
         "metadata": {
           "preferred_model": "qwen3:4b"
-        }
-      },
-      "builtin": {
-        "enabled": true,
-        "fallback_eligible": true,
-        "metadata": {
-          "preferred_model": "auto",
-          "preferred_provider": "builtin_transformers"
         }
       },
       "local": {
@@ -139,8 +130,7 @@
     },
     "enabled_engines": [
       "local",
-      "ollama",
-      "builtin"
+      "ollama"
     ]
   },
   "security": {
