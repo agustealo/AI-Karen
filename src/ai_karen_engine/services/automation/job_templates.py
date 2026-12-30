@@ -1,9 +1,9 @@
-"""Portable job template contract (``karen.job-template.v1``).
+"""Portable job template contract (kind ``karen.job-template``, versions 1 and 2).
 
 A job template is the redistributable representation of a saved Job: a
 closed-schema JSON document that carries the orchestration (step order,
 task references by task-library name, optional instruction overrides and
-boolean conditions) plus provenance, and nothing else. It borrows the
+boolean conditions and V2 typed input declarations) plus provenance, and nothing else. It borrows the
 portable-workflow model made familiar by n8n, with the hard boundary n8n
 documents for its own exports made explicit here: workspace-scoped
 identity, credentials and execution state never travel. Steps reference
@@ -35,9 +35,12 @@ from typing import Any, Dict, Final, List, Mapping, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator, model_validator
 
+from ai_karen_engine.services.automation.job_bindings import MAX_STEP_INPUTS, StepInput
+
 TEMPLATE_KIND: Final = "karen.job-template"
-TEMPLATE_API_VERSION: Final = 1
-SUPPORTED_TEMPLATE_API_VERSIONS: Final = (1,)
+TEMPLATE_V1_API_VERSION: Final = 1
+TEMPLATE_API_VERSION: Final = 2
+SUPPORTED_TEMPLATE_API_VERSIONS: Final = (TEMPLATE_V1_API_VERSION, TEMPLATE_API_VERSION)
 
 # Structural key fragments that must never appear in a template document.
 # Known schema fields are the only legal keys, so this guard is defense in
@@ -117,6 +120,11 @@ class JobTemplateStep(BaseModel):
         None, min_length=1, max_length=200, description="Alternate task library name when the condition is false",
     )
 
+    inputs: Optional[List[StepInput]] = Field(
+        None, max_length=MAX_STEP_INPUTS,
+        description="V2 typed input declarations; never resolved values or execution receipts",
+    )
+
     @model_validator(mode="after")
     def _condition_and_alternate_travel_together(self) -> "JobTemplateStep":
         if self.else_task is not None and self.when is None:
@@ -151,6 +159,16 @@ class JobTemplateDocument(BaseModel):
             raise ValueError(f"Document kind must be {TEMPLATE_KIND!r}")
         return value
 
+    @model_validator(mode="after")
+    def _version_matches_steps(self) -> "JobTemplateDocument":
+        if self.apiVersion not in SUPPORTED_TEMPLATE_API_VERSIONS:
+            raise ValueError("Unsupported job template version")
+        if self.apiVersion == TEMPLATE_V1_API_VERSION and any(
+            "inputs" in step.model_fields_set for step in self.steps
+        ):
+            raise ValueError("Template V1 cannot declare input bindings; use V2")
+        return self
+
 
 def parse_job_template_document(document: Any) -> JobTemplateDocument:
     """Validate an untrusted template document into the typed contract.
@@ -162,7 +180,7 @@ def parse_job_template_document(document: Any) -> JobTemplateDocument:
     if not isinstance(document, dict):
         raise JobTemplateInvalid("A job template must be a JSON object")
     declared_version = document.get("apiVersion")
-    if declared_version not in SUPPORTED_TEMPLATE_API_VERSIONS:
+    if type(declared_version) is not int or declared_version not in SUPPORTED_TEMPLATE_API_VERSIONS:
         raise JobTemplateUnsupportedVersion(
             f"Unsupported job template apiVersion: {declared_version!r}"
         )
@@ -178,20 +196,25 @@ def job_record_step_to_template_step(
 ) -> JobTemplateStep:
     """Translate one stored job step into its portable representation.
 
-    The stored step is untrusted history; only the four governed fields
-    are read, and every reference becomes a library name.
+    The stored step is untrusted history; only governed fields are read.
+    Task references become library names and bindings use the canonical
+    declaration schema, not raw values or receipts.
     """
     condition = raw_step.get("when")
     instructions = str(raw_step.get("instructions") or "").strip()
+    raw_inputs = raw_step.get("inputs")
     try:
+        if raw_inputs is not None and not isinstance(raw_inputs, list):
+            raise ValueError("Stored input bindings must be a list")
         return JobTemplateStep(
             task=primary_name,
             instructions=instructions or None,
             when=JobTemplateCondition.model_validate(condition) if condition is not None else None,
             else_task=alternate_name if condition is not None else None,
+            **({"inputs": raw_inputs} if raw_inputs else {}),
         )
     except ValueError as exc:
-        raise JobTemplateInvalid(f"Stored job step is not template-portable: {exc}") from exc
+        raise JobTemplateInvalid("Stored job step has an invalid portable declaration") from exc
 
 
 def build_job_template_document(
@@ -202,7 +225,7 @@ def build_job_template_document(
     try:
         document = JobTemplateDocument(
             kind=TEMPLATE_KIND,
-            apiVersion=TEMPLATE_API_VERSION,
+            apiVersion=TEMPLATE_API_VERSION if any(step.inputs for step in steps) else TEMPLATE_V1_API_VERSION,
             name=name,
             description=description,
             trigger=trigger,
@@ -263,6 +286,8 @@ def render_template_to_job_request(
                 "equals": step.when.equals,
             }
             task["else_task_id"] = _resolve(step.else_task, index, "alternate")
+        if step.inputs:
+            task["inputs"] = [binding.model_dump(exclude_none=True) for binding in step.inputs]
         tasks.append(task)
 
     override_name = str(name or "").strip()
@@ -281,6 +306,7 @@ def render_template_to_job_request(
 __all__ = [
     "TEMPLATE_KIND",
     "TEMPLATE_API_VERSION",
+    "TEMPLATE_V1_API_VERSION",
     "SUPPORTED_TEMPLATE_API_VERSIONS",
     "JobTemplateError",
     "JobTemplateInvalid",

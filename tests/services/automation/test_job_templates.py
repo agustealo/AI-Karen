@@ -19,6 +19,7 @@ from ai_karen_engine.services import job_service
 from ai_karen_engine.services.automation import job_templates
 from ai_karen_engine.services.automation.job_templates import (
     TEMPLATE_API_VERSION,
+    TEMPLATE_V1_API_VERSION,
     TEMPLATE_KIND,
     JobTemplateExportUnavailable,
     JobTemplateInvalid,
@@ -116,7 +117,7 @@ def _stored_job():
 def _template_document():
     return {
         "kind": TEMPLATE_KIND,
-        "apiVersion": TEMPLATE_API_VERSION,
+        "apiVersion": TEMPLATE_V1_API_VERSION,
         "name": "Morning briefing",
         "description": "Daily Jamaica briefing",
         "trigger": "Manual Run",
@@ -146,7 +147,7 @@ async def test_export_builds_allowlisted_portable_document(workspace):
     document = await service.export_job_template("job-a", user_context=user)
 
     assert document["kind"] == TEMPLATE_KIND
-    assert document["apiVersion"] == TEMPLATE_API_VERSION
+    assert document["apiVersion"] == TEMPLATE_V1_API_VERSION
     assert document["name"] == "Morning briefing"
     assert document["description"] == "Daily Jamaica briefing"
     assert document["trigger"] == "Manual Run"
@@ -174,18 +175,105 @@ async def test_export_builds_allowlisted_portable_document(workspace):
     }
 
 
+_BINDINGS = [
+    {"name": "evidence", "type": "string", "source": {"step": 0, "field": "answer"}, "required": True},
+    {"name": "citations", "type": "array", "source": {"step": 0, "field": "citations"}, "required": False},
+    {"name": "ready", "type": "boolean", "source": {"step": 0, "field": "structured", "path": "ready"}, "required": True},
+]
+
+
 @pytest.mark.asyncio
-async def test_export_fails_closed_when_a_step_has_data_bindings(workspace):
+async def test_v2_bound_export_import_round_trip_remaps_owned_tasks(workspace, monkeypatch):
     service, repo, user = workspace
+    monkeypatch.setattr(job_service, "task_structured_output_qualified", lambda: True)
     job = _stored_job()
-    job["tasks"][1]["inputs"] = [{
-        "name": "evidence", "type": "string",
-        "source": {"step": 0, "field": "answer"}, "required": True,
-    }]
+    job["tasks"][1]["inputs"] = _BINDINGS
+    job["last_results"][0]["input_bindings"] = [{"name": "evidence", "sha256": "private-run-hash"}]
     repo.jobs["job-bound"] = job
 
-    with pytest.raises(JobTemplateExportUnavailable, match="template v1"):
-        await service.export_job_template("job-bound", user_context=user)
+    document = await service.export_job_template("job-bound", user_context=user)
+    assert document["apiVersion"] == TEMPLATE_API_VERSION
+    assert document["steps"][1]["inputs"] == _BINDINGS
+    assert document["steps"][1]["when"] == job["tasks"][1]["when"]
+    serialized = json.dumps(document)
+    for private in ("private-run-hash", "task-research", "task-write", "task-hold", "tenant-sensitive", "last_results"):
+        assert private not in serialized
+
+    destination_map = {}
+    for reference, task_id in _FULL_TASK_MAP.items():
+        destination_id = f"local-{task_id}"
+        repo.task_definitions[destination_id] = {**repo.task_definitions[task_id], "id": destination_id}
+        destination_map[reference] = destination_id
+    result = await service.import_job_template(document, task_map=destination_map, user_context=user)
+    assert result["status"] == "Pending"
+    assert repo.created_job["trigger"] == "Manual Run"
+    first, second = repo.created_job["tasks"]
+    assert first["task_id"] == "local-task-research"
+    assert second["task_id"] == "local-task-write"
+    assert second["else_task_id"] == "local-task-hold"
+    assert second["inputs"] == _BINDINGS
+    assert second["when"] == job["tasks"][1]["when"]
+    assert result["last_results"] == []
+
+
+@pytest.mark.asyncio
+async def test_v2_import_revalidates_mapped_task_output_schema(workspace, monkeypatch):
+    service, repo, user = workspace
+    monkeypatch.setattr(job_service, "task_structured_output_qualified", lambda: True)
+    doc = _template_document()
+    doc["apiVersion"] = TEMPLATE_API_VERSION
+    # Keep the condition gate satisfied while making the binding incompatible.
+    doc["steps"][1]["inputs"] = [
+        {"name": "missing", "type": "string", "source": {"step": 0, "field": "structured", "path": "missing"}},
+    ]
+    with pytest.raises(ValueError, match="not declared by the source contract"):
+        await service.import_job_template(doc, task_map=_FULL_TASK_MAP, user_context=user)
+    assert repo.created_job is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_step", [1, 2, 99])
+async def test_v2_import_rejects_self_or_forward_bindings_before_create(workspace, monkeypatch, source_step):
+    service, repo, user = workspace
+    monkeypatch.setattr(job_service, "task_structured_output_qualified", lambda: True)
+    doc = _template_document()
+    doc["apiVersion"] = TEMPLATE_API_VERSION
+    doc["steps"][1]["inputs"] = [
+        {"name": "evidence", "type": "string", "source": {"step": source_step, "field": "answer"}},
+    ]
+    with pytest.raises(ValueError, match="earlier step"):
+        await service.import_job_template(doc, task_map=_FULL_TASK_MAP, user_context=user)
+    assert repo.created_job is None
+
+
+@pytest.mark.asyncio
+async def test_v2_import_rejects_conditional_source_before_create(workspace, monkeypatch):
+    service, repo, user = workspace
+    monkeypatch.setattr(job_service, "task_structured_output_qualified", lambda: True)
+    doc = _template_document()
+    doc["apiVersion"] = TEMPLATE_API_VERSION
+    doc["steps"].append({
+        "task": "Write the briefing",
+        "inputs": [{"name": "evidence", "type": "string", "source": {"step": 1, "field": "answer"}}],
+    })
+    with pytest.raises(ValueError, match="cannot bind from a conditional step"):
+        await service.import_job_template(doc, task_map=_FULL_TASK_MAP, user_context=user)
+    assert repo.created_job is None
+
+
+@pytest.mark.asyncio
+async def test_v2_import_cannot_bypass_ownership_or_review_gate(workspace, monkeypatch):
+    service, repo, user = workspace
+    monkeypatch.setattr(job_service, "task_structured_output_qualified", lambda: True)
+    doc = _template_document()
+    doc["apiVersion"] = TEMPLATE_API_VERSION
+    doc["steps"][1]["inputs"] = _BINDINGS
+    with pytest.raises(ValueError, match="task is not found or unavailable"):
+        await service.import_job_template(doc, task_map={**_FULL_TASK_MAP, "Research Jamaica news": "foreign-task"}, user_context=user)
+    repo.task_definitions["task-research"]["acceptanceCriteria"] = "Human review required"
+    with pytest.raises(job_service.JobReviewRequired):
+        await service.import_job_template(doc, task_map=_FULL_TASK_MAP, user_context=user)
+    assert repo.created_job is None
 
 
 @pytest.mark.asyncio

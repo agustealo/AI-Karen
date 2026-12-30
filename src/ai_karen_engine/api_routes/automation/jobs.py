@@ -46,7 +46,7 @@ class JobExecutionRequest(BaseModel):
 
 class JobTemplateImportRequest(BaseModel):
     template: Dict[str, Any] = Field(
-        ..., description="Portable job template document (karen.job-template.v1)",
+        ..., description="Portable job template document (karen.job-template, apiVersion 1 or 2)",
     )
     task_map: Dict[str, str] = Field(
         ..., min_length=1,

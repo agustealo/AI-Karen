@@ -8,11 +8,11 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import type { LibraryTask } from "@/components/automation/JobWorkflowCanvas";
+import { inputProblemsForStep, MAX_STEP_INPUTS, type JobStepInput, type LibraryTask, type WorkflowTask } from "@/components/automation/JobWorkflowCanvas";
 
 /**
  * @file JobTemplateImportDialog.tsx
- * @description Paste or load a portable job template (karen.job-template.v1),
+ * @description Paste or load a portable job template (apiVersion 1 or 2),
  * map its task-name references to saved tasks in this workspace, and create a
  * new manual job through /api/automation/jobs/import-template. The backend
  * remains the authority for validation and eligibility; this dialog only
@@ -24,6 +24,7 @@ type TemplateStep = {
   instructions?: string | null;
   when?: { source_step: number; field: string; equals: boolean } | null;
   else_task?: string | null;
+  inputs?: JobStepInput[];
 };
 
 type InspectedTemplate = {
@@ -31,6 +32,7 @@ type InspectedTemplate = {
   name: string;
   description: string;
   trigger: string;
+  version: 1 | 2;
   steps: TemplateStep[];
   references: string[];
 };
@@ -43,6 +45,10 @@ type Props = {
   onClose: () => void;
   onImported: (job: ImportedJob) => void;
 };
+
+export function isSupportedTemplateVersion(value: unknown): value is 1 | 2 {
+  return value === 1 || value === 2;
+}
 
 // Presentation-level inspection only. The server revalidates the closed
 // schema, version and eligibility before creating anything.
@@ -58,7 +64,8 @@ function inspectTemplate(raw: string): { template?: InspectedTemplate; error?: s
   }
   const document = parsed as Record<string, unknown>;
   if (document.kind !== "karen.job-template") return { error: "This document is not a Karen job template." };
-  if (document.apiVersion !== 1) return { error: `Unsupported template version: ${String(document.apiVersion)}` };
+  if (!isSupportedTemplateVersion(document.apiVersion)) return { error: `Unsupported template version: ${String(document.apiVersion)}` };
+  const version = document.apiVersion;
   const name = typeof document.name === "string" ? document.name : "";
   const description = typeof document.description === "string" ? document.description : "";
   const trigger = typeof document.trigger === "string" ? document.trigger : "Manual Run";
@@ -98,14 +105,43 @@ function inspectTemplate(raw: string): { template?: InspectedTemplate; error?: s
     if ((when && !elseTask) || (!when && elseTask)) {
       return { error: "A condition and its alternate task must be provided together." };
     }
+    if (version === 1 && Object.prototype.hasOwnProperty.call(step, "inputs")) {
+      return { error: "Template V1 cannot declare input bindings. Use a V2 template." };
+    }
+    const inputs: JobStepInput[] = [];
+    if (step.inputs !== undefined && step.inputs !== null) {
+      if (!Array.isArray(step.inputs) || step.inputs.length > MAX_STEP_INPUTS) {
+        return { error: "Template input bindings must be a bounded list." };
+      }
+      for (const entry of step.inputs) {
+        // Validate only what the preview needs; the original document is sent
+        // to the server's closed StepInput contract without reconstruction.
+        if (!entry || typeof entry !== "object" || Array.isArray(entry) ||
+            typeof entry.name !== "string" || typeof entry.type !== "string" ||
+            !entry.source || typeof entry.source !== "object" || Array.isArray(entry.source) ||
+            !Number.isInteger(entry.source.step) || entry.source.step < 0 ||
+            typeof entry.source.field !== "string" ||
+            (entry.source.path != null && typeof entry.source.path !== "string") ||
+            (entry.required !== undefined && typeof entry.required !== "boolean")) {
+          return { error: "Every input binding must declare a name, type and source step/field." };
+        }
+        inputs.push({
+          name: entry.name,
+          type: entry.type,
+          source: { step: entry.source.step, field: entry.source.field,
+            ...(entry.source.path != null ? { path: entry.source.path } : {}) },
+          required: entry.required ?? true,
+        });
+      }
+    }
     steps.push({
       task: step.task, instructions: typeof step.instructions === "string" ? step.instructions : null,
-      when, else_task: elseTask,
+      when, else_task: elseTask, inputs,
     });
     saw(step.task);
     if (elseTask) saw(elseTask);
   }
-  return { template: { document, name, description, trigger, steps, references } };
+  return { template: { document, name, description, trigger, version, steps, references } };
 }
 
 export function JobTemplateImportDialog({ scope, tasks, onClose, onImported }: Props) {
@@ -191,8 +227,21 @@ export function JobTemplateImportDialog({ scope, tasks, onClose, onImported }: P
     return !id || !selectableIds.has(id);
   }) : [];
 
+  // Reuse the editor's existing advisory binding checks against the actual
+  // mapped local task contracts. Backend create remains the final authority.
+  const mappedSteps: WorkflowTask[] = inspected && missing.length === 0
+    ? inspected.steps.map(step => ({
+        id: taskMap.get(step.task)!, name: step.task,
+        when: step.when, inputs: step.inputs,
+      }))
+    : [];
+  const libraryById = new Map(tasks.map(task => [task.id, task]));
+  const bindingProblems = mappedSteps.flatMap((step, index) =>
+    inputProblemsForStep(step, index, mappedSteps, libraryById)
+      .map(problem => `Step ${index + 1}: ${problem}`));
+
   const create = async () => {
-    if (!inspected || pending.current || missing.length || inspectedRevision.current !== rawRevision.current ||
+    if (!inspected || pending.current || missing.length || bindingProblems.length || inspectedRevision.current !== rawRevision.current ||
         !mounted.current || !isCurrentApiPrincipalScope(scope)) return;
     pending.current = true;
     setBusy(true);
@@ -263,13 +312,22 @@ export function JobTemplateImportDialog({ scope, tasks, onClose, onImported }: P
               <div className="space-y-2 rounded-lg border p-3">
                 <p className="text-sm font-medium">{inspected.name}</p>
                 <p className="text-xs text-muted-foreground">{inspected.description}</p>
-                <p className="text-xs text-muted-foreground">Trigger: {inspected.trigger} · {inspected.steps.length} steps</p>
+                <p className="text-xs text-muted-foreground">Template V{inspected.version} · {inspected.steps.length} steps · imports as manual</p>
                 <ul className="space-y-1 text-xs">
                   {inspected.steps.map((step, index) => (
                     <li key={index}>
                       Step {index + 1}: {step.task}
                       {step.instructions?.trim() ? " · instructions override" : ""}
                       {step.when ? ` · if step ${step.when.source_step + 1} returns ${step.when.field} = ${String(step.when.equals)}, otherwise ${step.else_task}` : ""}
+                      {!!step.inputs?.length && (
+                        <ul className="mt-1 space-y-1 pl-4 text-muted-foreground">
+                          {step.inputs.map((input, inputIndex) => (
+                            <li key={inputIndex}>
+                              {input.name} ({input.type}, {input.required === false ? "optional" : "required"}) · from step {input.source.step + 1}: {input.source.field}{input.source.path ? `.${input.source.path}` : ""}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
                     </li>
                   ))}
                 </ul>
@@ -295,6 +353,11 @@ export function JobTemplateImportDialog({ scope, tasks, onClose, onImported }: P
                 ))}
                 {missing.length > 0 && (
                   <p role="alert" className="text-sm text-destructive">Map every template task before creating: {missing.join(", ")}</p>
+                )}
+                {!!bindingProblems.length && (
+                  <ul role="alert" className="space-y-1 text-sm text-destructive">
+                    {bindingProblems.map((problem, index) => <li key={index}>{problem}</li>)}
+                  </ul>
                 )}
               </div>
 
@@ -323,7 +386,7 @@ export function JobTemplateImportDialog({ scope, tasks, onClose, onImported }: P
           <div className="flex justify-end gap-2">
             <Button type="button" variant="outline" onClick={onClose} disabled={busy}>Cancel</Button>
             <Button type="button" onClick={() => void create()}
-              disabled={!inspected || busy || missing.length > 0}>
+              disabled={!inspected || busy || missing.length > 0 || bindingProblems.length > 0}>
               {busy ? "Creating…" : "Create job from template"}
             </Button>
           </div>

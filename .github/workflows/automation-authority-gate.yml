@@ -29,6 +29,7 @@ on:
       - "tests/services/test_governed_tool_cache_contract.py"
       - "tests/api/test_task_definition_routes.py"
       - "tests/api/test_job_execution_routes.py"
+      - "tests/api/test_job_template_routes.py"
       - "requirements/ci/quality.txt"
       - ".github/workflows/automation-authority-gate.yml"
   push:
@@ -59,6 +60,7 @@ on:
       - "tests/services/test_governed_tool_cache_contract.py"
       - "tests/api/test_task_definition_routes.py"
       - "tests/api/test_job_execution_routes.py"
+      - "tests/api/test_job_template_routes.py"
       - "requirements/ci/quality.txt"
       - ".github/workflows/automation-authority-gate.yml"
   workflow_dispatch:
@@ -121,3 +123,6 @@ jobs:
 
       - name: Prove legacy job cutover migration
         run: pytest tests/services/automation/test_legacy_job_migration.py -q
+
+      - name: Prove portable template contracts and canonical job creation
+        run: pytest tests/services/automation/test_job_template_binding_contract.py tests/services/automation/test_job_templates.py tests/services/automation/test_job_bindings.py tests/api/test_job_template_routes.py -q
