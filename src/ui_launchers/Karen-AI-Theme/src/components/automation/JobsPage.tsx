@@ -68,7 +68,11 @@ interface Job {
 }
 
 interface JobTask {
+  step_kind?: "task" | "capability";
   task_id?: string | null;
+  capability_id?: string | null;
+  provider_id?: string | null;
+  config?: Record<string, unknown> | null;
   name?: string | null;
   primaryAgent?: string | null;
   instructions?: string | null;
@@ -76,6 +80,32 @@ interface JobTask {
   when?: JobCondition | null;
   else_task_id?: string | null;
   inputs?: JobStepInput[] | null;
+}
+
+function isStepReferenceMissing(task: JobTask): boolean {
+  return task.step_kind === "capability" ? !task.capability_id : !task.task_id;
+}
+
+function hasCapabilitySteps(job: Job): boolean {
+  return Boolean(job.tasks?.some(task => task.step_kind === "capability"));
+}
+
+function serializeWorkflowStep(task: WorkflowTask) {
+  if (task.step_kind === "capability") {
+    return {
+      step_kind: "capability" as const,
+      provider_id: task.provider_id || "karen-jobs",
+      capability_id: task.capability_id || task.id,
+      config: task.config ?? {},
+      ...(task.inputs && task.inputs.length ? { inputs: task.inputs } : {}),
+    };
+  }
+  return {
+    task_id: task.id,
+    instructions: task.instructions,
+    ...(task.inputs && task.inputs.length ? { inputs: task.inputs } : {}),
+    ...(task.when ? { when: task.when, else_task_id: task.else_task_id } : {}),
+  };
 }
 
 function sameJobDefinition(left: Job, right: Job): boolean {
@@ -86,15 +116,28 @@ function sameJobDefinition(left: Job, right: Job): boolean {
 }
 
 function jobTasksToWorkflow(job: Job): WorkflowTask[] {
-  return (job.tasks || []).map((task, index) => ({
-    id: task.task_id || `unavailable-${index}`,
-    name: task.name || "Unavailable task",
-    instructions: task.instructions || "",
-    primaryAgent: task.primaryAgent || undefined,
-    when: task.when,
-    else_task_id: task.else_task_id,
-    inputs: task.inputs && task.inputs.length ? task.inputs : undefined,
-  }));
+  return (job.tasks || []).map((task, index) => {
+    if (task.step_kind === "capability") {
+      return {
+        id: task.capability_id || `unavailable-capability-${index}`,
+        step_kind: "capability",
+        capability_id: task.capability_id,
+        provider_id: task.provider_id || "karen-jobs",
+        config: task.config ? { ...task.config } : {},
+        name: task.name || task.capability_id || "Unavailable capability",
+        inputs: task.inputs && task.inputs.length ? task.inputs : undefined,
+      };
+    }
+    return {
+      id: task.task_id || `unavailable-${index}`,
+      name: task.name || "Unavailable task",
+      instructions: task.instructions || "",
+      primaryAgent: task.primaryAgent || undefined,
+      when: task.when,
+      else_task_id: task.else_task_id,
+      inputs: task.inputs && task.inputs.length ? task.inputs : undefined,
+    };
+  });
 }
 
 type Task = LibraryTask;
@@ -385,7 +428,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
     if (!scope || !isWorkspaceCurrent() || editorRequest.current || deleting.current) return;
     const job = jobs.find(item => item.id === id);
     if (!user?.tenant_id || !user.user_id || !job || ["Running", "Abandoned"].includes(job.status ?? "") ||
-        job.tasks?.some(task => task.review_required || !task.task_id)) return;
+        job.tasks?.some(task => task.review_required || isStepReferenceMissing(task))) return;
     const actionPrincipal = principal;
     const current = () => isWorkspaceCurrent() && principalRef.current === actionPrincipal && isCurrentApiPrincipalScope(scope);
     const key = runKey(id);
@@ -404,19 +447,21 @@ function PrincipalJobsPage({ auth, principalScope }: {
       await fetchJobs(scope);
     } catch (error: unknown) {
       if (!current()) return;
-      const response = error as { status?: number; details?: { detail?: { code?: string } } } | null;
+      const response = error as { status?: number; details?: { detail?: { code?: string; message?: string } } } | null;
       const consumed = response?.status === 409 &&
         response.details?.detail?.code === "execution_request_consumed";
       const acceptanceCode = response?.status === 409 ? response.details?.detail?.code : undefined;
       const acceptanceMessage = acceptanceCode === "job_reference_recovery_required"
         ? "Sequence not started: its saved task references must be recovered."
-        : acceptanceCode === "job_review_required"
-        ? "Sequence stopped: a saved task requires human review. Run that task in Task Management. Earlier steps may already have executed."
-        : acceptanceCode === "job_verification_failed"
-          ? "Sequence stopped: required machine verification failed. Later steps were not executed."
-          : acceptanceCode === "job_verification_contract_invalid"
-            ? "Sequence stopped: a saved task's verification contract is invalid. Correct its definition before running again."
-            : undefined;
+        : acceptanceCode === "workflow_capability_unavailable"
+          ? `Sequence stopped: ${response?.details?.detail?.message || "A required workflow capability is unavailable."}`
+          : acceptanceCode === "job_review_required"
+            ? "Sequence stopped: a saved task requires human review. Run that task in Task Management. Earlier steps may already have executed."
+            : acceptanceCode === "job_verification_failed"
+              ? "Sequence stopped: required machine verification failed. Later steps were not executed."
+              : acceptanceCode === "job_verification_contract_invalid"
+                ? "Sequence stopped: a saved task's verification contract is invalid. Correct its definition before running again."
+                : undefined;
       setRunNotice({ scope, jobId: id,
         retryKey: consumed || acceptanceMessage ? undefined : idempotencyKey,
         message: consumed
@@ -532,12 +577,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
       await apiClient.post('/api/automation/jobs/', {
         name: jobName,
         description: jobDescription,
-        tasks: visibleJobTasks.map(t => ({
-          task_id: t.id,
-          instructions: t.instructions,
-          ...(t.when ? { when: t.when, else_task_id: t.else_task_id } : {}),
-          ...(t.inputs && t.inputs.length ? { inputs: t.inputs } : {}),
-        })),
+        tasks: visibleJobTasks.map(serializeWorkflowStep),
         trigger: "Manual Run"
       }, {}, scope);
       if (!isWorkspaceCurrent() || principalRef.current !== actionPrincipal) return;
@@ -550,7 +590,12 @@ function PrincipalJobsPage({ auth, principalScope }: {
       fetchJobs();
     } catch (err: unknown) {
       if (!isWorkspaceCurrent() || principalRef.current !== actionPrincipal) return;
-      const response = err as { status?: number; details?: { detail?: { code?: string } } } | null;
+      const response = err as { status?: number; details?: { detail?: { code?: string; message?: string } } } | null;
+      if (response?.status === 409 && response.details?.detail?.code === "workflow_capability_unavailable") {
+        setErrorMsg(response.details.detail.message || "A selected workflow capability is unavailable. Refresh capabilities and try again.");
+        await fetchTasks();
+        return;
+      }
       if (response?.status === 409 && response.details?.detail?.code === "job_review_required") {
         setErrorMsg("A selected task now requires human review. Refresh the task list and run it in Task Management instead.");
         await fetchTasks();
@@ -606,7 +651,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
   }
 
   function openSavedSchedule(job: Job) {
-    if (savedActionBlocked(job.id) || !verifiedJobs || !scope || !isWorkspaceCurrent()) return;
+    if (savedActionBlocked(job.id) || hasCapabilitySteps(job) || !verifiedJobs || !scope || !isWorkspaceCurrent()) return;
     setScheduleTarget({ job, scope });
   }
 
@@ -697,12 +742,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
             description: editDescription.trim(),
             trigger: studioJob.trigger || "Manual Run",
             expected_revision: studioJob.revision,
-            tasks: editTasks.map((task) => ({
-              task_id: task.id,
-              instructions: task.instructions,
-              ...(task.inputs?.length ? { inputs: task.inputs } : {}),
-              ...(task.when ? { when: task.when, else_task_id: task.else_task_id } : {}),
-            })),
+            tasks: editTasks.map(serializeWorkflowStep),
           }, {}, scope)
         : await apiClient.get<Job>(endpoint, scope);
       if (!current()) return;
@@ -881,20 +921,22 @@ function PrincipalJobsPage({ auth, principalScope }: {
                 !pendingRuns.has(runKey(studioJob.id)) &&
                 studioJob.status !== "Running" &&
                 studioJob.status !== "Abandoned" &&
-                !studioJob.tasks?.some(task => task.review_required || !task.task_id)
+                !studioJob.tasks?.some(task => task.review_required || isStepReferenceMissing(task))
               }
               canSchedule={
                 !editorBusy &&
                 !editConflict &&
                 Boolean(verifiedJobs && scope && user?.tenant_id && user.user_id) &&
-                !studioJob.tasks?.some(task => task.review_required || !task.task_id)
+                !hasCapabilitySteps(studioJob) &&
+                !studioJob.tasks?.some(task => task.review_required || isStepReferenceMissing(task))
               }
               canExport={
                 !editorBusy &&
                 !editConflict &&
                 pendingExports.size === 0 &&
                 !exportPreview &&
-                !studioJob.tasks?.some(task => !task.task_id)
+                !hasCapabilitySteps(studioJob) &&
+                !studioJob.tasks?.some(task => isStepReferenceMissing(task))
               }
               canImport={Boolean(verifiedTasks)}
               canDelete={
@@ -1028,10 +1070,10 @@ function PrincipalJobsPage({ auth, principalScope }: {
                     </div>
                     <div className="flex flex-wrap items-center gap-1">
                         <Button variant="ghost" size="icon" aria-label={`Schedule job ${job.name}`}
-                          disabled={savedActionBlocked(job.id) || job.tasks?.some(task => task.review_required || !task.task_id) || !user?.tenant_id || !user.user_id}
+                          disabled={savedActionBlocked(job.id) || hasCapabilitySteps(job) || job.tasks?.some(task => task.review_required || isStepReferenceMissing(task)) || !user?.tenant_id || !user.user_id}
                           onClick={() => openSavedSchedule(job)}><CalendarClock className="h-4 w-4" /></Button>
                         <Button variant="ghost" size="icon" aria-label={`Export template ${job.name}`}
-                          disabled={savedActionBlocked(job.id) || pendingExports.size > 0 || !!exportPreview || job.tasks?.some(task => !task.task_id)}
+                          disabled={savedActionBlocked(job.id) || pendingExports.size > 0 || !!exportPreview || hasCapabilitySteps(job) || job.tasks?.some(task => isStepReferenceMissing(task))}
                           onClick={() => void handleExportTemplate(job)}>
                           <Download className="h-4 w-4" />
                         </Button>
@@ -1040,7 +1082,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
                         <Button variant="ghost" size="icon" aria-label={`View workflow ${job.name}`}
                           onClick={() => setPreviewId(job.id)}><Network className="h-4 w-4" /></Button>
                         <Button variant="ghost" size="icon" aria-label={`Run job ${job.name}`}
-                          disabled={savedActionBlocked(job.id) || editorBusy || pendingRuns.has(runKey(job.id)) || job.status === "Running" || job.status === "Abandoned" || job.tasks?.some(task => task.review_required || !task.task_id)}
+                          disabled={savedActionBlocked(job.id) || editorBusy || pendingRuns.has(runKey(job.id)) || job.status === "Running" || job.status === "Abandoned" || job.tasks?.some(task => task.review_required || isStepReferenceMissing(task))}
                           onClick={() => handleExecuteJob(job.id)}>
                           <Play className="h-4 w-4 text-muted-foreground hover:text-green-500" />
                         </Button>
@@ -1053,7 +1095,8 @@ function PrincipalJobsPage({ auth, principalScope }: {
                   </div>
                 </CardHeader>
                 <CardContent>
-                  {job.tasks?.some(task => !task.task_id) && <p role="status" className="text-xs mb-2">This legacy sequence needs its saved task references recovered by an administrator before it can run.</p>}
+                  {job.tasks?.some(task => isStepReferenceMissing(task)) && <p role="status" className="text-xs mb-2">This legacy sequence needs its saved task references recovered by an administrator before it can run.</p>}
+                  {hasCapabilitySteps(job) && <p role="status" className="text-xs mb-2 text-muted-foreground">Manual run only: capability steps are not yet enabled for scheduled execution or template export.</p>}
                   {job.tasks?.some(task => task.review_required) && <p role="status" className="text-xs mb-2">Human review required. Run review-required tasks in Task Management; this sequence cannot run unattended.</p>}
                   {job.last_acceptance_failure === "JobVerificationFailed" && <p role="status" className="text-xs mb-2">Last run stopped at a failed machine output check; later steps were not executed.</p>}
                   {job.last_acceptance_failure === "JobVerificationContractInvalid" && <p role="status" className="text-xs mb-2">Last run stopped because a saved task has an invalid verification contract.</p>}
@@ -1107,14 +1150,14 @@ function PrincipalJobsPage({ auth, principalScope }: {
                   <Label className="text-xs font-semibold">Task & Agent Chain</Label>
                   <div className="relative flex flex-wrap items-start gap-x-2 gap-y-4 mt-3 text-sm">
                     {job.tasks && job.tasks.map((task: JobTask, i: number) => (
-                      <React.Fragment key={`${task.task_id || task.name || "task"}-${i}`}>
+                      <React.Fragment key={`${task.capability_id || task.task_id || task.name || "task"}-${i}`}>
                         <div className="flex flex-col items-center text-center gap-1.5">
                           <Badge variant="secondary" className="px-3 py-1 text-xs">
-                            {task.name || task.task_id || "Unavailable task"}
+                            {task.name || task.capability_id || task.task_id || "Unavailable task"}
                           </Badge>
                           <div className="flex items-center gap-1 text-xs text-muted-foreground">
                               <Bot className="h-3 w-3" />
-                              <span>{task.primaryAgent || "Unavailable agent"}</span>
+                              <span>{task.step_kind === "capability" ? "Governed capability" : (task.primaryAgent || "Unavailable agent")}</span>
                           </div>
                         </div>
                         {job.tasks && i < job.tasks.length - 1 && (

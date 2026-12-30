@@ -214,11 +214,14 @@ async def test_native_workflow_provider_projects_bindings_and_receipts():
     assert [d.capability_id for d in descriptors] == [
         "karen.task.t-research",
         "karen.task.t-review",
+        "karen.capability.search.intelligent",
     ]
     assert descriptors[0].supported is True
     assert descriptors[0].output_schema == task_service.list_tasks.return_value[0]["verificationContract"]["schema"]
     assert descriptors[1].requires_approval is True
     assert descriptors[1].supported is False
+    assert descriptors[2].requires_approval is False
+    assert "query" in descriptors[2].input_schema.get("properties", {})
 
     workflows = await provider.list_workflows(connection=conn, user=user)
     assert len(workflows) == 1
@@ -294,11 +297,16 @@ def test_capability_discovery_uses_persisted_task_contract_and_scope():
     assert response.status_code == 200
     assert response.json()["provider_id"] == "karen-jobs"
     descriptors = response.json()["capabilities"]
-    assert [(d["supported"], d["requires_approval"], d["output_schema"]) for d in descriptors] == [
+    task_descriptors = [d for d in descriptors if d["capability_id"].startswith("karen.task.")]
+    capability_descriptors = [d for d in descriptors if d["capability_id"].startswith("karen.capability.")]
+    assert [(d["supported"], d["requires_approval"], d["output_schema"]) for d in task_descriptors] == [
         (True, False, {}),
         (True, False, schema),
         (False, True, {}),
         (False, False, {}),
+    ]
+    assert [d["capability_id"] for d in capability_descriptors] == [
+        "karen.capability.search.intelligent",
     ]
     task_service.list_tasks.assert_awaited_once_with(user=user)
     assert JobService._validate_unattended_step(tasks[1], 0) == contract

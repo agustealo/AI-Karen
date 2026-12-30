@@ -164,7 +164,8 @@ export function JobTemplateImportDialog({ scope, tasks, onClose, onImported }: P
     return () => { mounted.current = false; };
   }, []);
 
-  const selectable = tasks.filter(canAddTask);
+  const savedTasks = tasks.filter(task => task.step_kind !== "capability");
+  const selectable = savedTasks.filter(canAddTask);
   const selectableIds = new Set(selectable.map(task => task.id));
   const nameCounts = new Map<string, number>();
   for (const task of tasks) nameCounts.set(task.name, (nameCounts.get(task.name) ?? 0) + 1);
