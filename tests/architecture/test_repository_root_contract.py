@@ -16,8 +16,9 @@ ROOT_FILES = frozenset({
     "run_karen.sh",
 })
 ROOT_DIRECTORIES = frozenset({
-    ".github", "config_assets", "deploy", "docs", "free_plugins", "labs",
-    "models", "requirements", "scripts", "src", "supabase", "tests",
+    ".github", "Context", "config_assets", "context", "deploy", "docs",
+    "free_plugins", "labs", "models", "requirements", "scripts", "src",
+    "supabase", "tests",
 })
 # Existing migration debt, NOT authorization for new files or runtime owners.
 # Remove each exception in the same change that retires or relocates it.
