@@ -211,6 +211,13 @@ export function inputProblemsForStep(
     if (input.type && !SUPPORTED_INPUT_TYPES.has(input.type)) {
       problems.push(`${label} has an unsupported type.`);
     }
+    if (step.step_kind === "capability") {
+      if (input.name && input.name !== "query") {
+        problems.push(`${label} cannot be consumed by this capability; only a string input named "query" is supported.`);
+      } else if (input.type && input.type !== "string") {
+        problems.push(`${label} for "query" must be a string.`);
+      }
+    }
   });
   return problems;
 }
@@ -367,6 +374,7 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
   const [addingInput, setAddingInput] = React.useState(false);
   const emptyDraft = { step: "", field: "", path: "", name: "", required: true };
   const [inputDraft, setInputDraft] = React.useState(emptyDraft);
+  const [arrayDrafts, setArrayDrafts] = React.useState<Record<string, string>>({});
   const active = selected === null ? undefined : tasks[selected];
   const [availability, setAvailability] = React.useState("all");
   const matches = library.filter(task =>
@@ -377,6 +385,7 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
   React.useEffect(() => {
     setAddingInput(false);
     setInputDraft(emptyDraft);
+    setArrayDrafts({});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected]);
 
@@ -680,7 +689,10 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
                     }
 
                     if (prop.type === "array") {
-                      const arrayText = Array.isArray(currentValue) ? currentValue.join(", ") : "";
+                      const draftKey = `${selected}:${fieldKey}`;
+                      const arrayText = draftKey in arrayDrafts
+                        ? arrayDrafts[draftKey]
+                        : (Array.isArray(currentValue) ? currentValue.join(", ") : "");
                       return (
                         <div key={fieldKey} className="space-y-1">
                           <Label htmlFor={inputId}>{labelText}</Label>
@@ -690,11 +702,21 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
                             placeholder="example.com, news.example.org"
                             value={arrayText}
                             onChange={e => {
-                              const entries = e.target.value
+                              const raw = e.target.value;
+                              setArrayDrafts(prev => ({ ...prev, [draftKey]: raw }));
+                              const entries = raw
                                 .split(/[,\n]/)
                                 .map(item => item.trim())
                                 .filter(Boolean);
                               updateCapabilityConfigField(fieldKey, entries);
+                            }}
+                            onBlur={() => {
+                              setArrayDrafts(prev => {
+                                if (!(draftKey in prev)) return prev;
+                                const next = { ...prev };
+                                delete next[draftKey];
+                                return next;
+                              });
                             }}
                           />
                           {prop.description && <p className="text-xs text-muted-foreground">{prop.description} (comma-separated)</p>}

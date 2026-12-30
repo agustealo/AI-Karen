@@ -205,4 +205,59 @@ describe("P4B Governed Web Search Studio projection and schema-driven inspector"
     expect(fieldSelect.innerHTML).toContain("structured:provider");
     expect(fieldSelect.innerHTML).toContain("structured:sources.0.url");
   });
+
+  it("preserves trailing commas and spaces while typing domain lists and rejects unsupported capability bindings", () => {
+    const library = projectLibrary([savedTask], discovery);
+    let latestSteps: WorkflowTask[] = [];
+
+    function Harness() {
+      const [steps, setSteps] = React.useState<WorkflowTask[]>([
+        {
+          id: "karen.capability.search.intelligent",
+          name: "Governed Web Search",
+          step_kind: "capability",
+          capability_id: "karen.capability.search.intelligent",
+          config: { query: "Jamaica news", mode: "news", max_urls: 5 },
+        },
+      ]);
+      latestSteps = steps;
+      return (
+        <JobWorkflowCanvas
+          tasks={steps}
+          library={library}
+          libraryState="ready"
+          onChange={setSteps}
+          onRetry={vi.fn()}
+        />
+      );
+    }
+
+    render(<Harness />);
+    fireEvent.click(screen.getByRole("button", { name: /Step 1: Governed Web Search/i }));
+
+    const domainsInput = screen.getByLabelText(/Allowed domains/i) as HTMLInputElement;
+    // Typing trailing comma + space must stay intact while typing
+    fireEvent.change(domainsInput, { target: { value: "example.com, " } });
+    expect(domainsInput.value).toBe("example.com, ");
+    expect(latestSteps[0].config?.allowed_domains).toEqual(["example.com"]);
+
+    fireEvent.change(domainsInput, { target: { value: "example.com, news.example.org" } });
+    expect(domainsInput.value).toBe("example.com, news.example.org");
+    expect(latestSteps[0].config?.allowed_domains).toEqual(["example.com", "news.example.org"]);
+
+    fireEvent.blur(domainsInput);
+    expect(domainsInput.value).toBe("example.com, news.example.org");
+
+    // Unconsumable binding on a capability step must surface an issue
+    const badBindingStep: WorkflowTask = {
+      id: "karen.capability.search.intelligent",
+      name: "Governed Web Search",
+      step_kind: "capability",
+      capability_id: "karen.capability.search.intelligent",
+      config: { query: "Jamaica news", mode: "news" },
+      inputs: [{ name: "mode", type: "string", source: { step: 0, field: "answer" }, required: true }],
+    };
+    const issues = workflowIssues([savedTask, badBindingStep], library, false);
+    expect(issues[1]).toContain('only a string input named "query" is supported');
+  });
 });

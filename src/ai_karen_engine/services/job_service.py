@@ -71,6 +71,7 @@ from ai_karen_engine.services.automation.workflow_capabilities import (
     execute_workflow_capability,
     is_known_workflow_capability,
     normalize_workflow_capability_config,
+    validate_workflow_capability_bindings,
     workflow_capability_display_name,
     workflow_capability_output_contract,
 )
@@ -337,7 +338,8 @@ class JobService:
                         raw_step.get("inputs"), step_index=index,
                         step_contracts=contracts,
                     )
-                except JobBindingError as exc:
+                    validate_workflow_capability_bindings(capability_id, step_inputs)
+                except (JobBindingError, ValueError) as exc:
                     raise ValueError(str(exc)) from exc
                 for binding in step_inputs:
                     source_step = int(binding["source"]["step"])
@@ -666,6 +668,9 @@ class JobService:
                         normalized_config = normalize_workflow_capability_config(
                             capability_id, step.get("config"),
                         )
+                        validate_workflow_capability_bindings(
+                            capability_id, step.get("inputs") or [],
+                        )
                     except ValueError as exc:
                         raise JobExecutionError(str(exc)) from exc
                     eligibility = await evaluate_search_capability_eligibility(
@@ -731,6 +736,16 @@ class JobService:
                     raise JobExecutionError(
                         f"Job step {index + 1} input binding failed: {exc}"
                     ) from exc
+                if step_kind == "capability" and bound_inputs:
+                    try:
+                        effective = {**step_target["config"], **bound_inputs}
+                        step_target = {
+                            "config": normalize_workflow_capability_config(step_ref, effective)
+                        }
+                    except ValueError as exc:
+                        raise JobExecutionError(
+                            f"Job step {index + 1} bound capability input is invalid: {exc}"
+                        ) from exc
                 correlation_id = f"job:{claim_token}:step:{index}"
                 # Reuse the verifier's canonical contract commitment. This
                 # empty-observation assessment is not an execution result and

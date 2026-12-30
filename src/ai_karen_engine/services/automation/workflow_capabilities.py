@@ -16,16 +16,17 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from ai_karen_engine.auth.models import UserData
 from ai_karen_engine.config.config_manager import get_config_value
 from ai_karen_engine.config.runtime import local_only_mode_enabled
 from ai_karen_engine.config.web_search import build_provider_configs
-from ai_karen_engine.extensions.automation.contracts import (
-    AutomationCapabilityCategory,
-    AutomationCapabilityDescriptor,
-)
+
+if TYPE_CHECKING:
+    from ai_karen_engine.extensions.automation.contracts import (
+        AutomationCapabilityDescriptor,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -363,12 +364,49 @@ async def evaluate_search_capability_eligibility(
     return CapabilityEligibility(supported=True)
 
 
+_CONSUMABLE_CAPABILITY_BINDINGS: Dict[str, Dict[str, str]] = {
+    INTELLIGENT_SEARCH_CAPABILITY_ID: {
+        "query": "string",
+    },
+}
+
+
+def validate_workflow_capability_bindings(
+    capability_id: str,
+    bindings: Sequence[Mapping[str, Any]],
+) -> None:
+    """Reject step input bindings that the capability adapter cannot consume."""
+    allowed = _CONSUMABLE_CAPABILITY_BINDINGS.get(capability_id)
+    if allowed is None:
+        raise ValueError(f"Unsupported workflow capability: {capability_id!r}")
+    for binding in bindings or ():
+        name = str(binding.get("name") or "")
+        declared_type = str(binding.get("type") or "")
+        expected_type = allowed.get(name)
+        if expected_type is None:
+            supported_names = ", ".join(sorted(allowed)) or "none"
+            raise ValueError(
+                f"Capability {capability_id!r} cannot consume bound input {name!r}; "
+                f"supported bound inputs: {supported_names}"
+            )
+        if declared_type != expected_type:
+            raise ValueError(
+                f"Capability {capability_id!r} bound input {name!r} must have type "
+                f"{expected_type!r}, got {declared_type!r}"
+            )
+
+
 async def discover_native_workflow_capabilities(
     user: UserData,
     *,
     plugin_service: Any = None,
-) -> Tuple[AutomationCapabilityDescriptor, ...]:
+) -> Tuple["AutomationCapabilityDescriptor", ...]:
     """Emit first-party executable capability descriptors for ``karen-jobs``."""
+    from ai_karen_engine.extensions.automation.contracts import (
+        AutomationCapabilityCategory,
+        AutomationCapabilityDescriptor,
+    )
+
     eligibility = await evaluate_search_capability_eligibility(
         user, plugin_service=plugin_service,
     )
@@ -388,8 +426,6 @@ async def discover_native_workflow_capabilities(
 
 def _search_parameters_from_config(
     config: Mapping[str, Any],
-    *,
-    bound_inputs: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Build the governed ``intelligent-search`` plugin payload from validated config."""
     params: Dict[str, Any] = {
@@ -403,9 +439,6 @@ def _search_parameters_from_config(
         params["allowed_domains"] = list(config["allowed_domains"])
     if config.get("blocked_domains"):
         params["blocked_domains"] = list(config["blocked_domains"])
-    # Optional upstream query override when a step explicitly binds a string input named "query".
-    if bound_inputs and isinstance(bound_inputs.get("query"), str) and bound_inputs["query"].strip():
-        params["query"] = " ".join(bound_inputs["query"].split())[:500]
     return params
 
 
@@ -459,7 +492,23 @@ async def execute_workflow_capability(
             f"Unsupported workflow capability: {capability_id}",
         )
 
-    normalized_config = normalize_workflow_capability_config(capability_id, config)
+    effective_config = dict(config) if isinstance(config, Mapping) else {}
+    if bound_inputs:
+        allowed_bindings = _CONSUMABLE_CAPABILITY_BINDINGS[capability_id]
+        for key, value in bound_inputs.items():
+            if key not in allowed_bindings:
+                raise ValueError(
+                    f"Capability {capability_id!r} cannot consume bound input {key!r}"
+                )
+            if allowed_bindings[key] == "string" and not isinstance(value, str):
+                raise ValueError(
+                    f"Capability {capability_id!r} bound input {key!r} must be a string"
+                )
+            effective_config[key] = value
+
+    normalized_config = normalize_workflow_capability_config(
+        capability_id, effective_config,
+    )
 
     service = plugin_service
     if service is None:
@@ -478,9 +527,7 @@ async def execute_workflow_capability(
 
     from ai_karen_engine.services.plugin_service import ExecutionStatus
 
-    parameters = _search_parameters_from_config(
-        normalized_config, bound_inputs=bound_inputs,
-    )
+    parameters = _search_parameters_from_config(normalized_config)
     plugin_result = await service.execute_plugin(
         plugin_name=INTELLIGENT_SEARCH_PLUGIN_ID,
         parameters=parameters,
@@ -619,6 +666,7 @@ __all__ = [
     "workflow_capability_display_name",
     "workflow_capability_output_contract",
     "normalize_workflow_capability_config",
+    "validate_workflow_capability_bindings",
     "evaluate_search_capability_eligibility",
     "discover_native_workflow_capabilities",
     "execute_workflow_capability",

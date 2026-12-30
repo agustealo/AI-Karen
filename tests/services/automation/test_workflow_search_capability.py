@@ -549,3 +549,122 @@ def test_jobs_api_rejects_mixed_step_fields_and_maps_capability_unavailable_409(
     assert unavailable.status_code == 409
     assert unavailable.json()["detail"]["code"] == "workflow_capability_unavailable"
     assert unavailable.json()["detail"]["reason"] == "local_only_mode_enabled"
+
+
+@pytest.mark.asyncio
+async def test_capability_step_rejects_unconsumable_bindings_and_revalidates_bound_query():
+    repo = _InMemoryJobRepo()
+    repo.tasks["t-topic"] = {
+        "id": "t-topic",
+        "name": "Topic Picker",
+        "description": "Produces search topic",
+        "primaryAgent": "research",
+        "primaryAgentInstructions": "Return one topic.",
+        "acceptanceCriteria": "",
+        "verificationContract": {},
+    }
+    plugin_service = _mock_plugin_service(enabled=True)
+    service = JobService(repository=repo, plugin_service=plugin_service)
+    user = _user()
+
+    with (
+        patch("ai_karen_engine.services.job_service.assert_legacy_job_cutover_complete"),
+        patch("ai_karen_engine.services.automation.workflow_capabilities.local_only_mode_enabled", return_value=False),
+        patch("ai_karen_engine.services.automation.workflow_capabilities.get_config_value", return_value={"searxng": {"enabled": True}}),
+    ):
+        # Unsupported binding name ("mode") must fail closed at save time
+        with pytest.raises(ValueError, match="cannot consume bound input 'mode'"):
+            await service.create_job(
+                {
+                    "name": "Bad Mode Binding",
+                    "description": "Should fail",
+                    "tasks": [
+                        {"task_id": "t-topic"},
+                        {
+                            "step_kind": "capability",
+                            "capability_id": INTELLIGENT_SEARCH_CAPABILITY_ID,
+                            "config": {"query": "fallback", "mode": "news"},
+                            "inputs": [
+                                {
+                                    "name": "mode",
+                                    "type": "string",
+                                    "source": {"step": 0, "field": "answer"},
+                                    "required": True,
+                                }
+                            ],
+                        },
+                    ],
+                },
+                user_context=user,
+            )
+
+        # Array-valued binding named "query" must fail closed at save time
+        with pytest.raises(ValueError, match="bound input 'query' must have type 'string'"):
+            await service.create_job(
+                {
+                    "name": "Bad Query Type Binding",
+                    "description": "Should fail",
+                    "tasks": [
+                        {"task_id": "t-topic"},
+                        {
+                            "step_kind": "capability",
+                            "capability_id": INTELLIGENT_SEARCH_CAPABILITY_ID,
+                            "config": {"query": "fallback", "mode": "news"},
+                            "inputs": [
+                                {
+                                    "name": "query",
+                                    "type": "array",
+                                    "source": {"step": 0, "field": "sources"},
+                                    "required": True,
+                                }
+                            ],
+                        },
+                    ],
+                },
+                user_context=user,
+            )
+
+        # Valid string "query" binding is accepted on save, and an invalid runtime value
+        # (e.g. > 500 chars) fails closed instead of silently falling back to saved config
+        created = await service.create_job(
+            {
+                "name": "Bound Query Revalidation",
+                "description": "Revalidates runtime bound query",
+                "tasks": [
+                    {"task_id": "t-topic"},
+                    {
+                        "step_kind": "capability",
+                        "capability_id": INTELLIGENT_SEARCH_CAPABILITY_ID,
+                        "config": {"query": "fallback", "mode": "news"},
+                        "inputs": [
+                            {
+                                "name": "query",
+                                "type": "string",
+                                "source": {"step": 0, "field": "answer"},
+                                "required": True,
+                            }
+                        ],
+                    },
+                ],
+            },
+            user_context=user,
+        )
+
+    async def _overlong_topic(inline_task, *, user, request_id, correlation_id, bound_inputs=None):
+        return ChatExecutionResult(
+            answer="x" * 600,
+            status=ChatExecutionStatus.OK,
+            metadata=ChatRuntimeMetadata(correlation_id=correlation_id, degraded_mode=False),
+        )
+
+    with (
+        patch("ai_karen_engine.services.job_service.assert_legacy_job_cutover_complete"),
+        patch("ai_karen_engine.services.job_service.owned_execution_authorizer", return_value=AsyncMock()),
+        patch("ai_karen_engine.services.job_service.execute_task_definition", side_effect=_overlong_topic),
+        patch("ai_karen_engine.services.automation.workflow_capabilities.local_only_mode_enabled", return_value=False),
+        patch("ai_karen_engine.services.automation.workflow_capabilities.get_config_value", return_value={"searxng": {"enabled": True}}),
+    ):
+        with pytest.raises(JobExecutionError, match="bound capability input is invalid"):
+            await service.execute_job(created["id"], user, idempotency_key=uuid.uuid4())
+    plugin_service.execute_plugin.assert_not_awaited()
+
