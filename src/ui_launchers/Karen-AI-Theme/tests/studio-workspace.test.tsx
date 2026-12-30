@@ -199,6 +199,10 @@ describe("KAS-UX-01 StudioGraphCanvas & provider contracts", () => {
 
     fireEvent.change(screen.getByLabelText("Job name"), { target: { value: "Updated Briefing" } });
     expect(screen.getByText("Unsaved changes")).toBeTruthy();
+    for (const action of ["Run job", "Schedule job", "Export template"]) {
+      const button = screen.getByRole("button", { name: `${action} Morning Briefing` });
+      expect(button.hasAttribute("disabled")).toBe(true);
+    }
     fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
 
     await waitFor(() => {

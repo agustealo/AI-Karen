@@ -373,6 +373,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
   };
 
   const handleExecuteJob = async (id: string, retryKey?: string) => {
+    if (savedActionBlocked(id)) return;
     if (!principal || !verifiedJobs) {
       setErrorMsg("Sign in to manage jobs.");
       return;
@@ -427,6 +428,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
   };
 
   const handleExportTemplate = async (job: Job) => {
+    if (savedActionBlocked(job.id)) return;
     if (!verifiedJobs || !scope || !isWorkspaceCurrent()) return;
     const key = runKey(job.id);
     if (exporting.current.size || exportPreviewRef.current) return;
@@ -594,6 +596,15 @@ function PrincipalJobsPage({ auth, principalScope }: {
     (editName !== studioJob.name ||
       editDescription !== studioJob.description ||
       JSON.stringify(editTasks) !== JSON.stringify(jobTasksToWorkflow(studioJob))));
+
+  function savedActionBlocked(id: string) {
+    return studioJob?.id === id && (isStudioEditDirty || !!editConflict || editorBusy);
+  }
+
+  function openSavedSchedule(job: Job) {
+    if (savedActionBlocked(job.id) || !verifiedJobs || !scope || !isWorkspaceCurrent()) return;
+    setScheduleTarget({ job, scope });
+  }
 
   const invalidEditSteps = !verifiedTasks || !editTasks.length ||
     workflowIssues(editTasks, visibleTasks, conditionsQualified).some(Boolean);
@@ -892,10 +903,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
               onDescriptionChange={(value) => { if (isWorkspaceCurrent() && !editorRequest.current && !deleting.current) setEditDescription(value); }}
               onSave={() => void handleStudioRequest("saving")}
               onRun={() => void handleExecuteJob(studioJob.id)}
-              onSchedule={() => {
-                if (!verifiedJobs || !scope || !isWorkspaceCurrent()) return;
-                setScheduleTarget({ job: studioJob, scope });
-              }}
+              onSchedule={() => openSavedSchedule(studioJob)}
               onExport={() => void handleExportTemplate(studioJob)}
               onImport={() => setImportOpen(true)}
               onNewDraft={openNewDraft}
@@ -1016,13 +1024,10 @@ function PrincipalJobsPage({ auth, principalScope }: {
                     </div>
                     <div className="flex flex-wrap items-center gap-1">
                         <Button variant="ghost" size="icon" aria-label={`Schedule job ${job.name}`}
-                          disabled={job.tasks?.some(task => task.review_required || !task.task_id) || !user?.tenant_id || !user.user_id}
-                          onClick={() => {
-                            if (!verifiedJobs || !scope || !isWorkspaceCurrent()) return;
-                            setScheduleTarget({ job, scope });
-                          }}><CalendarClock className="h-4 w-4" /></Button>
+                          disabled={savedActionBlocked(job.id) || job.tasks?.some(task => task.review_required || !task.task_id) || !user?.tenant_id || !user.user_id}
+                          onClick={() => openSavedSchedule(job)}><CalendarClock className="h-4 w-4" /></Button>
                         <Button variant="ghost" size="icon" aria-label={`Export template ${job.name}`}
-                          disabled={pendingExports.size > 0 || !!exportPreview || job.tasks?.some(task => !task.task_id)}
+                          disabled={savedActionBlocked(job.id) || pendingExports.size > 0 || !!exportPreview || job.tasks?.some(task => !task.task_id)}
                           onClick={() => void handleExportTemplate(job)}>
                           <Download className="h-4 w-4" />
                         </Button>
@@ -1031,7 +1036,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
                         <Button variant="ghost" size="icon" aria-label={`View workflow ${job.name}`}
                           onClick={() => setPreviewId(job.id)}><Network className="h-4 w-4" /></Button>
                         <Button variant="ghost" size="icon" aria-label={`Run job ${job.name}`}
-                          disabled={editorBusy || pendingRuns.has(runKey(job.id)) || job.status === "Running" || job.status === "Abandoned" || job.tasks?.some(task => task.review_required || !task.task_id)}
+                          disabled={savedActionBlocked(job.id) || editorBusy || pendingRuns.has(runKey(job.id)) || job.status === "Running" || job.status === "Abandoned" || job.tasks?.some(task => task.review_required || !task.task_id)}
                           onClick={() => handleExecuteJob(job.id)}>
                           <Play className="h-4 w-4 text-muted-foreground hover:text-green-500" />
                         </Button>
@@ -1143,7 +1148,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
                   {runNotice.retryKey && verifiedJobs &&
                     jobs.some(job => job.id === runNotice.jobId && !["Running", "Abandoned"].includes(job.status ?? "")) && (
                       <Button variant="outline" size="sm"
-                        disabled={pendingRuns.has(runKey(runNotice.jobId))}
+                        disabled={savedActionBlocked(runNotice.jobId) || pendingRuns.has(runKey(runNotice.jobId))}
                         onClick={() => {
                           if (isCurrentApiPrincipalScope(runNotice.scope)) {
                             void handleExecuteJob(runNotice.jobId, runNotice.retryKey);
