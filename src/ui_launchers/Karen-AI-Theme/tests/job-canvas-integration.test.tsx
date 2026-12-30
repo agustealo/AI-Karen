@@ -1,3 +1,4 @@
+import { discoveryFixture } from "./studioDiscoveryFixture";
 import React from "react";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,7 +8,7 @@ vi.mock("@/lib/useAuth", () => ({
   default: () => ({ isAuthenticated: true, isLoading: false, user: { tenant_id: "tenant", user_id: api.principal } }),
 }));
 vi.mock("@/lib/api", () => ({
-  apiClient: { get: (...args: unknown[]) => api.get(...args), post: (...args: unknown[]) => api.post(...args) },
+  apiClient: { get: (...args: unknown[]) => args[0] === "/api/automation/providers/capabilities" ? Promise.resolve(discoveryFixture) : api.get(...args), post: (...args: unknown[]) => api.post(...args) },
   captureApiPrincipalScope: () => ({ tenant_id: "tenant", user_id: api.principal, revision: 1 }),
   isCurrentApiPrincipalScope: (scope: { user_id: string }) => scope.user_id === api.principal,
 }));
@@ -181,4 +182,21 @@ it("shows the last run record with provenance, full deliverables and honest outc
   expect(screen.getByText("Provider and model identities were not recorded for this step.")).toBeTruthy();
   expect(screen.getByText(/topic \(string\) ← step 1 · answer · 4210 bytes · sha256 aaaaaaaaaaaa/)).toBeTruthy();
   expect(screen.getByText("Verification · schema mismatch")).toBeTruthy();
+});
+
+it("filters discovered tasks without allowing an undiscovered task into a workflow", async () => {
+  const original = api.get.getMockImplementation()!;
+  api.get.mockImplementation((path: string, scope: unknown) => path === "/api/tasks/"
+    ? Promise.resolve([{ id: "research", name: "Research" }, { id: "unknown", name: "Unavailable task" }])
+    : original(path, scope));
+  render(<JobsPage />);
+  const filter = await screen.findByLabelText("Filter task availability");
+  expect(screen.queryByRole("button", { name: "Add Unavailable task" })).toBeNull();
+  fireEvent.change(filter, { target: { value: "blocked" } });
+  expect(screen.getByText("Unavailable task")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Add Research" })).toBeNull();
+  fireEvent.change(screen.getByLabelText("Search task library"), { target: { value: "Research" } });
+  expect(screen.getByText("No matching tasks.")).toBeTruthy();
+  fireEvent.change(filter, { target: { value: "available" } });
+  expect(screen.getByRole("button", { name: "Add Research" })).toBeTruthy();
 });

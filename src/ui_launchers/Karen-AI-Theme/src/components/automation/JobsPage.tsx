@@ -13,6 +13,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Workflow, PlusCircle, Trash2, Info, Play, Bot, Network, CalendarClock, Download } from "lucide-react";
 import { JobScheduleDialog } from "@/components/automation/JobScheduleDialog";
 import { JobTemplateImportDialog, isSupportedTemplateVersion } from "@/components/automation/JobTemplateImportDialog";
+import { projectLibrary, type Discovery } from "./studioLibrary";
 import { JobWorkflowCanvas, workflowIssues, type WorkflowTask, type JobCondition, type JobStepInput, type LibraryTask } from "@/components/automation/JobWorkflowCanvas";
 import { StudioWorkflowToolbar } from "@/components/automation/StudioWorkflowToolbar";
 import { JobLastRunRecord, type JobBindingReceipt, type JobStepResult } from "@/components/automation/JobLastRunRecord";
@@ -232,10 +233,13 @@ function PrincipalJobsPage({ auth, principalScope }: {
     try {
 
       if (!isWorkspaceCurrent() || principalRef.current !== owner || tasksRevision.current !== revision) return;
-      const data = await apiClient.get<Task[]>("/api/tasks/", scope);
+      const [data, discovery] = await Promise.all([
+        apiClient.get<Task[]>("/api/tasks/", scope),
+        apiClient.get<Discovery>("/api/automation/providers/capabilities", scope),
+      ]);
       if (!isWorkspaceCurrent() || principalRef.current !== owner || tasksRevision.current !== revision) return;
       if (!Array.isArray(data)) throw new Error("Invalid task list from backend.");
-      setAvailableTasks(data); setTasksOwner(owner);
+      setAvailableTasks(projectLibrary(data, discovery)); setTasksOwner(owner);
     } catch (error) {
       if (!isWorkspaceCurrent() || principalRef.current !== owner || tasksRevision.current !== revision) return;
       setAvailableTasks([]); setTasksOwner(null);

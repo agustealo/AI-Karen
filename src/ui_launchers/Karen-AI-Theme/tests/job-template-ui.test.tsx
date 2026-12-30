@@ -1,3 +1,4 @@
+import { discoveryFixture } from "./studioDiscoveryFixture";
 import React from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,7 +8,7 @@ vi.mock("@/lib/useAuth", () => ({
   default: () => ({ isAuthenticated: true, isLoading: false, user: { tenant_id: "tenant", user_id: api.principal } }),
 }));
 vi.mock("@/lib/api", () => ({
-  apiClient: { get: (...args: unknown[]) => api.get(...args), post: (...args: unknown[]) => api.post(...args) },
+  apiClient: { get: (...args: unknown[]) => args[0] === "/api/automation/providers/capabilities" ? Promise.resolve(discoveryFixture) : api.get(...args), post: (...args: unknown[]) => api.post(...args) },
   captureApiPrincipalScope: () => (api.scoped ? { tenant_id: "tenant", user_id: api.principal, revision: 1 } : null),
   isCurrentApiPrincipalScope: (scope: { user_id: string }) => api.scoped && scope.user_id === api.principal,
 }));

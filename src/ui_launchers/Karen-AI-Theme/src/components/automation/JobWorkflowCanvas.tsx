@@ -1,6 +1,7 @@
 "use client";
 
 import React from "react";
+import { canAddTask } from "./studioLibrary";
 import { ArrowLeft, ArrowRight, CopyPlus, Layers, PanelLeft, PanelRight, Plus, Search, Trash2, Workflow } from "lucide-react";
 import { DEFAULT_WORKFLOW_CAPABILITIES, type WorkflowCapabilitySet } from "@/components/automation/providerContracts";
 import { StudioGraphCanvas } from "@/components/automation/StudioGraphCanvas";
@@ -40,6 +41,7 @@ export type TaskSchemaProperty = {
 
 export type LibraryTask = WorkflowTask & {
   description?: string;
+  availability?: "available" | "review" | "unavailable";
   acceptanceCriteria?: string;
   primaryAgentInstructions?: string;
   verificationContract?: { schema?: { required?: string[]; properties?: Record<string, TaskSchemaProperty> } };
@@ -190,7 +192,7 @@ export function inputProblemsForStep(
 // Advisory editor checks only. JobService resolves and authorizes both tasks and bindings again.
 export function workflowIssues(steps: WorkflowTask[], library: LibraryTask[], qualified: boolean) {
   const byId = new Map(library.map(task => [task.id, task]));
-  const unavailable = (id: string) => !byId.has(id) || !!byId.get(id)?.acceptanceCriteria?.trim();
+  const unavailable = (id: string) => !byId.has(id) || !canAddTask(byId.get(id)!);
   return steps.map((step, index) => {
     if (unavailable(step.id)) return "Remove this step. Its task is missing or requires human review.";
     const condition = step.when;
@@ -256,7 +258,9 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
   const emptyDraft = { step: "", field: "", path: "", name: "", required: true };
   const [inputDraft, setInputDraft] = React.useState(emptyDraft);
   const active = selected === null ? undefined : tasks[selected];
+  const [availability, setAvailability] = React.useState("all");
   const matches = library.filter(task =>
+    (availability === "all" || (availability === "available") === canAddTask(task)) &&
     [task.name, task.description, task.primaryAgent].some(value =>
       value?.toLowerCase().includes(query.trim().toLowerCase())));
 
@@ -308,7 +312,7 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
     return true;
   };
   const add = (task: LibraryTask) => {
-    if (task.acceptanceCriteria?.trim()) return;
+    if (!canAddTask(task)) return;
     onChange([...tasks, { id: task.id, name: task.name, primaryAgent: task.primaryAgent }]);
     selectStep(tasks.length);
     setCompactPanel("canvas");
@@ -424,16 +428,26 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
             <Search className="absolute left-2.5 top-3 h-4 w-4 text-muted-foreground" />
             <Input ref={librarySearchRef} aria-label="Search task library" placeholder="Search tasks" className="pl-8" value={query} onChange={e => setQuery(e.target.value)} />
           </div>
+          {libraryState === "ready" && library.some(task => task.availability) && (
+            <select aria-label="Filter task availability" className="w-full rounded-md border bg-background p-2 text-sm"
+              value={availability} onChange={event => setAvailability(event.target.value)}>
+              <option value="all">All saved tasks</option>
+              <option value="available">Available</option>
+              <option value="blocked">Unavailable or needs review</option>
+            </select>
+          )}
           {libraryState === "loading" ? <p role="status" className="text-sm text-muted-foreground">Loading tasks…</p> :
             libraryState === "unavailable" ? <div className="space-y-2"><p role="status" className="text-sm">Task library unavailable.</p><Button type="button" variant="outline" size="sm" onClick={onRetry}>Retry</Button></div> :
-            matches.length === 0 ? <p className="text-sm text-muted-foreground">{query ? "No matching tasks." : "No saved capabilities available yet."}</p> :
+            matches.length === 0 ? <p className="text-sm text-muted-foreground">{query || availability !== "all" ? "No matching tasks." : "No saved capabilities available yet."}</p> :
             <div className="space-y-2">
               {matches.map(task => <div key={task.id} className="rounded-lg border bg-background p-2.5">
                 <p className="break-words text-sm font-medium">{task.name}</p>
                 {task.primaryAgent && <p className="break-words text-xs text-muted-foreground">{task.primaryAgent}</p>}
                 {task.description && <p className="mt-1 line-clamp-2 break-words text-xs text-muted-foreground">{task.description}</p>}
                 {!!booleanFields(task).length && <p className="mt-1 break-words text-xs">Boolean outputs · {booleanFields(task).join(", ")}</p>}
-                {task.acceptanceCriteria?.trim() ?
+                {task.availability === "available" && <p className="mt-1 text-xs text-muted-foreground">Available</p>}
+                {task.availability === "unavailable" ? <p className="mt-1 text-xs">Unavailable for this workflow</p> :
+                  task.availability === "review" || task.acceptanceCriteria?.trim() ?
                   <p className="mt-1 text-xs text-muted-foreground">Human review required. Run in Task Management.</p> :
                   <Button type="button" variant="outline" size="sm" className="mt-2" aria-label={`Add ${task.name}`} onClick={() => add(task)}><Plus className="mr-1 h-3 w-3" /> Add step</Button>}
               </div>)}
@@ -588,7 +602,7 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
                 <select id="condition-alternate" className="w-full rounded-md border bg-background p-2 text-sm" value={active.else_task_id || ""}
                   onChange={e => onChange(tasks.map((task, index) => index === selected ? { ...task, else_task_id: e.target.value } : task))}>
                   <option value="">Choose a saved task</option>
-                  {library.filter(task => !task.acceptanceCriteria?.trim()).map(task =>
+                  {library.filter(canAddTask).map(task =>
                     <option key={task.id} value={task.id}>{task.name}</option>)}
                 </select>
               </>}
