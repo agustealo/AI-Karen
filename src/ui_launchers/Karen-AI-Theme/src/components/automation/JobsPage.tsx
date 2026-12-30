@@ -864,14 +864,14 @@ function PrincipalJobsPage({ auth, principalScope }: {
               </Alert>
             )}
             {canEditStudioJob && (
-              <div className="grid gap-4 rounded-xl border bg-card p-4 md:grid-cols-2">
-                <div className="space-y-1.5">
+              <div className="grid gap-3 rounded-xl border bg-card p-3 sm:gap-4 sm:p-4 lg:grid-cols-2">
+                <div className="space-y-1">
                   <Label htmlFor="edit-job-name">Job name</Label>
                   <Input id="edit-job-name" value={editName} disabled={editorBusy} onChange={(e) => { if (isWorkspaceCurrent() && !editorRequest.current && !deleting.current) setEditName(e.target.value); }} />
                 </div>
-                <div className="space-y-1.5">
+                <div className="space-y-1">
                   <Label htmlFor="edit-job-desc">Description</Label>
-                  <Textarea id="edit-job-desc" rows={2} value={editDescription} disabled={editorBusy} onChange={(e) => { if (isWorkspaceCurrent() && !editorRequest.current && !deleting.current) setEditDescription(e.target.value); }} />
+                  <Textarea id="edit-job-desc" rows={1} className="min-h-[38px]" value={editDescription} disabled={editorBusy} onChange={(e) => { if (isWorkspaceCurrent() && !editorRequest.current && !deleting.current) setEditDescription(e.target.value); }} />
                 </div>
               </div>
             )}
@@ -926,24 +926,24 @@ function PrincipalJobsPage({ auth, principalScope }: {
             )}
           </section>
         ) : (
-        <section aria-label="New workflow studio" className="space-y-4">
-          <div className="grid gap-4 rounded-xl border bg-card p-4 md:grid-cols-2">
-            <div className="space-y-1.5">
+        <section aria-label="New workflow studio" className="space-y-3 sm:space-y-4">
+          <div className="grid gap-3 rounded-xl border bg-card p-3 sm:gap-4 sm:p-4 lg:grid-cols-2">
+            <div className="space-y-1">
               <Label htmlFor="job-name">Job name</Label>
               <Input id="job-name" placeholder="e.g. Daily content pipeline" value={formOwner === principal ? jobName : ""} disabled={creatingOwners.has(principal)} onChange={e => { if (isWorkspaceCurrent() && !creating.current.has(principal)) setJobName(e.target.value); }} />
             </div>
-            <div className="space-y-1.5">
+            <div className="space-y-1">
               <Label htmlFor="job-desc">Description</Label>
-              <Textarea id="job-desc" rows={2} placeholder="Describe the goal of this job." value={formOwner === principal ? jobDescription : ""} disabled={creatingOwners.has(principal)} onChange={e => { if (isWorkspaceCurrent() && !creating.current.has(principal)) setJobDescription(e.target.value); }} />
+              <Textarea id="job-desc" rows={1} className="min-h-[38px]" placeholder="Describe the goal of this job." value={formOwner === principal ? jobDescription : ""} disabled={creatingOwners.has(principal)} onChange={e => { if (isWorkspaceCurrent() && !creating.current.has(principal)) setJobDescription(e.target.value); }} />
             </div>
           </div>
-          <fieldset disabled={creatingOwners.has(principal)} className="min-w-0 space-y-4">
+          <fieldset disabled={creatingOwners.has(principal)} className="min-w-0 space-y-3 sm:space-y-4">
             <JobWorkflowCanvas key={principal} tasks={visibleJobTasks} library={visibleTasks} conditionsEnabled={conditionsQualified}
               capabilities={activeCapabilities}
               libraryState={isTasksLoading || isAuthLoading ? "loading" : verifiedTasks ? "ready" : "unavailable"}
               onRetry={() => void fetchTasks()}
               onChange={next => { if (isWorkspaceCurrent() && !creating.current.has(principal) && principalRef.current === principal && formOwner === principal && verifiedTasks) setNewJobTasks(next); }} />
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs text-muted-foreground">Saving creates a manual workflow; it does not schedule or run it.</span>
               <Button onClick={() => void handleCreateJob()} disabled={!principal || !verifiedTasks || formOwner !== principal || !visibleJobTasks.length || !jobName.trim() || !jobDescription.trim() || invalidSteps || creatingOwners.has(principal)}>
                 <PlusCircle className="mr-2 h-4 w-4" /> {creatingOwners.has(principal) ? "Saving…" : "Save job definition"}
