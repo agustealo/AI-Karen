@@ -41,6 +41,7 @@ import { cn } from '@/lib/utils';
 import {
   getRuntimeDisplayName,
 } from '@/lib/chat-response';
+import { publishSavedModelRequestChange } from '@/components/chat/usePersistentModelRequest';
 import {
   normalizeModelSettingsResponse,
   type RuntimeSettingsResponse,
@@ -937,6 +938,17 @@ export default function ModelSettings() {
       );
       if (!isCurrentApiPrincipalScope(scope)) return;
       setUserModelSelection(confirmed);
+      publishSavedModelRequestChange(
+        scope,
+        confirmed.mode === 'custom' &&
+          confirmed.model_selection.provider &&
+          confirmed.model_selection.model
+          ? {
+              provider: confirmed.model_selection.provider,
+              model: confirmed.model_selection.model,
+            }
+          : null,
+      );
       toast({
         title: clear ? 'Reset to workspace default' : 'Active model updated',
         description: clear
