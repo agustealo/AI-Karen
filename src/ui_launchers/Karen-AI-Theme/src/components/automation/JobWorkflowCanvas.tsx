@@ -23,9 +23,34 @@ export type JobStepInput = {
   required?: boolean;
 };
 
+export type CapabilityInputProperty = {
+  type?: string;
+  title?: string;
+  description?: string;
+  enum?: string[];
+  default?: string | number | boolean | string[];
+  minLength?: number;
+  maxLength?: number;
+  minimum?: number;
+  maximum?: number;
+  maxItems?: number;
+  items?: { type?: string; minLength?: number; maxLength?: number };
+};
+
+export type CapabilityInputSchema = {
+  type?: string;
+  required?: string[];
+  additionalProperties?: boolean;
+  properties?: Record<string, CapabilityInputProperty>;
+};
+
 export type WorkflowTask = {
   id: string;
   name: string;
+  step_kind?: "task" | "capability";
+  capability_id?: string | null;
+  provider_id?: string | null;
+  config?: Record<string, unknown> | null;
   instructions?: string;
   primaryAgent?: string;
   when?: JobCondition | null;
@@ -44,6 +69,7 @@ export type LibraryTask = WorkflowTask & {
   availability?: "available" | "review" | "unavailable";
   acceptanceCriteria?: string;
   primaryAgentInstructions?: string;
+  inputSchema?: CapabilityInputSchema | null;
   verificationContract?: { schema?: { required?: string[]; properties?: Record<string, TaskSchemaProperty> } };
 };
 
@@ -185,7 +211,80 @@ export function inputProblemsForStep(
     if (input.type && !SUPPORTED_INPUT_TYPES.has(input.type)) {
       problems.push(`${label} has an unsupported type.`);
     }
+    if (step.step_kind === "capability") {
+      if (input.name && input.name !== "query") {
+        problems.push(`${label} cannot be consumed by this capability; only a string input named "query" is supported.`);
+      } else if (input.type && input.type !== "string") {
+        problems.push(`${label} for "query" must be a string.`);
+      }
+    }
   });
+  return problems;
+}
+
+export function defaultConfigForSchema(schema?: CapabilityInputSchema | null): Record<string, unknown> {
+  const defaults: Record<string, unknown> = {};
+  for (const [key, prop] of Object.entries(schema?.properties ?? {})) {
+    if (prop.default !== undefined) {
+      defaults[key] = Array.isArray(prop.default) ? [...prop.default] : prop.default;
+    } else if (prop.type === "string" && schema?.required?.includes(key)) {
+      defaults[key] = "";
+    }
+  }
+  return defaults;
+}
+
+/** Advisory schema check for capability step config; JobService re-validates on save and dispatch. */
+export function capabilityConfigProblems(
+  step: WorkflowTask,
+  definition?: LibraryTask,
+): string[] {
+  if (step.step_kind !== "capability") return [];
+  const schema = definition?.inputSchema;
+  const config = (step.config && typeof step.config === "object" ? step.config : {}) as Record<string, unknown>;
+  const problems: string[] = [];
+  if (!schema?.properties) return problems;
+
+  const required = new Set(schema.required ?? []);
+  for (const [key, prop] of Object.entries(schema.properties)) {
+    const label = prop.title || key;
+    const value = config[key];
+    const empty = value === undefined || value === null || value === "" || (Array.isArray(value) && value.length === 0);
+    if (empty) {
+      if (required.has(key)) problems.push(`${label} is required.`);
+      continue;
+    }
+    if (prop.type === "string") {
+      if (typeof value !== "string" || !value.trim()) {
+        if (required.has(key)) problems.push(`${label} is required.`);
+      } else {
+        if (prop.maxLength !== undefined && value.trim().length > prop.maxLength) {
+          problems.push(`${label} exceeds ${prop.maxLength} characters.`);
+        }
+        if (prop.enum && !prop.enum.includes(value)) {
+          problems.push(`${label} must be one of ${prop.enum.join(", ")}.`);
+        }
+      }
+    } else if (prop.type === "integer" || prop.type === "number") {
+      const numeric = typeof value === "number" ? value : Number(value);
+      if (!Number.isFinite(numeric) || (prop.type === "integer" && !Number.isInteger(numeric))) {
+        problems.push(`${label} must be a valid ${prop.type}.`);
+      } else {
+        if (prop.minimum !== undefined && numeric < prop.minimum) {
+          problems.push(`${label} must be at least ${prop.minimum}.`);
+        }
+        if (prop.maximum !== undefined && numeric > prop.maximum) {
+          problems.push(`${label} must be at most ${prop.maximum}.`);
+        }
+      }
+    } else if (prop.type === "array") {
+      if (!Array.isArray(value)) {
+        problems.push(`${label} must be a list.`);
+      } else if (prop.maxItems !== undefined && value.length > prop.maxItems) {
+        problems.push(`${label} exceeds ${prop.maxItems} items.`);
+      }
+    }
+  }
   return problems;
 }
 
@@ -194,6 +293,17 @@ export function workflowIssues(steps: WorkflowTask[], library: LibraryTask[], qu
   const byId = new Map(library.map(task => [task.id, task]));
   const unavailable = (id: string) => !byId.has(id) || !canAddTask(byId.get(id)!);
   return steps.map((step, index) => {
+    if (step.step_kind === "capability") {
+      const definition = byId.get(step.id);
+      if (!definition || !canAddTask(definition)) {
+        return "Remove this step. Its capability is unavailable.";
+      }
+      const configProblems = capabilityConfigProblems(step, definition);
+      if (configProblems.length) return configProblems.join(" ");
+      const inputProblems = inputProblemsForStep(step, index, steps, byId);
+      if (inputProblems.length) return inputProblems.join(" ");
+      return null;
+    }
     if (unavailable(step.id)) return "Remove this step. Its task is missing or requires human review.";
     const condition = step.when;
     if (condition) {
@@ -257,6 +367,7 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
   const [addingInput, setAddingInput] = React.useState(false);
   const emptyDraft = { step: "", field: "", path: "", name: "", required: true };
   const [inputDraft, setInputDraft] = React.useState(emptyDraft);
+  const [arrayDrafts, setArrayDrafts] = React.useState<Record<string, string>>({});
   const active = selected === null ? undefined : tasks[selected];
   const [availability, setAvailability] = React.useState("all");
   const matches = library.filter(task =>
@@ -267,6 +378,7 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
   React.useEffect(() => {
     setAddingInput(false);
     setInputDraft(emptyDraft);
+    setArrayDrafts({});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selected]);
 
@@ -313,9 +425,40 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
   };
   const add = (task: LibraryTask) => {
     if (!canAddTask(task)) return;
+    if (task.step_kind === "capability") {
+      onChange([
+        ...tasks,
+        {
+          id: task.id,
+          name: task.name,
+          step_kind: "capability",
+          capability_id: task.capability_id || task.id,
+          provider_id: task.provider_id || "karen-jobs",
+          config: defaultConfigForSchema(task.inputSchema),
+        },
+      ]);
+      selectStep(tasks.length);
+      setCompactPanel("inspector");
+      return;
+    }
     onChange([...tasks, { id: task.id, name: task.name, primaryAgent: task.primaryAgent }]);
     selectStep(tasks.length);
     setCompactPanel("canvas");
+  };
+  const updateCapabilityConfigField = (fieldKey: string, value: unknown) => {
+    if (selected === null) return;
+    onChange(
+      tasks.map((step, index) => {
+        if (index !== selected) return step;
+        const nextConfig: Record<string, unknown> = { ...(step.config ?? {}) };
+        if (value === undefined || value === null || value === "" || (Array.isArray(value) && value.length === 0)) {
+          delete nextConfig[fieldKey];
+        } else {
+          nextConfig[fieldKey] = value;
+        }
+        return { ...step, config: nextConfig };
+      }),
+    );
   };
   const move = (offset: number) => {
     if (selected === null || selected + offset < 0 || selected + offset >= tasks.length) return;
@@ -333,6 +476,7 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
     const next = [...tasks];
     next.splice(selected + 1, 0, {
       ...tasks[selected],
+      ...(tasks[selected].config ? { config: { ...tasks[selected].config } } : {}),
       inputs: remapStepInputs(tasks[selected].inputs, step => step > selected ? step + 1 : step),
     });
     for (let index = selected + 2; index < next.length; index++) {
@@ -378,6 +522,9 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
   const typedBindingsSupported = capabilities.supports_typed_bindings;
   const activeProblems = !readOnly && active && selected !== null
     ? inputProblemsForStep(active, selected, tasks, byId) : [];
+  const activeCapabilityProblems = !readOnly && active && active.step_kind === "capability"
+    ? capabilityConfigProblems(active, definition) : [];
+  const activeIsCapability = active?.step_kind === "capability";
 
   return (
     <section aria-label="Workflow editor" className={`${styles.workspace} overflow-hidden rounded-xl border bg-card shadow-sm`}>
@@ -422,7 +569,7 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
         {!readOnly && <aside id={libraryPanelId} aria-label="Saved task library" className={`${styles.library} min-w-0 space-y-3 p-3`}>
           <div>
             <h4 className="flex items-center gap-2 text-sm font-semibold"><Layers className="h-4 w-4" /> Saved tasks</h4>
-            <p className="mt-1 text-xs text-muted-foreground">Choose an existing task definition to add to this sequence.</p>
+            <p className="mt-1 text-xs text-muted-foreground">Choose an existing task definition or executable capability to add to this sequence.</p>
           </div>
           <div className="relative">
             <Search className="absolute left-2.5 top-3 h-4 w-4 text-muted-foreground" />
@@ -442,6 +589,7 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
             <div className="space-y-2">
               {matches.map(task => <div key={task.id} className="rounded-lg border bg-background p-2.5">
                 <p className="break-words text-sm font-medium">{task.name}</p>
+                {task.step_kind === "capability" && <p className="break-words text-xs text-muted-foreground">Capability · {task.capability_id || task.id}</p>}
                 {task.primaryAgent && <p className="break-words text-xs text-muted-foreground">{task.primaryAgent}</p>}
                 {task.description && <p className="mt-1 line-clamp-2 break-words text-xs text-muted-foreground">{task.description}</p>}
                 {!!booleanFields(task).length && <p className="mt-1 break-words text-xs">Boolean outputs · {booleanFields(task).join(", ")}</p>}
@@ -469,22 +617,149 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
           <h4 className="text-sm font-semibold">Step inspector</h4>
           {active && selected !== null ? <>
             <p className="break-words text-sm font-medium">Step {selected + 1} · {active.name}</p>
-            <p className="text-xs text-muted-foreground">Agent: {active.primaryAgent || "Task default"}</p>
-            {!readOnly && definition && <div className="space-y-2 rounded-lg bg-muted/50 p-3 text-xs">
-              <p className="font-medium">Saved task instructions</p>
-              <p className="max-h-32 overflow-auto whitespace-pre-wrap break-words">{definition.primaryAgentInstructions || definition.description || definition.instructions || "No instructions shown"}</p>
-              {!!booleanFields(definition).length && <p className="break-words">Required boolean outputs · {booleanFields(definition).join(", ")}</p>}
-            </div>}
-            <div className="space-y-1">
-              <Label htmlFor="canvas-instructions">Step instructions</Label>
-              <Textarea id="canvas-instructions" readOnly={readOnly} rows={4} maxLength={4000} value={active.instructions || ""} onChange={e =>
-                onChange(tasks.map((task, index) => index === selected ? { ...task, instructions: e.target.value } : task))} />
-              <p className="text-xs text-muted-foreground">{readOnly ? "Instructions for the primary task." : "Leave blank to use the saved task instructions."}</p>
-            </div>
-            {!readOnly && active.instructions && <Button type="button" variant="outline" size="sm"
-              onClick={() => onChange(tasks.map((step, index) => index === selected ? { ...step, instructions: undefined } : step))}>
-              Use task defaults
-            </Button>}
+            {activeIsCapability ? (
+              <p className="break-words text-xs text-muted-foreground">Capability · {active.capability_id || active.id}</p>
+            ) : (
+              <p className="text-xs text-muted-foreground">Agent: {active.primaryAgent || "Task default"}</p>
+            )}
+            {activeIsCapability ? (
+              <div className="space-y-3" aria-label="Capability configuration">
+                {definition?.description && <p className="text-xs text-muted-foreground">{definition.description}</p>}
+                {definition?.inputSchema?.properties ? (
+                  Object.entries(definition.inputSchema.properties).map(([fieldKey, prop]) => {
+                    const isRequired = Boolean(definition.inputSchema?.required?.includes(fieldKey));
+                    const inputId = `capability-field-${fieldKey}`;
+                    const currentConfig = (active.config && typeof active.config === "object" ? active.config : {}) as Record<string, unknown>;
+                    const currentValue = currentConfig[fieldKey];
+                    const labelText = `${prop.title || fieldKey}${isRequired ? " *" : ""}`;
+
+                    if (prop.enum && prop.enum.length > 0) {
+                      return (
+                        <div key={fieldKey} className="space-y-1">
+                          <Label htmlFor={inputId}>{labelText}</Label>
+                          <select
+                            id={inputId}
+                            disabled={readOnly}
+                            className="w-full rounded-md border bg-background p-2 text-sm"
+                            value={typeof currentValue === "string" ? currentValue : ""}
+                            onChange={e => updateCapabilityConfigField(fieldKey, e.target.value)}
+                          >
+                            {!isRequired && <option value="">Default / none</option>}
+                            {prop.enum.map(option => (
+                              <option key={option} value={option}>{option}</option>
+                            ))}
+                          </select>
+                          {prop.description && <p className="text-xs text-muted-foreground">{prop.description}</p>}
+                        </div>
+                      );
+                    }
+
+                    if (prop.type === "integer" || prop.type === "number") {
+                      return (
+                        <div key={fieldKey} className="space-y-1">
+                          <Label htmlFor={inputId}>{labelText}</Label>
+                          <Input
+                            id={inputId}
+                            type="number"
+                            readOnly={readOnly}
+                            min={prop.minimum}
+                            max={prop.maximum}
+                            step={prop.type === "integer" ? 1 : "any"}
+                            value={currentValue === undefined || currentValue === null ? "" : String(currentValue)}
+                            onChange={e => {
+                              const raw = e.target.value.trim();
+                              if (!raw) {
+                                updateCapabilityConfigField(fieldKey, undefined);
+                                return;
+                              }
+                              const parsed = prop.type === "integer" ? Number.parseInt(raw, 10) : Number(raw);
+                              updateCapabilityConfigField(fieldKey, Number.isNaN(parsed) ? raw : parsed);
+                            }}
+                          />
+                          {prop.description && <p className="text-xs text-muted-foreground">{prop.description}</p>}
+                        </div>
+                      );
+                    }
+
+                    if (prop.type === "array") {
+                      const draftKey = `${selected}:${fieldKey}`;
+                      const arrayText = draftKey in arrayDrafts
+                        ? arrayDrafts[draftKey]
+                        : (Array.isArray(currentValue) ? currentValue.join(", ") : "");
+                      return (
+                        <div key={fieldKey} className="space-y-1">
+                          <Label htmlFor={inputId}>{labelText}</Label>
+                          <Input
+                            id={inputId}
+                            readOnly={readOnly}
+                            placeholder="example.com, news.example.org"
+                            value={arrayText}
+                            onChange={e => {
+                              const raw = e.target.value;
+                              setArrayDrafts(prev => ({ ...prev, [draftKey]: raw }));
+                              const entries = raw
+                                .split(/[,\n]/)
+                                .map(item => item.trim())
+                                .filter(Boolean);
+                              updateCapabilityConfigField(fieldKey, entries);
+                            }}
+                            onBlur={() => {
+                              setArrayDrafts(prev => {
+                                if (!(draftKey in prev)) return prev;
+                                const next = { ...prev };
+                                delete next[draftKey];
+                                return next;
+                              });
+                            }}
+                          />
+                          {prop.description && <p className="text-xs text-muted-foreground">{prop.description} (comma-separated)</p>}
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <div key={fieldKey} className="space-y-1">
+                        <Label htmlFor={inputId}>{labelText}</Label>
+                        <Input
+                          id={inputId}
+                          readOnly={readOnly}
+                          maxLength={prop.maxLength}
+                          required={isRequired}
+                          value={typeof currentValue === "string" ? currentValue : ""}
+                          onChange={e => updateCapabilityConfigField(fieldKey, e.target.value)}
+                        />
+                        {prop.description && <p className="text-xs text-muted-foreground">{prop.description}</p>}
+                      </div>
+                    );
+                  })
+                ) : (
+                  <p className="text-xs text-muted-foreground">Configuration schema unavailable for this capability.</p>
+                )}
+                {activeCapabilityProblems.length > 0 && (
+                  <p role="alert" className="break-words text-xs font-medium text-destructive">
+                    {activeCapabilityProblems.join(" ")}
+                  </p>
+                )}
+              </div>
+            ) : (
+              <>
+                {!readOnly && definition && <div className="space-y-2 rounded-lg bg-muted/50 p-3 text-xs">
+                  <p className="font-medium">Saved task instructions</p>
+                  <p className="max-h-32 overflow-auto whitespace-pre-wrap break-words">{definition.primaryAgentInstructions || definition.description || definition.instructions || "No instructions shown"}</p>
+                  {!!booleanFields(definition).length && <p className="break-words">Required boolean outputs · {booleanFields(definition).join(", ")}</p>}
+                </div>}
+                <div className="space-y-1">
+                  <Label htmlFor="canvas-instructions">Step instructions</Label>
+                  <Textarea id="canvas-instructions" readOnly={readOnly} rows={4} maxLength={4000} value={active.instructions || ""} onChange={e =>
+                    onChange(tasks.map((task, index) => index === selected ? { ...task, instructions: e.target.value } : task))} />
+                  <p className="text-xs text-muted-foreground">{readOnly ? "Instructions for the primary task." : "Leave blank to use the saved task instructions."}</p>
+                </div>
+                {!readOnly && active.instructions && <Button type="button" variant="outline" size="sm"
+                  onClick={() => onChange(tasks.map((step, index) => index === selected ? { ...step, instructions: undefined } : step))}>
+                  Use task defaults
+                </Button>}
+              </>
+            )}
             <div className="space-y-2">
               <Label>Step inputs</Label>
               {!!active.inputs?.length ? <ul className="space-y-2">
@@ -566,7 +841,7 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
                 {inputDraft.step !== "" && <p className="text-xs text-muted-foreground">The bound value flows into this step when the job runs; raw values are not stored.</p>}
               </div>}
             </div>
-            {active.when && <div className="space-y-1 break-words rounded-lg border-l-2 border-primary bg-muted/40 p-3 text-xs">
+            {!activeIsCapability && active.when && <div className="space-y-1 break-words rounded-lg border-l-2 border-primary bg-muted/40 p-3 text-xs">
               <p>When step {active.when.source_step + 1} returns <strong>{active.when.field} = {String(active.when.equals)}</strong>, run {active.name}.</p>
               <p>Otherwise run {alternate?.name || (active.else_task_id ? "the alternate task (details unavailable)" : "a task you choose below")}.</p>
               {alternate?.primaryAgent && <p>Alternate agent · {alternate.primaryAgent}</p>}
@@ -574,7 +849,7 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
               {!readOnly && active.instructions?.trim() && <p className="font-semibold">Your override applies to both tasks.</p>}
               {!readOnly && !effectiveConditionsEnabled && <Button type="button" variant="outline" size="sm" onClick={() => updateCondition(null)}>Remove condition</Button>}
             </div>}
-            {!readOnly && effectiveConditionsEnabled && <div className="space-y-2 rounded-lg border p-2">
+            {!activeIsCapability && !readOnly && effectiveConditionsEnabled && <div className="space-y-2 rounded-lg border p-2">
               <Label htmlFor="condition-source">Run condition</Label>
               <select id="condition-source" className="w-full rounded-md border bg-background p-2 text-sm"
                 disabled={referenced(selected) || (!sources.length && !active.when)} value={active.when ? String(active.when.source_step) : ""}
@@ -602,7 +877,7 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
                 <select id="condition-alternate" className="w-full rounded-md border bg-background p-2 text-sm" value={active.else_task_id || ""}
                   onChange={e => onChange(tasks.map((task, index) => index === selected ? { ...task, else_task_id: e.target.value } : task))}>
                   <option value="">Choose a saved task</option>
-                  {library.filter(canAddTask).map(task =>
+                  {library.filter(task => task.step_kind !== "capability" && canAddTask(task)).map(task =>
                     <option key={task.id} value={task.id}>{task.name}</option>)}
                 </select>
               </>}
@@ -610,7 +885,7 @@ export function JobWorkflowCanvas({ tasks, library, libraryState, onChange, onRe
                 ? "A later step depends on this step through a condition or an input binding. Remove that dependency before changing this step."
                 : "Choose an earlier unconditional task with a required boolean output to branch."}</p>
             </div>}
-            {!readOnly && !conditionsEnabled && <p className="text-xs text-muted-foreground">
+            {!activeIsCapability && !readOnly && !conditionsEnabled && <p className="text-xs text-muted-foreground">
               Conditional steps are unavailable until the task runtime produces verified structured output.
             </p>}
             {!readOnly && <div className="flex flex-wrap gap-1">

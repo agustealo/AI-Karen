@@ -64,6 +64,17 @@ from ai_karen_engine.services.automation.job_templates import (
     parse_job_template_document,
     render_template_to_job_request,
 )
+from ai_karen_engine.services.automation.workflow_capabilities import (
+    WORKFLOW_PROVIDER_ID,
+    WorkflowCapabilityUnavailable,
+    evaluate_search_capability_eligibility,
+    execute_workflow_capability,
+    is_known_workflow_capability,
+    normalize_workflow_capability_config,
+    validate_workflow_capability_bindings,
+    workflow_capability_display_name,
+    workflow_capability_output_contract,
+)
 
 
 class JobNotFoundError(LookupError):
@@ -104,8 +115,14 @@ logger = logging.getLogger(__name__)
 class JobService:
     """Canonical product-level owner for durable multi-step automation jobs."""
 
-    def __init__(self, repository: Optional[SqlAutomationRepository] = None) -> None:
+    def __init__(
+        self,
+        repository: Optional[SqlAutomationRepository] = None,
+        *,
+        plugin_service: Optional[Any] = None,
+    ) -> None:
         self._repository = repository or get_automation_repository()
+        self._plugin_service = plugin_service
 
     @staticmethod
     def _user(user_context: Any) -> UserData:
@@ -148,6 +165,20 @@ class JobService:
         hydrated_steps: List[Dict[str, Any]] = []
         for raw_step in record.get("tasks") or []:
             step = raw_step if isinstance(raw_step, dict) else {}
+            if step.get("step_kind") == "capability":
+                capability_id = str(step.get("capability_id") or "").strip()
+                config = dict(step.get("config") or {}) if isinstance(step.get("config"), dict) else {}
+                hydrated_steps.append({
+                    "step_kind": "capability",
+                    "capability_id": capability_id or None,
+                    "provider_id": str(step.get("provider_id") or WORKFLOW_PROVIDER_ID),
+                    "config": config,
+                    "name": workflow_capability_display_name(capability_id) if capability_id else "Unavailable capability",
+                    "primaryAgent": None,
+                    "instructions": None,
+                    **({"inputs": step.get("inputs")} if step.get("inputs") else {}),
+                })
+                continue
             task_id = str(step.get("task_id") or "").strip()
             task = (
                 await self._repository.get_task(
@@ -274,10 +305,61 @@ class JobService:
         raw_tasks = list(job_data.get("tasks") or [])
         contracts: List[Dict[str, Any]] = []
         if not raw_tasks:
-            raise ValueError("Job must contain at least one saved task step")
+            raise ValueError("Job must contain at least one workflow step")
         for index, raw_step in enumerate(raw_tasks):
             if not isinstance(raw_step, dict):
                 raise ValueError(f"Job step {index + 1} must be an object")
+            step_kind = str(raw_step.get("step_kind") or "task").strip()
+            if step_kind == "capability":
+                if raw_step.get("task_id") is not None:
+                    raise ValueError(f"Job step {index + 1} capability step cannot specify task_id")
+                if raw_step.get("when") is not None or raw_step.get("else_task_id") is not None:
+                    raise ValueError(f"Job step {index + 1} capability step does not support conditional alternate tasks")
+                capability_id = str(raw_step.get("capability_id") or "").strip()
+                if not is_known_workflow_capability(capability_id):
+                    raise ValueError(f"Job step {index + 1} references an unsupported capability")
+                provider_id = str(raw_step.get("provider_id") or WORKFLOW_PROVIDER_ID).strip()
+                if provider_id != WORKFLOW_PROVIDER_ID:
+                    raise ValueError(f"Job step {index + 1} references an unsupported workflow provider")
+                normalized_config = normalize_workflow_capability_config(
+                    capability_id, raw_step.get("config"),
+                )
+                eligibility = await evaluate_search_capability_eligibility(
+                    user, plugin_service=self._plugin_service,
+                )
+                if not eligibility.supported:
+                    raise WorkflowCapabilityUnavailable(
+                        eligibility.reason_code or "capability_unavailable",
+                        eligibility.reason or f"Job step {index + 1} capability is unavailable",
+                    )
+                contracts.append(workflow_capability_output_contract(capability_id))
+                try:
+                    step_inputs = normalize_step_inputs(
+                        raw_step.get("inputs"), step_index=index,
+                        step_contracts=contracts,
+                    )
+                    validate_workflow_capability_bindings(capability_id, step_inputs)
+                except (JobBindingError, ValueError) as exc:
+                    raise ValueError(str(exc)) from exc
+                for binding in step_inputs:
+                    source_step = int(binding["source"]["step"])
+                    if raw_tasks[source_step].get("when") is not None:
+                        raise ValueError(
+                            f"Job step {index + 1} input {binding['name']!r} cannot bind "
+                            "from a conditional step; its output contract depends on the branch"
+                        )
+                normalized_tasks.append({
+                    "step_kind": "capability",
+                    "provider_id": WORKFLOW_PROVIDER_ID,
+                    "capability_id": capability_id,
+                    "config": normalized_config,
+                    **({"inputs": step_inputs} if step_inputs else {}),
+                })
+                continue
+            if step_kind != "task":
+                raise ValueError(f"Job step {index + 1} has an unsupported step_kind")
+            if raw_step.get("capability_id") is not None or raw_step.get("config") is not None:
+                raise ValueError(f"Job step {index + 1} saved task cannot specify capability_id or config")
             task_id = str(raw_step.get("task_id") or "").strip()
             if not task_id:
                 raise ValueError(
@@ -415,6 +497,10 @@ class JobService:
         ]
         if not raw_steps:
             raise JobTemplateExportUnavailable("Job has no steps to export")
+        if any(step.get("step_kind") == "capability" for step in raw_steps):
+            raise JobTemplateExportUnavailable(
+                "Jobs containing capability steps cannot be exported as task-only templates yet"
+            )
 
         resolved_name_ids: Dict[str, str] = {}
 
@@ -520,6 +606,14 @@ class JobService:
         owned = await self._repository.get_job(job_id, tenant_id, created_by=owner_id)
         if owned is None:
             raise JobNotFoundError("Job not found")
+        if not require_session and any(
+            isinstance(step, dict) and step.get("step_kind") == "capability"
+            for step in (owned.get("tasks") or [])
+        ):
+            raise WorkflowCapabilityUnavailable(
+                "scheduled_capability_unqualified",
+                "Scheduled execution of capability steps is not yet qualified; run manually in Automation Studio.",
+            )
         lease_seconds, heartbeat_seconds = owned_execution_claim_settings()
         claim_token = str(uuid.uuid4())
         request_id = f"job:{idempotency_key}"
@@ -555,25 +649,62 @@ class JobService:
             steps = job.get("tasks") or []
             if not steps:
                 raise JobExecutionError("Job has no executable steps")
+            if not require_session and any(
+                isinstance(step, dict) and step.get("step_kind") == "capability"
+                for step in steps
+            ):
+                raise WorkflowCapabilityUnavailable(
+                    "scheduled_capability_unqualified",
+                    "Scheduled execution of capability steps is not yet qualified; run manually in Automation Studio.",
+                )
 
-            async def resolve_step(index: int, step: Dict[str, Any]) -> tuple[str, Dict[str, Any], Dict[str, Any]]:
+            async def resolve_step(index: int, step: Dict[str, Any]) -> tuple[str, str, Dict[str, Any], Dict[str, Any]]:
+                step_kind = str(step.get("step_kind") or "task").strip()
+                if step_kind == "capability":
+                    capability_id = str(step.get("capability_id") or "").strip()
+                    if not is_known_workflow_capability(capability_id):
+                        raise JobExecutionError(f"Job step {index + 1} references an unsupported capability")
+                    try:
+                        normalized_config = normalize_workflow_capability_config(
+                            capability_id, step.get("config"),
+                        )
+                        validate_workflow_capability_bindings(
+                            capability_id, step.get("inputs") or [],
+                        )
+                    except ValueError as exc:
+                        raise JobExecutionError(str(exc)) from exc
+                    eligibility = await evaluate_search_capability_eligibility(
+                        user, plugin_service=self._plugin_service,
+                    )
+                    if not eligibility.supported:
+                        raise WorkflowCapabilityUnavailable(
+                            eligibility.reason_code or "capability_unavailable",
+                            eligibility.reason or f"Job step {index + 1} capability is unavailable",
+                        )
+                    contract = copy.deepcopy(
+                        validate_contract(workflow_capability_output_contract(capability_id))
+                    )
+                    return "capability", capability_id, {"config": normalized_config}, contract
+
                 task_id = str(step.get("task_id") or "").strip()
                 if not task_id:
                     raise JobExecutionError(f"Job step {index + 1} has no saved task definition reference")
                 saved_task = await self._repository.get_task(task_id, tenant_id, created_by=owner_id)
                 if saved_task is None:
                     raise JobExecutionError(f"Job step {index + 1} task is unavailable")
-                return task_id, saved_task, self._validate_unattended_step(saved_task, index)
+                return "task", task_id, saved_task, self._validate_unattended_step(saved_task, index)
 
-            # Check every step before any AI-bearing dispatch. Then re-resolve
-            # at each step because saved definitions can change during the job.
+            # Check every step before any AI-bearing or network dispatch. Then
+            # re-resolve at each step because definitions and policy can change.
             contracts = []
             for index, step in enumerate(steps):
-                _, _, contract = await resolve_step(index, step)
+                step_kind, _, _, contract = await resolve_step(index, step)
                 contracts.append(contract)
                 condition = validate_job_condition(step.get("when"), index, steps, contracts)
                 alternate = str(step.get("else_task_id") or "").strip()
                 if condition is not None:
+                    if step_kind == "capability":
+                        raise JobExecutionError("Capability steps do not support conditional alternate tasks")
                     await resolve_step(index, {"task_id": alternate})
                 elif alternate:
                     raise JobExecutionError("Alternate task requires a condition")
@@ -581,8 +712,8 @@ class JobService:
             observed_results: Dict[int, Any] = {}
             accepted_steps: set[int] = set()
             for index, step in enumerate(steps):
-                # Check authority again before each AI-bearing step. This is
-                # not a grant of tool permissions or a new session witness.
+                # Check authority again before each step. This is not a grant
+                # of tool permissions or a new session witness.
                 if not await renew():
                     raise JobClaimLost("Job execution lost its durable ownership")
                 condition = validate_job_condition(step.get("when"), index, steps, contracts)
@@ -594,9 +725,8 @@ class JobService:
                         raise JobExecutionError(str(exc)) from exc
                     if not matches:
                         chosen = {**step, "task_id": step["else_task_id"]}
-                task_id, saved_task, contract = await resolve_step(index, chosen)
+                step_kind, step_ref, step_target, contract = await resolve_step(index, chosen)
                 contracts[index] = contract
-                step_name = str(saved_task.get("name") or f"Step {index + 1}")
                 try:
                     bound_inputs, binding_receipts = resolve_step_inputs(
                         step.get("inputs") or [], results=observed_results,
@@ -606,16 +736,16 @@ class JobService:
                     raise JobExecutionError(
                         f"Job step {index + 1} input binding failed: {exc}"
                     ) from exc
-                # Preserve the saved Task Definition as the source of truth while
-                # giving this job step a distinct runtime identity.
-                inline_task = dict(saved_task)
-                inline_task["id"] = f"{job_id}:step:{index}"
-                inline_task["tenant_id"] = tenant_id
-                inline_task["created_by"] = owner_id
-                inline_task["verificationContract"] = copy.deepcopy(contract)
-                instructions = str(step.get("instructions") or "").strip()
-                if instructions:
-                    inline_task["primaryAgentInstructions"] = instructions
+                if step_kind == "capability" and bound_inputs:
+                    try:
+                        effective = {**step_target["config"], **bound_inputs}
+                        step_target = {
+                            "config": normalize_workflow_capability_config(step_ref, effective)
+                        }
+                    except ValueError as exc:
+                        raise JobExecutionError(
+                            f"Job step {index + 1} bound capability input is invalid: {exc}"
+                        ) from exc
                 correlation_id = f"job:{claim_token}:step:{index}"
                 # Reuse the verifier's canonical contract commitment. This
                 # empty-observation assessment is not an execution result and
@@ -629,7 +759,7 @@ class JobService:
                 try:
                     dispatched = await self._repository.record_job_step(
                         job_id, tenant_id, created_by=owner_id, claim_token=claim_token,
-                        step_index=index, phase="dispatch", task_definition_id=task_id, authorize_start=authorize,
+                        step_index=index, phase="dispatch", task_definition_id=step_ref, authorize_start=authorize,
                         verification_contract_sha256=contract_hash,
                     )
                 except AutomationTaskExecutionForbidden:
@@ -640,6 +770,99 @@ class JobService:
                     raise JobClaimLost("Job step dispatch evidence unavailable") from exc
                 if not dispatched:
                     raise JobClaimLost("Job step dispatch lost its durable ownership")
+
+                if step_kind == "capability":
+                    step_name = workflow_capability_display_name(step_ref)
+                    capability_error: Optional[WorkflowCapabilityUnavailable] = None
+                    try:
+                        outcome = await execute_workflow_capability(
+                            capability_id=step_ref,
+                            config=step_target["config"],
+                            user=user,
+                            correlation_id=correlation_id,
+                            session_id=(context.session_id if context is not None else None),
+                            bound_inputs=bound_inputs or None,
+                            plugin_service=self._plugin_service,
+                        )
+                    except WorkflowCapabilityUnavailable as exc:
+                        capability_error = exc
+                        from ai_karen_engine.services.automation.workflow_capabilities import (
+                            CapabilityStepOutcome,
+                        )
+                        outcome = CapabilityStepOutcome(
+                            correlation_id=correlation_id,
+                            status="error",
+                            success=False,
+                            answer="",
+                            degraded=True,
+                            degradation_reason=exc.reason_code,
+                        )
+                    if outcome.correlation_id != correlation_id:
+                        raise JobClaimLost("Job step runtime identity could not be established")
+                    verification = job_machine_verification_receipt(assess_structured_output(
+                        contract, outcome.structured_content,
+                        runtime_status=outcome.status,
+                        degraded=bool(outcome.degraded),
+                    ))
+                    accepted = outcome.success and verification["status"] != "failed"
+                    try:
+                        observed = await self._repository.record_job_step(
+                            job_id, tenant_id, created_by=owner_id, claim_token=claim_token,
+                            step_index=index, phase="observed", task_definition_id=step_ref,
+                            runtime_status=outcome.status, runtime_completed=outcome.success,
+                            machine_verification=verification,
+                            input_bindings=binding_receipts,
+                        )
+                    except Exception as exc:
+                        raise JobClaimLost("Job step result evidence unavailable") from exc
+                    if not observed:
+                        raise JobClaimLost("Job step result lost its durable ownership")
+                    unresolved_step = False
+                    results.append({
+                        "step": step_name,
+                        "step_kind": "capability",
+                        "task_definition_id": step_ref,
+                        "capability_id": step_ref,
+                        "success": outcome.success,
+                        "accepted": accepted,
+                        "machine_verification": verification,
+                        "runtime_task_id": outcome.correlation_id,
+                        "status": outcome.status,
+                        "response": outcome.answer if outcome.success else None,
+                        "degraded": bool(outcome.degraded),
+                        "degradation_reason": outcome.degradation_reason,
+                        "actual_provider": bounded_evidence_ref(outcome.actual_provider),
+                        "actual_model": None,
+                        "source_count": len(outcome.sources),
+                        "citation_count": len(outcome.citations),
+                        "sources": [bounded_source_ref(item) for item in outcome.sources[:20]],
+                        "input_bindings": binding_receipts,
+                    })
+                    if capability_error is not None:
+                        raise capability_error
+                    if not outcome.success:
+                        raise JobExecutionError(f"Job step {index + 1} did not complete")
+                    observed_results[index] = outcome
+                    if accepted:
+                        accepted_steps.add(index)
+                    if accepted and verification["status"] == "passed" and isinstance(outcome.structured_content, dict):
+                        observed_outputs[index] = copy.deepcopy(outcome.structured_content)
+                    if not accepted:
+                        raise JobVerificationFailed(f"Job step {index + 1} failed its required machine verification.")
+                    continue
+
+                saved_task = step_target
+                step_name = str(saved_task.get("name") or f"Step {index + 1}")
+                # Preserve the saved Task Definition as the source of truth while
+                # giving this job step a distinct runtime identity.
+                inline_task = dict(saved_task)
+                inline_task["id"] = f"{job_id}:step:{index}"
+                inline_task["tenant_id"] = tenant_id
+                inline_task["created_by"] = owner_id
+                inline_task["verificationContract"] = copy.deepcopy(contract)
+                instructions = str(step.get("instructions") or "").strip()
+                if instructions:
+                    inline_task["primaryAgentInstructions"] = instructions
                 runtime_kwargs = {
                     "user": user, "request_id": correlation_id,
                     "correlation_id": correlation_id,
@@ -680,7 +903,7 @@ class JobService:
                 try:
                     observed = await self._repository.record_job_step(
                         job_id, tenant_id, created_by=owner_id, claim_token=claim_token,
-                        step_index=index, phase="observed", task_definition_id=task_id,
+                        step_index=index, phase="observed", task_definition_id=step_ref,
                         runtime_status=runtime_result.status.value, runtime_completed=success,
                         machine_verification=verification,
                         input_bindings=binding_receipts,
@@ -692,7 +915,7 @@ class JobService:
                 unresolved_step = False
                 results.append({
                     "step": step_name,
-                    "task_definition_id": task_id,
+                    "task_definition_id": step_ref,
                     "success": success,
                     "accepted": accepted,
                     "machine_verification": verification,

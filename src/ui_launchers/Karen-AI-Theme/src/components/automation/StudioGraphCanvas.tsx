@@ -87,7 +87,7 @@ export function buildStudioProjection(
       data: {
         stepIndex: idx,
         title: task.name,
-        agent: task.primaryAgent,
+        agent: task.step_kind === "capability" ? "Governed capability" : task.primaryAgent,
         inputCount: task.inputs?.length ?? 0,
         inputNames: (task.inputs ?? []).map((input) => input.name),
         conditionSummary: task.when
