@@ -14,6 +14,7 @@ import { Workflow, PlusCircle, Trash2, Info, Play, Bot, Network, CalendarClock, 
 import { JobScheduleDialog } from "@/components/automation/JobScheduleDialog";
 import { JobTemplateImportDialog, isSupportedTemplateVersion } from "@/components/automation/JobTemplateImportDialog";
 import { JobWorkflowCanvas, workflowIssues, type WorkflowTask, type JobCondition, type JobStepInput, type LibraryTask } from "@/components/automation/JobWorkflowCanvas";
+import { StudioWorkflowToolbar } from "@/components/automation/StudioWorkflowToolbar";
 import { JobLastRunRecord, type JobBindingReceipt, type JobStepResult } from "@/components/automation/JobLastRunRecord";
 import { activeTaskProvider, activeWorkflowProvider, fetchAutomationProviders, workflowCapabilitiesFor, type AutomationProviderState } from "@/components/automation/providerContracts";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -372,6 +373,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
   };
 
   const handleExecuteJob = async (id: string, retryKey?: string) => {
+    if (savedActionBlocked(id)) return;
     if (!principal || !verifiedJobs) {
       setErrorMsg("Sign in to manage jobs.");
       return;
@@ -426,6 +428,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
   };
 
   const handleExportTemplate = async (job: Job) => {
+    if (savedActionBlocked(job.id)) return;
     if (!verifiedJobs || !scope || !isWorkspaceCurrent()) return;
     const key = runKey(job.id);
     if (exporting.current.size || exportPreviewRef.current) return;
@@ -593,6 +596,15 @@ function PrincipalJobsPage({ auth, principalScope }: {
     (editName !== studioJob.name ||
       editDescription !== studioJob.description ||
       JSON.stringify(editTasks) !== JSON.stringify(jobTasksToWorkflow(studioJob))));
+
+  function savedActionBlocked(id: string) {
+    return studioJob?.id === id && (isStudioEditDirty || !!editConflict || editorBusy);
+  }
+
+  function openSavedSchedule(job: Job) {
+    if (savedActionBlocked(job.id) || !verifiedJobs || !scope || !isWorkspaceCurrent()) return;
+    setScheduleTarget({ job, scope });
+  }
 
   const invalidEditSteps = !verifiedTasks || !editTasks.length ||
     workflowIssues(editTasks, visibleTasks, conditionsQualified).some(Boolean);
@@ -838,20 +850,65 @@ function PrincipalJobsPage({ auth, principalScope }: {
 
         {studioJob && isWorkspaceCurrent() ? (
           <section aria-label={canEditStudioJob ? "Editable workflow studio" : "Read-only workflow studio"} className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/40 px-4 py-2.5 text-sm">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-semibold">{studioJob.name}</span>
-                {isStudioEditDirty && <Badge variant="secondary">Unsaved changes</Badge>}
-                {!canEditStudioJob && (
-                  <span className="text-xs text-muted-foreground">
-                    {studioJob.status === "Running" || studioJob.status === "Abandoned"
-                      ? "Read-only while execution is active or unreconciled."
-                      : "Read-only workflow — editing is unavailable for this provider or revision."}
-                  </span>
-                )}
-              </div>
-              <Badge variant="outline">{canEditStudioJob ? `Revision ${studioJob.revision}` : "Read-only"}</Badge>
-            </div>
+            <StudioWorkflowToolbar
+              mode={canEditStudioJob ? "edit" : "readonly"}
+              name={canEditStudioJob ? editName : studioJob.name}
+              description={canEditStudioJob ? editDescription : studioJob.description}
+              nameInputId="edit-job-name"
+              descriptionInputId="edit-job-desc"
+              revision={studioJob.revision}
+              isDirty={isStudioEditDirty}
+              isBusy={editorBusy}
+              isRunning={pendingRuns.has(runKey(studioJob.id)) || studioJob.status === "Running"}
+              hasConflict={!!editConflict}
+              hasInvalidSteps={invalidEditSteps}
+              statusNote={
+                !canEditStudioJob
+                  ? studioJob.status === "Running" || studioJob.status === "Abandoned"
+                    ? "Read-only while execution is active or unreconciled."
+                    : "Read-only workflow — editing is unavailable for this provider or revision."
+                  : undefined
+              }
+              saveLabel={editorActivity === "saving" ? "Saving changes…" : "Save changes"}
+              saveDisabled={editorBusy || !!editConflict || !isStudioEditDirty || !editName.trim() || !editDescription.trim() || invalidEditSteps}
+              canRun={
+                !editorBusy &&
+                !editConflict &&
+                !pendingRuns.has(runKey(studioJob.id)) &&
+                studioJob.status !== "Running" &&
+                studioJob.status !== "Abandoned" &&
+                !studioJob.tasks?.some(task => task.review_required || !task.task_id)
+              }
+              canSchedule={
+                !editorBusy &&
+                !editConflict &&
+                Boolean(verifiedJobs && scope && user?.tenant_id && user.user_id) &&
+                !studioJob.tasks?.some(task => task.review_required || !task.task_id)
+              }
+              canExport={
+                !editorBusy &&
+                !editConflict &&
+                pendingExports.size === 0 &&
+                !exportPreview &&
+                !studioJob.tasks?.some(task => !task.task_id)
+              }
+              canImport={Boolean(verifiedTasks)}
+              canDelete={
+                !editorBusy &&
+                !pendingRuns.has(runKey(studioJob.id)) &&
+                studioJob.status !== "Running" &&
+                studioJob.status !== "Abandoned"
+              }
+              onNameChange={(value) => { if (isWorkspaceCurrent() && !editorRequest.current && !deleting.current) setEditName(value); }}
+              onDescriptionChange={(value) => { if (isWorkspaceCurrent() && !editorRequest.current && !deleting.current) setEditDescription(value); }}
+              onSave={() => void handleStudioRequest("saving")}
+              onRun={() => void handleExecuteJob(studioJob.id)}
+              onSchedule={() => openSavedSchedule(studioJob)}
+              onExport={() => void handleExportTemplate(studioJob)}
+              onImport={() => setImportOpen(true)}
+              onNewDraft={openNewDraft}
+              onDelete={() => void handleDeleteJob(studioJob.id)}
+            />
             {editConflict && (
               <Alert variant="destructive">
                 <AlertTitle>{editConflict.kind === "revision" ? "Revision conflict" : "Reload required"}</AlertTitle>
@@ -862,18 +919,6 @@ function PrincipalJobsPage({ auth, principalScope }: {
                   </Button>
                 </AlertDescription>
               </Alert>
-            )}
-            {canEditStudioJob && (
-              <div className="grid gap-3 rounded-xl border bg-card p-3 sm:gap-4 sm:p-4 lg:grid-cols-2">
-                <div className="space-y-1">
-                  <Label htmlFor="edit-job-name">Job name</Label>
-                  <Input id="edit-job-name" value={editName} disabled={editorBusy} onChange={(e) => { if (isWorkspaceCurrent() && !editorRequest.current && !deleting.current) setEditName(e.target.value); }} />
-                </div>
-                <div className="space-y-1">
-                  <Label htmlFor="edit-job-desc">Description</Label>
-                  <Textarea id="edit-job-desc" rows={1} className="min-h-[38px]" value={editDescription} disabled={editorBusy} onChange={(e) => { if (isWorkspaceCurrent() && !editorRequest.current && !deleting.current) setEditDescription(e.target.value); }} />
-                </div>
-              </div>
             )}
             <fieldset disabled={editorBusy} className="min-w-0">
               <JobWorkflowCanvas
@@ -888,20 +933,6 @@ function PrincipalJobsPage({ auth, principalScope }: {
                 onRetry={() => void fetchTasks()}
               />
             </fieldset>
-            {canEditStudioJob && (
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs text-muted-foreground">
-                  Saving updates this workflow in place without altering existing schedules.
-                </span>
-                <Button
-                  type="button"
-                  onClick={() => void handleStudioRequest("saving")}
-                  disabled={editorBusy || !!editConflict || !isStudioEditDirty || !editName.trim() || !editDescription.trim() || invalidEditSteps}
-                >
-                  {editorActivity === "saving" ? "Saving changes…" : "Save changes"}
-                </Button>
-              </div>
-            )}
             {!!studioJob.last_results?.length && (
               <div className="rounded-xl border bg-card">
                 <div className="flex items-center justify-between px-4 py-2.5">
@@ -926,29 +957,36 @@ function PrincipalJobsPage({ auth, principalScope }: {
             )}
           </section>
         ) : (
-        <section aria-label="New workflow studio" className="space-y-3 sm:space-y-4">
-          <div className="grid gap-3 rounded-xl border bg-card p-3 sm:gap-4 sm:p-4 lg:grid-cols-2">
-            <div className="space-y-1">
-              <Label htmlFor="job-name">Job name</Label>
-              <Input id="job-name" placeholder="e.g. Daily content pipeline" value={formOwner === principal ? jobName : ""} disabled={creatingOwners.has(principal)} onChange={e => { if (isWorkspaceCurrent() && !creating.current.has(principal)) setJobName(e.target.value); }} />
-            </div>
-            <div className="space-y-1">
-              <Label htmlFor="job-desc">Description</Label>
-              <Textarea id="job-desc" rows={1} className="min-h-[38px]" placeholder="Describe the goal of this job." value={formOwner === principal ? jobDescription : ""} disabled={creatingOwners.has(principal)} onChange={e => { if (isWorkspaceCurrent() && !creating.current.has(principal)) setJobDescription(e.target.value); }} />
-            </div>
-          </div>
-          <fieldset disabled={creatingOwners.has(principal)} className="min-w-0 space-y-3 sm:space-y-4">
+        <section aria-label="New workflow studio" className="space-y-3">
+          <StudioWorkflowToolbar
+            mode="new"
+            name={formOwner === principal ? jobName : ""}
+            description={formOwner === principal ? jobDescription : ""}
+            nameInputId="job-name"
+            descriptionInputId="job-desc"
+            isDirty={hasNewDraft}
+            isBusy={creatingOwners.has(principal)}
+            isRunning={false}
+            hasConflict={false}
+            hasInvalidSteps={invalidSteps}
+            saveLabel={creatingOwners.has(principal) ? "Saving…" : "Save job definition"}
+            saveDisabled={!principal || !verifiedTasks || formOwner !== principal || !visibleJobTasks.length || !jobName.trim() || !jobDescription.trim() || invalidSteps || creatingOwners.has(principal)}
+            canRun={false}
+            canSchedule={false}
+            canExport={false}
+            canImport={Boolean(verifiedTasks)}
+            canDelete={false}
+            onNameChange={(value) => { if (isWorkspaceCurrent() && !creating.current.has(principal)) setJobName(value); }}
+            onDescriptionChange={(value) => { if (isWorkspaceCurrent() && !creating.current.has(principal)) setJobDescription(value); }}
+            onSave={() => void handleCreateJob()}
+            onImport={() => setImportOpen(true)}
+          />
+          <fieldset disabled={creatingOwners.has(principal)} className="min-w-0">
             <JobWorkflowCanvas key={principal} tasks={visibleJobTasks} library={visibleTasks} conditionsEnabled={conditionsQualified}
               capabilities={activeCapabilities}
               libraryState={isTasksLoading || isAuthLoading ? "loading" : verifiedTasks ? "ready" : "unavailable"}
               onRetry={() => void fetchTasks()}
               onChange={next => { if (isWorkspaceCurrent() && !creating.current.has(principal) && principalRef.current === principal && formOwner === principal && verifiedTasks) setNewJobTasks(next); }} />
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs text-muted-foreground">Saving creates a manual workflow; it does not schedule or run it.</span>
-              <Button onClick={() => void handleCreateJob()} disabled={!principal || !verifiedTasks || formOwner !== principal || !visibleJobTasks.length || !jobName.trim() || !jobDescription.trim() || invalidSteps || creatingOwners.has(principal)}>
-                <PlusCircle className="mr-2 h-4 w-4" /> {creatingOwners.has(principal) ? "Saving…" : "Save job definition"}
-              </Button>
-            </div>
           </fieldset>
         </section>
         )}
@@ -986,13 +1024,10 @@ function PrincipalJobsPage({ auth, principalScope }: {
                     </div>
                     <div className="flex flex-wrap items-center gap-1">
                         <Button variant="ghost" size="icon" aria-label={`Schedule job ${job.name}`}
-                          disabled={job.tasks?.some(task => task.review_required || !task.task_id) || !user?.tenant_id || !user.user_id}
-                          onClick={() => {
-                            if (!verifiedJobs || !scope || !isWorkspaceCurrent()) return;
-                            setScheduleTarget({ job, scope });
-                          }}><CalendarClock className="h-4 w-4" /></Button>
+                          disabled={savedActionBlocked(job.id) || job.tasks?.some(task => task.review_required || !task.task_id) || !user?.tenant_id || !user.user_id}
+                          onClick={() => openSavedSchedule(job)}><CalendarClock className="h-4 w-4" /></Button>
                         <Button variant="ghost" size="icon" aria-label={`Export template ${job.name}`}
-                          disabled={pendingExports.size > 0 || !!exportPreview || job.tasks?.some(task => !task.task_id)}
+                          disabled={savedActionBlocked(job.id) || pendingExports.size > 0 || !!exportPreview || job.tasks?.some(task => !task.task_id)}
                           onClick={() => void handleExportTemplate(job)}>
                           <Download className="h-4 w-4" />
                         </Button>
@@ -1001,7 +1036,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
                         <Button variant="ghost" size="icon" aria-label={`View workflow ${job.name}`}
                           onClick={() => setPreviewId(job.id)}><Network className="h-4 w-4" /></Button>
                         <Button variant="ghost" size="icon" aria-label={`Run job ${job.name}`}
-                          disabled={editorBusy || pendingRuns.has(runKey(job.id)) || job.status === "Running" || job.status === "Abandoned" || job.tasks?.some(task => task.review_required || !task.task_id)}
+                          disabled={savedActionBlocked(job.id) || editorBusy || pendingRuns.has(runKey(job.id)) || job.status === "Running" || job.status === "Abandoned" || job.tasks?.some(task => task.review_required || !task.task_id)}
                           onClick={() => handleExecuteJob(job.id)}>
                           <Play className="h-4 w-4 text-muted-foreground hover:text-green-500" />
                         </Button>
@@ -1113,7 +1148,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
                   {runNotice.retryKey && verifiedJobs &&
                     jobs.some(job => job.id === runNotice.jobId && !["Running", "Abandoned"].includes(job.status ?? "")) && (
                       <Button variant="outline" size="sm"
-                        disabled={pendingRuns.has(runKey(runNotice.jobId))}
+                        disabled={savedActionBlocked(runNotice.jobId) || pendingRuns.has(runKey(runNotice.jobId))}
                         onClick={() => {
                           if (isCurrentApiPrincipalScope(runNotice.scope)) {
                             void handleExecuteJob(runNotice.jobId, runNotice.retryKey);
