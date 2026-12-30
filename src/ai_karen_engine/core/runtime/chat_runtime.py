@@ -875,9 +875,25 @@ class ChatRuntime:
         return snapshot
 
     @staticmethod
+    def _is_user_model_switching_allowed(request: ChatExecutionRequest) -> bool:
+        """Return whether the caller may override workspace default model selection."""
+        from ai_karen_engine.services.formatting.settings_manager import get_settings_manager
+
+        if bool(get_settings_manager().get_setting("llm_providers.allow_user_model_switching", True)):
+            return True
+        try:
+            principal = request.context.require_authenticated_user()
+            user_roles = set(getattr(principal, "roles", None) or [])
+        except Exception:
+            return False
+        return bool(user_roles & {"admin", "super_admin"})
+
+    @staticmethod
     async def _apply_personal_model_settings(request: ChatExecutionRequest) -> bool:
         """Resolve the durable account preference as a routing hint, not a grant."""
         if request.preferred_provider or request.preferred_model:
+            return False
+        if not ChatRuntime._is_user_model_switching_allowed(request):
             return False
         try:
             principal = request.context.require_authenticated_user()
@@ -943,9 +959,15 @@ class ChatRuntime:
         self, request: ChatExecutionRequest
     ) -> None:
         """Apply durable PostgreSQL tenant defaults first, then deployment defaults."""
-        if request.model_connection_scope != "shared" or request.preferred_provider or request.preferred_model:
+        if request.model_connection_scope != "shared":
             return
-        if await self._apply_personal_model_settings(request):
+        if not self._is_user_model_switching_allowed(request):
+            request.preferred_provider = None
+            request.preferred_model = None
+            request.metadata["model_selection_policy"] = "workspace_default_enforced"
+        elif request.preferred_provider or request.preferred_model:
+            return
+        elif await self._apply_personal_model_settings(request):
             return
         raw_tenant = str(getattr(getattr(request, "context", None), "tenant_id", "") or "").strip()
         if raw_tenant and raw_tenant.lower() != "default":

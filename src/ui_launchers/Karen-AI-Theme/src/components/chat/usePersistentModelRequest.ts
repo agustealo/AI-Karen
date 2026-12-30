@@ -114,6 +114,21 @@ async function saveModelRequest(
  * only; runtime authorization and actual model selection remain with the
  * governed runtime. Personal credential choices are never persisted.
  */
+export const USER_MODEL_SELECTION_CHANGED_EVENT = "karen:user-model-selection-changed";
+
+export function publishSavedModelRequestChange(
+  scope: ApiPrincipalScope,
+  request: ComposerModelRequest,
+): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(
+    new CustomEvent<{ scope: ApiPrincipalScope; request: ComposerModelRequest }>(
+      USER_MODEL_SELECTION_CHANGED_EVENT,
+      { detail: { scope, request } },
+    ),
+  );
+}
+
 export function usePersistentModelRequest({
   principal,
   conversationId,
@@ -160,6 +175,31 @@ export function usePersistentModelRequest({
         }
       });
     return () => { cancelled = true; };
+  }, [principalKey]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onChanged = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{ scope: ApiPrincipalScope; request: ComposerModelRequest }>
+      ).detail;
+      const current = principalRef.current;
+      if (
+        !detail ||
+        !current ||
+        !isCurrentApiPrincipalScope(current) ||
+        detail.scope.tenant_id !== current.tenant_id ||
+        detail.scope.user_id !== current.user_id ||
+        detail.scope.revision !== current.revision
+      ) {
+        return;
+      }
+      setSavedPreference(detail.request);
+      setScopedRequest(null);
+      setPreferenceError(null);
+    };
+    window.addEventListener(USER_MODEL_SELECTION_CHANGED_EVENT, onChanged);
+    return () => window.removeEventListener(USER_MODEL_SELECTION_CHANGED_EVENT, onChanged);
   }, [principalKey]);
 
   const selectModelRequest = useCallback((request: ComposerModelRequest) => {
