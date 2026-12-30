@@ -174,3 +174,9 @@ Evidence on source candidate: 63 focused Vitest cases passed across Studio, canv
 Base a73d4b47 (#1710). DashboardWorkspace places the launcher in a non-shrinking row below the scroll region for non-chat views. The row reserves the device bottom inset and trades a small amount of vertical space for clear controls. The optional runtime tagline moves to large widths. The existing chat controller stays mounted.
 
 Local proof pending. After verifying local migration history and schema for 96–98 and authenticated provider reads, run the shared conversation Playwright smoke at the existing local dashboard. In Studio scroll to Import template and Save job definition, verify hit targets and keyboard focus at 320/390/768/1024/1440px with sidebar expanded and collapsed. Check panel close and Escape focus return. Record screenshots and revision. Mobile drawer opening and first-screen content remain separate investigations. PRODUCTION_HOLD unchanged.
+
+## KAS-UX-04D — Native task discovery in Studio
+
+The existing principal-scoped task refresh joins /api/tasks/ metadata to /api/automation/providers/capabilities by exact karen.task.<id> under karen-jobs. Only supported action descriptors with explicit requires_approval=false and no local review criteria qualify for authoring. Discovery is advisory. JobService remains authoritative at save and execution. No provider switch, external node execution or new persistence is introduced.
+
+The task palette combines search with availability filtering. Check the alternate branch picker and template import against the same eligibility rule. With a signed-in local user, verify available, review and unsupported tasks, discovery failure and retry, principal change, and save/reload of an eligible task with its original task ID. Repeat compact and wide layouts. Browser proof pending. PRODUCTION_HOLD unchanged.

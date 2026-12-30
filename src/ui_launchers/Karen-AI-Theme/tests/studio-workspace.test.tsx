@@ -1,3 +1,4 @@
+import { discoveryFixture } from "./studioDiscoveryFixture";
 import "@testing-library/jest-dom/vitest";
 import React from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -19,7 +20,7 @@ vi.mock("@/lib/useAuth", () => ({
 }));
 vi.mock("@/lib/api", () => ({
   apiClient: {
-    get: (...args: unknown[]) => api.get(...args),
+    get: (...args: unknown[]) => args[0] === "/api/automation/providers/capabilities" ? Promise.resolve(discoveryFixture) : api.get(...args),
     post: (...args: unknown[]) => api.post(...args),
     put: (...args: unknown[]) => api.put(...args),
     delete: (...args: unknown[]) => api.delete(...args),

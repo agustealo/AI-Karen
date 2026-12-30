@@ -8,6 +8,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { canAddTask } from "./studioLibrary";
 import { inputProblemsForStep, MAX_STEP_INPUTS, type JobStepInput, type LibraryTask, type WorkflowTask } from "@/components/automation/JobWorkflowCanvas";
 
 /**
@@ -163,7 +164,7 @@ export function JobTemplateImportDialog({ scope, tasks, onClose, onImported }: P
     return () => { mounted.current = false; };
   }, []);
 
-  const selectable = tasks.filter(task => !task.acceptanceCriteria?.trim());
+  const selectable = tasks.filter(canAddTask);
   const selectableIds = new Set(selectable.map(task => task.id));
   const nameCounts = new Map<string, number>();
   for (const task of tasks) nameCounts.set(task.name, (nameCounts.get(task.name) ?? 0) + 1);
@@ -344,8 +345,8 @@ export function JobTemplateImportDialog({ scope, tasks, onClose, onImported }: P
                       <option value="">Choose a saved task…</option>
                       {tasks.map(task => (
                         <option key={task.id} value={task.id}
-                          disabled={!!task.acceptanceCriteria?.trim()}>
-                          {task.name}{(nameCounts.get(task.name) ?? 0) > 1 ? ` (${task.id})` : ""}{task.acceptanceCriteria?.trim() ? " (human review required)" : ""}
+                          disabled={!canAddTask(task)}>
+                          {task.name}{(nameCounts.get(task.name) ?? 0) > 1 ? ` (${task.id})` : ""}{task.acceptanceCriteria?.trim() || task.availability === "review" ? " (human review required)" : !canAddTask(task) ? " (unavailable)" : ""}
                         </option>
                       ))}
                     </select>
