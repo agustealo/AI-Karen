@@ -1,0 +1,81 @@
+/* Studio is embedded in a resizable application workspace and dialog.
+ * Use its actual container width, not the browser viewport. */
+.workspace {
+  container: studio-editor / inline-size;
+}
+.desktopControls {
+  display: none;
+}
+.compactControls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .25rem;
+  padding: .375rem .75rem;
+  border-bottom: 1px solid hsl(var(--border));
+}
+.panels {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.library, .inspector {
+  display: none;
+  max-height: 65vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.canvas {
+  min-height: clamp(520px, 62vh, 760px);
+}
+.panels[data-compact-panel="library"] .library,
+.panels[data-compact-panel="inspector"] .inspector {
+  display: block;
+}
+.panels[data-compact-panel="library"] .canvas,
+.panels[data-compact-panel="inspector"] .canvas {
+  display: none;
+}
+@container studio-editor (min-width: 1000px) {
+  .desktopControls {
+    display: flex;
+    align-items: center;
+    gap: .25rem;
+  }
+  .compactControls {
+    display: none;
+  }
+  .panels {
+    grid-template-columns: minmax(0, 1fr);
+    height: clamp(560px, 70vh, 850px);
+  }
+  .panels[data-library-visible="true"] {
+    grid-template-columns: 228px minmax(0, 1fr);
+  }
+  .panels[data-inspector-visible="true"] {
+    grid-template-columns: minmax(0, 1fr) 304px;
+  }
+  .panels[data-library-visible="true"][data-inspector-visible="true"] {
+    grid-template-columns: 228px minmax(0, 1fr) 304px;
+  }
+  .panels[data-compact-panel] .canvas {
+    display: flex;
+    min-height: 0;
+  }
+  .panels .library, .panels .inspector {
+    display: none;
+    max-height: none;
+    min-height: 0;
+  }
+  .panels[data-library-visible="true"] .library {
+    display: block;
+    border-right: 1px solid hsl(var(--border));
+  }
+  .panels[data-inspector-visible="true"] .inspector {
+    display: block;
+    border-left: 1px solid hsl(var(--border));
+  }
+  .panels[data-library-visible="false"] .library,
+  .panels[data-inspector-visible="false"] .inspector {
+    display: none;
+  }
+}
