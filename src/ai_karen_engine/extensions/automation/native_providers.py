@@ -32,7 +32,16 @@ from ai_karen_engine.services.automation.definitions import (
     AutomationNotFoundError,
     get_automation_definition_service,
 )
-from ai_karen_engine.services.job_service import JobService, get_job_service
+from ai_karen_engine.core.runtime.task_output_verification import (
+    OutputVerificationContractError,
+    validate_contract,
+)
+from ai_karen_engine.services.job_service import (
+    JobReviewRequired,
+    JobService,
+    JobVerificationContractInvalid,
+    get_job_service,
+)
 
 
 def _require_user(user: Optional[UserData], *, connection: AutomationProviderConnection) -> UserData:
@@ -46,6 +55,11 @@ def _require_user(user: Optional[UserData], *, connection: AutomationProviderCon
 
 
 def _task_to_normalized(task: Mapping[str, Any], *, provider_id: str) -> NormalizedTaskRecord:
+    try:
+        has_verification_contract = bool(validate_contract(task.get("verificationContract")))
+    except OutputVerificationContractError:
+        # Corrupt historic contracts must not be advertised as usable.
+        has_verification_contract = False
     return NormalizedTaskRecord(
         task_id=str(task["id"]),
         provider_id=provider_id,
@@ -56,8 +70,8 @@ def _task_to_normalized(task: Mapping[str, Any], *, provider_id: str) -> Normali
         metadata={
             "primary_agent": task.get("primaryAgent"),
             "task_type": task.get("taskType"),
-            "requires_human_review": bool(task.get("requiresHumanReview", False)),
-            "has_verification_contract": task.get("outputVerificationContract") is not None,
+            "requires_human_review": bool(str(task.get("acceptanceCriteria") or "").strip()),
+            "has_verification_contract": has_verification_contract,
         },
     )
 
@@ -285,7 +299,19 @@ class KarenNativeWorkflowProvider:
         descriptors: list[AutomationCapabilityDescriptor] = []
         for task in tasks:
             task_id = str(task["id"])
-            contract = task.get("outputVerificationContract")
+            # Discovery is advisory, never an execution grant. Use the same
+            # admission check as native job creation and execution, including
+            # invalid stored verification contracts and standalone review.
+            contract: dict[str, Any] = {}
+            requires_approval = False
+            supported = True
+            try:
+                contract = JobService._validate_unattended_step(task, 0)
+            except JobReviewRequired:
+                requires_approval = True
+                supported = False
+            except JobVerificationContractInvalid:
+                supported = False
             descriptors.append(
                 AutomationCapabilityDescriptor(
                     capability_id=f"karen.task.{task_id}",
@@ -293,9 +319,11 @@ class KarenNativeWorkflowProvider:
                     display_name=str(task.get("name") or task_id)[:120],
                     description=str(task.get("description") or "")[:512],
                     input_schema={"type": "object", "properties": {"instructions": {"type": "string"}}},
-                    output_schema=dict(contract) if isinstance(contract, Mapping) else {},
-                    requires_approval=bool(task.get("requiresHumanReview", False)),
-                    supported=not bool(task.get("requiresHumanReview", False)),
+                    # Only the declared structured-content schema, not the
+                    # verification envelope or a promise of runtime output.
+                    output_schema=contract.get("schema", {}),
+                    requires_approval=requires_approval,
+                    supported=supported,
                 )
             )
         return tuple(descriptors)
