@@ -412,7 +412,8 @@ async def update_user_model_selection(
         provider, model = pair
         from ai_karen_engine.config.llm_provider_config import get_provider_config_manager
 
-        provider_config = get_provider_config_manager().get_provider(provider)
+        provider_manager = get_provider_config_manager()
+        provider_config = provider_manager.get_provider(provider)
         if provider_config is None or not provider_config.enabled:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -429,10 +430,38 @@ async def update_user_model_selection(
         if default_model and default_model.lower() != "auto":
             configured_models.add(default_model)
         if configured_models and model not in configured_models:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Model is not in the configured provider catalog",
-            )
+            endpoint_cfg = getattr(provider_config, "endpoint", None)
+            base_url = str(getattr(endpoint_cfg, "base_url", "") or "").strip()
+            models_endpoint = str(getattr(endpoint_cfg, "models_endpoint", "") or "").strip()
+            discovered_models: set[str] = set()
+            if base_url and models_endpoint:
+                import asyncio
+                from ai_karen_engine.core.model_runtime.provider_execution import (
+                    discover_openai_compatible_model_ids,
+                )
+
+                try:
+                    api_key = (
+                        provider_manager.get_api_key(provider)
+                        if hasattr(provider_manager, "get_api_key")
+                        else None
+                    )
+                    discovered_models = {
+                        str(mid).strip()
+                        for mid in await asyncio.to_thread(
+                            discover_openai_compatible_model_ids,
+                            base_url,
+                            api_key=api_key,
+                        )
+                        if str(mid).strip()
+                    }
+                except Exception:
+                    discovered_models = set()
+            if model not in discovered_models:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Model is not in the configured provider catalog",
+                )
     try:
         updated_user = await auth_service.update_user_preferences(
             user_id=str(current_user.user_id),
