@@ -49,6 +49,16 @@ async def test_concurrent_switch_delete_and_scoped_denial() -> None:
             },
         )
         await service.switch_persona(user_id, tenant_id, persona_id)
+        # Keep a second worker alive across the following independent mutations.
+        observer = PersonaService(db_client=MultiTenantPostgresClient())
+        observed_before = await observer.get_user_preferences(user_id, tenant_id)
+        assert observed_before.active_persona_id == persona_id
+        assert await observer.get_persona(persona_id, user_id, tenant_id) is not None
+        edited = await service.update_persona(
+            user_id, tenant_id, persona_id, {"name": "Edited " + persona_id[:8]}
+        )
+        assert (await observer.get_persona(persona_id, user_id, tenant_id)).name == edited.name
+
         # Deny cross-user/tenant use while the custom persona still exists.
         # The fixture user/tenant values are isolated to disposable CI.
         for other_user, other_tenant in (
@@ -103,6 +113,13 @@ async def test_concurrent_switch_delete_and_scoped_denial() -> None:
             active, existing = row.one()
         assert active is None
         assert existing is None
+        # The already-warm observer cannot retain the deleted definition or
+        # selection after the database transaction has committed.
+        assert (await observer.get_user_preferences(user_id, tenant_id)).active_persona_id is None
+        assert await observer.get_persona(persona_id, user_id, tenant_id) is None
+        assert persona_id not in {
+            item.id for item in await observer.list_available_personas(user_id, tenant_id)
+        }
 
         with pytest.raises(ValueError, match="unavailable"):
             await service.switch_persona(user_id, tenant_id, persona_id)
@@ -216,7 +233,9 @@ async def test_concurrent_switch_delete_and_scoped_denial() -> None:
         durable_reader = PersonaService(db_client=MultiTenantPostgresClient())
         durable = await durable_reader.get_user_preferences(user_id, tenant_id)
         assert durable.model_dump() == committed.model_dump()
+        # Same worker that previously read the private persona now sees the
+        # latest independently committed preference revision and settings.
+        assert (await observer.get_user_preferences(user_id, tenant_id)).model_dump() == committed.model_dump()
 
     finally:
         await service._delete_persona_record(user_id, tenant_id, persona_id)
-        service._user_preferences_cache.pop(service._cache_key(user_id, tenant_id), None)
