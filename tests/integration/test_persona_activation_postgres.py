@@ -186,6 +186,37 @@ async def test_concurrent_switch_delete_and_scoped_denial() -> None:
             for item in competing
         ) == 1
 
+        # Reproduce an initializer whose first read was delayed/stale after
+        # another worker has already committed a non-default selection and
+        # revision. Only its initial observation is simulated; the initializer
+        # insert and both readbacks execute on the actual disposable PostgreSQL.
+        current_reader = PersonaService(db_client=MultiTenantPostgresClient())
+        committed = await current_reader.get_user_preferences(user_id, tenant_id)
+        assert committed.revision > 0
+        assert committed.active_persona_id == "assistant"
+        assert committed.default_language in {"english", "german"}
+        assert committed.show_style_controls is False
+
+        late_initializer = PersonaService(db_client=MultiTenantPostgresClient())
+        load_committed = late_initializer._load_user_preferences
+        reads = 0
+
+        async def stale_first_read(scoped_user, scoped_tenant):
+            nonlocal reads
+            assert (scoped_user, scoped_tenant) == (user_id, tenant_id)
+            reads += 1
+            if reads == 1:
+                return None
+            return await load_committed(scoped_user, scoped_tenant)
+
+        late_initializer._load_user_preferences = stale_first_read
+        observed = await late_initializer.get_user_preferences(user_id, tenant_id)
+        assert reads == 2
+        assert observed.model_dump() == committed.model_dump()
+        durable_reader = PersonaService(db_client=MultiTenantPostgresClient())
+        durable = await durable_reader.get_user_preferences(user_id, tenant_id)
+        assert durable.model_dump() == committed.model_dump()
+
     finally:
         await service._delete_persona_record(user_id, tenant_id, persona_id)
         service._user_preferences_cache.pop(service._cache_key(user_id, tenant_id), None)

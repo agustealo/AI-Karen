@@ -66,3 +66,66 @@ async def test_preference_write_exception_is_not_reported_as_success():
 
     with pytest.raises(RuntimeError, match="persona_preferences_write_failed"):
         await service._save_user_preferences("owner", "tenant", preferences)
+
+
+@pytest.mark.asyncio
+async def test_initialization_reads_concurrent_winners_committed_revision():
+    service = object.__new__(PersonaService)
+    service._user_preferences_cache = {}
+    committed = UserPersonaPreferences(
+        user_id="owner", tenant_id="tenant", active_persona_id="expert",
+        revision=3, default_language="french", show_style_controls=False,
+    )
+    # A stale miss followed by the actual committed row. An insert that loses
+    # the uniqueness race must not return the local revision-zero defaults.
+    service._load_user_preferences = AsyncMock(
+        side_effect=[None, committed.model_dump(exclude={"custom_personas"})]
+    )
+    service._save_user_preferences = AsyncMock(return_value=True)
+    service._load_custom_personas = AsyncMock(return_value=[])
+
+    result = await service.get_user_preferences("owner", "tenant")
+
+    assert result.model_dump() == committed.model_dump()
+    assert service._load_user_preferences.await_count == 2
+    service._save_user_preferences.assert_awaited_once()
+    assert service._user_preferences_cache["owner:tenant"].revision == 3
+
+
+@pytest.mark.asyncio
+async def test_initialization_without_durable_readback_does_not_report_success():
+    service = object.__new__(PersonaService)
+    service._user_preferences_cache = {}
+    service._load_user_preferences = AsyncMock(return_value=None)
+    service._save_user_preferences = AsyncMock(return_value=True)
+    service._load_custom_personas = AsyncMock()
+
+    with pytest.raises(RuntimeError, match="not persisted"):
+        await service.get_user_preferences("owner", "tenant")
+
+    assert service._load_user_preferences.await_count == 2
+    assert service._user_preferences_cache == {}
+    service._load_custom_personas.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_initialization_never_upserts_existing_preferences():
+    service = object.__new__(PersonaService)
+    service.db_client = object()
+    session = AsyncMock()
+
+    @asynccontextmanager
+    async def scoped_session(tenant_id):
+        assert tenant_id == "tenant"
+        yield session
+
+    service._tenant_session = scoped_session
+    defaults = UserPersonaPreferences(user_id="owner", tenant_id="tenant")
+    assert await service._save_user_preferences("owner", "tenant", defaults)
+    session.execute.assert_awaited_once()
+    statement, payload = session.execute.await_args.args
+    sql = " ".join(str(statement).split())
+    assert "ON CONFLICT (tenant_id, user_id) DO NOTHING" in sql
+    assert "DO UPDATE" not in sql
+    assert payload["user_id"] == "owner"
+    assert payload["tenant_id"] == "tenant"
