@@ -1,60 +1,63 @@
 #!/bin/bash
+#
+# Fix Redis's "WARNING Memory overcommit must be enabled!" host setting.
+#
+# Redis forks for every BGSAVE (docker/redis.conf enables three save rules) and
+# relies on the kernel letting the child's copy-on-write pages be overcommitted.
+# With vm.overcommit_memory=0 the heuristic commit check can refuse the fork, so
+# background saves silently fail. Redis recommends vm.overcommit_memory=1.
+#
+# Usage: sudo bash docker/scripts/fix-redis-memory-overcommit.sh
+#
+# Idempotent and safe to re-run. Persists via /etc/sysctl.d/ (not /etc/sysctl.conf:
+# on Debian/Ubuntu that file is only applied at boot if the vendor
+# /etc/sysctl.d/99-sysctl.conf -> /etc/sysctl.conf symlink exists, and it often
+# does not, which is exactly how this setting silently disappears after a reboot).
 
-# Script to fix Redis memory overcommit issue
-# This script should be run on the host system before starting Docker containers
+set -euo pipefail
 
-echo "Checking current memory overcommit settings..."
+SYSCTL_FILE="/etc/sysctl.d/99-redis-overcommit.conf"
+KEY="vm.overcommit_memory"
+WANT="1"
 
-# Check current overcommit memory setting
-CURRENT_SETTING=$(cat /proc/sys/vm/overcommit_memory 2>/dev/null || echo "unknown")
-echo "Current vm.overcommit_memory setting: $CURRENT_SETTING"
-
-# Check if the setting is already correct
-if [ "$CURRENT_SETTING" = "1" ]; then
-    echo "Memory overcommit is already correctly set to 1."
-    exit 0
-fi
-
-# Fix the memory overcommit setting
-echo "Setting vm.overcommit_memory to 1..."
-echo 1 > /proc/sys/vm/overcommit_memory 2>/dev/null
-
-if [ $? -ne 0 ]; then
-    echo "Failed to set vm.overcommit_memory. Trying with sudo..."
-    sudo echo 1 > /proc/sys/vm/overcommit_memory 2>/dev/null
-    
-    if [ $? -ne 0 ]; then
-        echo "ERROR: Could not set vm.overcommit_memory. Please run this script with sudo privileges."
-        echo "Alternatively, you can manually run: sudo sysctl vm.overcommit_memory=1"
-        exit 1
-    fi
-fi
-
-# Make the change permanent by adding to /etc/sysctl.conf
-echo "Making the change permanent..."
-SYSCTL_LINE="vm.overcommit_memory = 1"
-
-# Check if the line already exists in /etc/sysctl.conf
-if grep -q "^vm.overcommit_memory" /etc/sysctl.conf 2>/dev/null; then
-    echo "Updating existing vm.overcommit_memory setting in /etc/sysctl.conf..."
-    sudo sed -i 's/^vm.overcommit_memory.*/vm.overcommit_memory = 1/' /etc/sysctl.conf
-else
-    echo "Adding vm.overcommit_memory setting to /etc/sysctl.conf..."
-    echo "$SYSCTL_LINE" | sudo tee -a /etc/sysctl.conf > /dev/null
-fi
-
-# Verify the change
-echo "Verifying the change..."
-NEW_SETTING=$(cat /proc/sys/vm/overcommit_memory 2>/dev/null || echo "unknown")
-echo "New vm.overcommit_memory setting: $NEW_SETTING"
-
-if [ "$NEW_SETTING" = "1" ]; then
-    echo "SUCCESS: Memory overcommit has been correctly set to 1."
-    echo "This change will prevent Redis from failing under low memory conditions."
-else
-    echo "WARNING: Failed to set vm.overcommit_memory to 1."
-    echo "Please manually run: sudo sysctl vm.overcommit_memory=1"
+if [ "$(id -u)" -ne 0 ]; then
+    echo "ERROR: this script must run as root (it changes a kernel parameter)." >&2
+    echo "Re-run as: sudo bash $0" >&2
     exit 1
 fi
 
-echo "Memory overcommit fix completed successfully."
+CURRENT=$(cat "/proc/sys/$KEY" 2>/dev/null || echo "unknown")
+echo "Current $KEY = $CURRENT"
+
+if [ "$CURRENT" != "$WANT" ]; then
+    echo "Setting $KEY = $WANT ..."
+    if command -v sysctl >/dev/null 2>&1; then
+        sysctl -w "$KEY=$WANT" >/dev/null
+    else
+        # No sysctl binary: write the proc node directly (root shell, so the
+        # redirect itself is privileged - never "sudo echo 1 > /proc/...").
+        echo "$WANT" > "/proc/sys/$KEY"
+    fi
+fi
+
+echo "Persisting to $SYSCTL_FILE ..."
+printf '# Redis BGSAVE fork overcommit (see docker/scripts/fix-redis-memory-overcommit.sh)\n%s = %s\n' "$KEY" "$WANT" > "$SYSCTL_FILE"
+chmod 0644 "$SYSCTL_FILE"
+
+# Drop a contradictory legacy /etc/sysctl.conf line if one exists, so the two
+# files can never disagree at boot.
+if grep -qE "^[[:space:]]*$KEY" /etc/sysctl.conf 2>/dev/null; then
+    echo "Removing superseded $KEY line from /etc/sysctl.conf ..."
+    sed -i "/^[[:space:]]*${KEY//./\\.}/d" /etc/sysctl.conf
+fi
+
+NEW=$(cat "/proc/sys/$KEY")
+echo "New $KEY = $NEW"
+
+if [ "$NEW" != "$WANT" ]; then
+    echo "WARNING: $KEY did not take effect (still $NEW)." >&2
+    exit 1
+fi
+
+echo "SUCCESS: $KEY = $WANT (live now and persisted for future boots)."
+echo "Redis only reads this at startup for its warning; no restart is required."
