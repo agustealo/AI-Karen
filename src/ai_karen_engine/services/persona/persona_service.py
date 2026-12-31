@@ -612,13 +612,17 @@ class PersonaService:
             return self._user_preferences_cache[cache_key]
 
         preferences_data = await self._load_user_preferences(user_id, tenant_id)
-        if preferences_data:
-            preferences = UserPersonaPreferences(**preferences_data)
-        else:
-            preferences = UserPersonaPreferences(user_id=user_id, tenant_id=tenant_id)
-            if not await self._save_user_preferences(user_id, tenant_id, preferences):
+        if preferences_data is None:
+            defaults = UserPersonaPreferences(user_id=user_id, tenant_id=tenant_id)
+            if not await self._save_user_preferences(user_id, tenant_id, defaults):
+                raise RuntimeError("Initial persona preferences were not persisted")
+            # A concurrent initializer may have won and subsequently updated the
+            # row. Never publish or cache speculative defaults as persisted state.
+            preferences_data = await self._load_user_preferences(user_id, tenant_id)
+            if preferences_data is None:
                 raise RuntimeError("Initial persona preferences were not persisted")
 
+        preferences = UserPersonaPreferences(**preferences_data)
         preferences.custom_personas = await self._load_custom_personas(user_id, tenant_id)
         self._user_preferences_cache[cache_key] = preferences
         return preferences
@@ -915,7 +919,12 @@ class PersonaService:
         tenant_id: str,
         preferences: UserPersonaPreferences,
     ) -> bool:
-        """Save user preferences to database."""
+        """Insert initial defaults only; an existing revision must never be rewritten.
+
+        All subsequent preference mutations use the revisioned update or
+        activation transaction. A successful insert/no-op requires readback by
+        the caller to establish the actual current state.
+        """
         if not self.db_client:
             raise RuntimeError("persona_preferences_storage_unavailable")
         try:
@@ -954,20 +963,7 @@ class PersonaService:
                     :created_at,
                     :updated_at
                 )
-                ON CONFLICT (tenant_id, user_id)
-                DO UPDATE SET
-                    active_persona_id = EXCLUDED.active_persona_id,
-                    default_tone = EXCLUDED.default_tone,
-                    default_verbosity = EXCLUDED.default_verbosity,
-                    default_language = EXCLUDED.default_language,
-                    enable_style_adaptation = EXCLUDED.enable_style_adaptation,
-                    adaptation_sensitivity = EXCLUDED.adaptation_sensitivity,
-                    enable_persona_memory_filtering = EXCLUDED.enable_persona_memory_filtering,
-                    cross_persona_memory_sharing = EXCLUDED.cross_persona_memory_sharing,
-                    show_persona_selector = EXCLUDED.show_persona_selector,
-                    show_style_controls = EXCLUDED.show_style_controls,
-                    enable_quick_style_adjustments = EXCLUDED.enable_quick_style_adjustments,
-                    updated_at = EXCLUDED.updated_at
+                ON CONFLICT (tenant_id, user_id) DO NOTHING
                 """
             )
             payload = {
