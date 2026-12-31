@@ -39,6 +39,9 @@ export interface TimePayload {
   month: string;
   year: number;
   timezone: string;
+  resolved_timezone?: string;
+  label?: string;
+  query_location?: string;
   utc_offset: string;
   value?: string | number;
   resolution_meta?: TimezoneResolutionMeta;
