@@ -1,4 +1,71 @@
-# KPERSONA: First-class Persona Studio and Persona Runtime
+# KPERSONA: Adaptive Contextual Intelligence (Revised Specification — 2026-12-30)
+
+> **Architectural position (2026-12-30):** Karen is intelligent by default,
+> personalized through experience, specialized through personas, and capable of
+> action through governed agents. A persona is neither an artificial personality
+> nor merely an enterprise knowledge container — **it is a reusable, evolving
+> context of intelligence** running on one canonical cognitive runtime and
+> authorized memory infrastructure.
+>
+> **Non-negotiable requirements:**
+> 1. **Intelligent by default:** Users must not need a persona to benefit from Karen's existing intelligence and personalization.
+> 2. **Progressive specialization:** Personas start simple and become more useful through authorized experience.
+> 3. **Context portability:** Personas work across chat, tasks, jobs, agents, and supported models (provider-independent; never coupled to Hermes, Ollama, or any single model).
+> 4. **Selective learning:** Karen distinguishes useful knowledge from temporary conversation, assumptions, and irrelevant information.
+> 5. **Measurable utility:** Additional persona infrastructure must demonstrate value over ordinary personalization.
+>
+> **Component authority clarification:**
+> - **Persona:** Defines contextual specialization (Identity, Knowledge, Adaptation, Capability, Expression).
+> - **Agent:** Performs or delegates work (`Agent Medusa`).
+> - **Skill:** Provides a reusable capability.
+> - **Model:** Performs inference (Model Runtime).
+> - **Memory:** Retains authorized information (`MemoryFormation`, `NeuroVault`, `NeuroRecall`).
+> - **CORTEX:** Owns cognitive decisions and recommendations — **never** an independent execution or orchestration authority (`RuntimePolicy` authorizes, `ActionExecutionGate` governs actions).
+> - **Task / Job:** Single objective / multi-objective orchestration.
+
+## Proportional Governance by Sensitivity and Ownership
+
+| Learning type | Example | Required treatment |
+|---|---|---|
+| Personal preference | "I prefer morning appointments" | Direct instruction can authorize saving |
+| Observed behavior | User frequently works late | Tentative observation, not an established fact |
+| Personal method | Organize my tasks by priority | Reusable user-authorized procedure |
+| Professional knowledge | Company's deployment procedure | Provenance and authorized contribution |
+| Shared organizational knowledge | Department-wide operating procedure | Formal authorization and review |
+| Security-sensitive changes | Grant access to company records | Independent policy enforcement |
+
+## Revised KPERSONA Execution Units (`KCON-230`–`KCON-238`)
+
+| Unit | Revised objective |
+|---|---|
+| `KCON-230` | Establish universal persona semantics, authority boundaries, and adversarial gate |
+| `KCON-231` | Ensure durable configuration and revision integrity |
+| `KCON-232` | Implement bounded, effective contextual specialization |
+| `KCON-233` | Unify governed persona execution across supported runtime paths |
+| `KCON-234` | Deliver truthful, consumer-friendly persona configuration |
+| `KCON-235` | Resolve authorized knowledge, resources, and skills |
+| `KCON-236` | Support personal adaptation and governed knowledge acquisition |
+| `KCON-237` | Prove contextual recall, continuity, isolation, and authorized sharing |
+| `KCON-238` | Measure actual improvements across representative use cases (Pilots A, B, C) |
+
+### Qualification Pilots (Same Canonical Infrastructure)
+- **Pilot A — Personal intelligence:** Individual adaptation and daily productivity (learn scheduling/prioritization preferences and apply across sessions without unnecessary approval friction).
+- **Pilot B — Professional and custom intelligence:** Specialization, reusable methods, verified corrections, and project knowledge preserved across model changes and runtime surfaces.
+- **Pilot C — Collective intelligence:** Authorized organizational learning and knowledge transfer (retain formally approved operational knowledge for another independently authorized worker with strict tenant/scope isolation).
+
+## KCON-230 Adversarial Gate (Audited Against Live Codebase — 2026-12-30)
+
+| Gate Question | Audited Finding & Disposition |
+|---|---|
+| **What can ordinary personalization already accomplish?** | **Verified baseline:** `core/personalization/` (`preferences/`, `goals/`, `behavior/`, `runtime.py`, `snapshot.py`, `persistence/`) + `MemoryFormation`/`NeuroVault`/`NeuroRecall` already own user-level preferences, drift/evidence lifecycle, goal prioritization, tentative behavioral observations, and cross-session recall without any active persona. |
+| **What genuinely requires a persona?** | **Justified functionality:** Persistent, switchable, isolated contexts of specialization (Identity, Scoped Knowledge, Authorized Adaptation, Policy-bounded Skills, Expression) portable across chat/tasks/jobs/agents/models, plus formally reviewed organizational sharing. |
+| **Which existing implementations can be reused?** | **Canonical owners:** `ChatRuntime` + `core/runtime/prompt/persona_contract.py` (allowlisted prompt boundary); `services/persona/persona_service.py` + `core/persona/contracts.py` + `api_routes/users/persona.py` (Pydantic `Persona` & revisioned `UserPersonaPreferences`); `core/personalization/runtime.py` (`UserModelRuntime`); `NeuroVault`/`NeuroRecall`; `RuntimePolicy` + `ActionExecutionGate`. |
+| **What is redundant or misleading?** | **Consolidation/remediation:** (1) `core/persona/contracts.py` still exposes `system_prompt`, `specialized_instructions`, `memory_weight`, and `context_window_size` even though `persona_contract.py` strips authority-bearing fields — clarify/converge schema in `KCON-231`/`KCON-232`; (2) `PersonaMemoryEntry` must not become a parallel memory store beside `NeuroVault`/`NeuroRecall`; (3) `legacy_persona_*.py` modules (`auth/legacy_persona_http.py`, `core/memory/legacy_persona_*.py`, `platform/memory/postgres/legacy_persona_*.py`) remain retirement debt and must not be extended; (4) superseded `assistant-ui` references below are historical only (CopilotKit/AG-UI is canonical). |
+| **What remains unproven?** | **Executable acceptance criteria:** Live proof of Pilots A, B, and C on one canonical runtime, strict cross-persona/cross-tenant isolation, portability across chat/tasks/jobs/agents/models, and measurable utility over the ordinary personalization baseline. `PRODUCTION_HOLD = true` remains unchanged. |
+
+---
+
+# Historical Baseline (2026-10-21): First-class Persona Studio and Persona Runtime
 
 > **Product acceptance contract (2026-10-29):** A persona knows its
 > user-declared purpose, uses only knowledge authorized for its current task,
