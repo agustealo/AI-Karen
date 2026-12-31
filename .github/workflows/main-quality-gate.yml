@@ -472,8 +472,8 @@ jobs:
           pytest tests/core/personalization/test_personalization.py -q
           pytest tests/unit/core/personalization/test_preference_resolution_scope_contract.py -q
           pytest tests/services/test_persona_style_analysis_contract.py -q
-          pytest tests/services/test_persona_save_fail_closed.py \
-            tests/services/test_persona_activation_guards.py \
+          pytest tests/services/test_persona_save_fail_closed.py -q
+          pytest tests/services/test_persona_activation_guards.py \
             tests/services/test_persona_crud_cache_consistency.py \
             tests/services/test_persona_delete_consistency.py \
             tests/services/test_persona_preference_atomicity.py \
