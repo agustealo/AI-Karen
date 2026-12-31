@@ -8,6 +8,7 @@ provider selection, encrypted API key storage, and local model discovery.
 from __future__ import annotations
 
 import inspect
+import os
 import re
 import asyncio
 import uuid
@@ -48,6 +49,8 @@ from ai_karen_engine.config.llm_provider_config import (
     MODEL_SETTINGS_PROVIDER_ORDER,
     OPENAI_COMPATIBLE_PROVIDER_DEFAULTS,
     HERMES_PROXY_PROVIDER_ID,
+    HERMES_PROXY_TOKEN_ENV,
+    approved_hermes_proxy_base_url,
     approved_workspace_openai_base_url,
     is_workspace_openai_compatible_provider,
     hermes_proxy_configuration_matches,
@@ -245,6 +248,61 @@ class ProviderModelsResponse(BaseModel):
     live_discovery_failed: bool = False
     workspace_inventory_verified: bool = False
     discovered_at: str
+
+
+class ProviderDeploymentStatus(BaseModel):
+    """Operator-owned transport destination, which no UI may redefine."""
+
+    env_var: str
+    target: Optional[str] = None
+    approved: bool = False
+    env_managed: bool = True
+    editable: bool = False
+    restart_required: bool = True
+    compose_hint: str = ""
+
+
+class ProviderCredentialStatus(BaseModel):
+    env_var: str
+    present: bool = False
+    source: Literal["environment", "managed", "missing"] = "missing"
+    editable: bool = False
+    detail: str = ""
+
+
+class ProviderRuntimeStatus(BaseModel):
+    enabled: bool = False
+    chat_enabled: bool = False
+    configured_model_count: int = 0
+
+
+class ProviderConnectionProbe(BaseModel):
+    """Observed reachability of the authorized destination; never inference proof."""
+
+    supported: bool = False
+    ran: bool = False
+    reachable: bool = False
+    authenticated: Optional[bool] = None
+    model_count: Optional[int] = None
+    latency_ms: Optional[int] = None
+    error_code: Optional[str] = None
+
+
+class ProviderNextAction(BaseModel):
+    code: str
+    message: str
+
+
+class ProviderConnectionDiagnostics(BaseModel):
+    provider: str
+    display_name: str
+    ready: bool = False
+    deployment: ProviderDeploymentStatus
+    credential: ProviderCredentialStatus
+    runtime: ProviderRuntimeStatus
+    probe: ProviderConnectionProbe
+    blockers: List[str] = Field(default_factory=list)
+    next_actions: List[ProviderNextAction] = Field(default_factory=list)
 
 
 class ProviderSettingsValidationRequest(BaseModel):
@@ -1666,6 +1724,207 @@ async def get_provider_models(
     }
 
 
+@router.get(
+    "/providers/{provider_id}/connection-diagnostics",
+    response_model=ProviderConnectionDiagnostics,
+)
+async def get_provider_connection_diagnostics(
+    provider_id: str,
+    probe: bool = False,
+    current_user: Any = Depends(require_permission(Permission.ADMIN_PROVIDERS_MANAGE)),
+) -> Dict[str, Any]:
+    """Explain why a shared provider is not usable, without returning a secret.
+
+    The transport destination stays deployment-owned: it is read from the
+    operator's environment and never accepted from the request, so this route
+    cannot be used to redirect a gateway token at an arbitrary host. Credential
+    presence is reported as a boolean; the value never leaves the process.
+    """
+    normalized_id = _normalize_provider_id(provider_id)
+    manager = get_provider_config_manager()
+    provider = manager.get_provider(normalized_id)
+    if provider is None:
+        raise HTTPException(status_code=404, detail="Unknown model provider")
+    if normalized_id != HERMES_PROXY_PROVIDER_ID:
+        raise HTTPException(
+            status_code=404,
+            detail="Connection diagnostics are available for the Hermes proxy only",
+        )
+
+    approved = approved_hermes_proxy_base_url()
+    compose_hint = (
+        "KARI_HERMES_PROXY_BASE_URL=http://host.docker.internal:8645/v1\n"
+        "# start the proxy on the host: hermes proxy start --provider nous --host 0.0.0.0 --port 8645\n"
+        "# then apply it: docker compose up -d api"
+    )
+    deployment = ProviderDeploymentStatus(
+        env_var="KARI_HERMES_PROXY_BASE_URL",
+        # Only the approved operator destination is usable; a rejected value is
+        # reported as absent rather than echoed back as if it were configured.
+        target=approved,
+        approved=approved is not None,
+        env_managed=True,
+        compose_hint=compose_hint,
+    )
+
+    env_token = os.getenv(HERMES_PROXY_TOKEN_ENV)
+    mutable_secret = manager.credential_secret_name(normalized_id)
+    if env_token:
+        credential = ProviderCredentialStatus(
+            env_var=HERMES_PROXY_TOKEN_ENV,
+            present=True,
+            source="environment",
+            editable=False,
+            detail="Supplied by the deployment; remove it from the environment to manage it here.",
+        )
+    elif manager.get_api_key(normalized_id):
+        credential = ProviderCredentialStatus(
+            env_var=HERMES_PROXY_TOKEN_ENV,
+            present=True,
+            source="managed",
+            editable=mutable_secret == HERMES_PROXY_TOKEN_ENV,
+            detail="Stored in the encrypted credential store.",
+        )
+    else:
+        credential = ProviderCredentialStatus(
+            env_var=HERMES_PROXY_TOKEN_ENV,
+            present=False,
+            source="missing",
+            editable=mutable_secret == HERMES_PROXY_TOKEN_ENV,
+            detail="Paste the token printed by `hermes proxy start` in the field below.",
+        )
+
+    runtime = ProviderRuntimeStatus(
+        enabled=bool(provider.enabled),
+        chat_enabled=bool(getattr(provider, "chat_enabled", False)),
+        configured_model_count=len(provider.models or []),
+    )
+
+    connection_probe = ProviderConnectionProbe(supported=True)
+    if probe:
+        api_key = manager.get_api_key(normalized_id)
+        if approved is None:
+            connection_probe.ran = True
+            connection_probe.error_code = "deployment_target_not_approved"
+        elif not api_key:
+            connection_probe.ran = True
+            connection_probe.error_code = "credential_missing"
+        else:
+            from ai_karen_engine.core.model_runtime.provider_execution import (
+                ProviderExecutionError,
+                discover_hermes_proxy_model_ids,
+            )
+
+            started = time.monotonic()
+            try:
+                live = await asyncio.to_thread(
+                    discover_hermes_proxy_model_ids, approved, api_key=api_key,
+                )
+            except ProviderExecutionError as exc:
+                connection_probe.ran = True
+                code = str(exc)
+                if code == "hermes_proxy_authentication_unverified":
+                    connection_probe.reachable = True
+                    connection_probe.authenticated = False
+                    connection_probe.error_code = "authentication_rejected"
+                elif code == "hermes_proxy_inventory_invalid_model":
+                    connection_probe.reachable = True
+                    connection_probe.authenticated = True
+                    connection_probe.error_code = "inventory_invalid"
+                else:
+                    connection_probe.error_code = "connection_not_configured"
+            except Exception as exc:  # noqa: BLE001 - classified, never re-raised
+                connection_probe.ran = True
+                connection_probe.error_code = "endpoint_unreachable"
+                logger.warning(
+                    "hermes_proxy_diagnostic_probe_failed",
+                    extra={"error_type": type(exc).__name__},
+                )
+            else:
+                connection_probe.ran = True
+                connection_probe.reachable = True
+                connection_probe.authenticated = True
+                connection_probe.model_count = len(live)
+            connection_probe.latency_ms = int((time.monotonic() - started) * 1000)
+
+    blockers: List[str] = []
+    next_actions: List[ProviderNextAction] = []
+    if not deployment.approved:
+        blockers.append("deployment_target_not_approved")
+        next_actions.append(
+            ProviderNextAction(
+                code="set_deployment_target",
+                message=(
+                    "Set KARI_HERMES_PROXY_BASE_URL to an approved /v1 target on loopback or a "
+                    "local host-gateway alias, then apply the API service environment."
+                ),
+            )
+        )
+    if not credential.present:
+        blockers.append("credential_missing")
+        next_actions.append(
+            ProviderNextAction(
+                code="store_token",
+                message="Save the Hermes proxy token in this panel; it is stored encrypted.",
+            )
+        )
+    if not runtime.enabled:
+        blockers.append("provider_disabled")
+        next_actions.append(
+            ProviderNextAction(code="enable_provider", message="Enable provider runtime.")
+        )
+    if not runtime.chat_enabled:
+        blockers.append("chat_publication_disabled")
+        next_actions.append(
+            ProviderNextAction(
+                code="enable_chat_publication",
+                message="Offer verified provider models in chat.",
+            )
+        )
+    if connection_probe.ran:
+        if connection_probe.error_code == "endpoint_unreachable":
+            blockers.append("endpoint_unreachable")
+            next_actions.append(
+                ProviderNextAction(
+                    code="start_proxy",
+                    message=(
+                        "Start the proxy where the API container can reach it: "
+                        "hermes proxy start --provider nous --host 0.0.0.0 --port 8645."
+                    ),
+                )
+            )
+        elif connection_probe.error_code == "authentication_rejected":
+            blockers.append("authentication_rejected")
+            next_actions.append(
+                ProviderNextAction(
+                    code="rotate_token",
+                    message="The proxy rejected this token. Re-copy the current proxy token.",
+                )
+            )
+        elif connection_probe.error_code in {"inventory_invalid", "connection_not_configured"}:
+            blockers.append(connection_probe.error_code or "inventory_invalid")
+        elif connection_probe.model_count == 0:
+            blockers.append("no_models")
+            next_actions.append(
+                ProviderNextAction(
+                    code="check_subscription",
+                    message="The proxy returned an empty inventory; check the upstream subscription.",
+                )
+            )
+
+    return {
+        "provider": normalized_id,
+        "display_name": provider.display_name,
+        "ready": not blockers,
+        "deployment": deployment.model_dump(),
+        "credential": credential.model_dump(),
+        "runtime": runtime.model_dump(),
+        "probe": connection_probe.model_dump(),
+        "blockers": blockers,
+        "next_actions": [action.model_dump() for action in next_actions],
+    }
+
+
 @router.post("/validate")
 async def validate_provider_settings(
     request: ProviderSettingsValidationRequest,
@@ -1937,6 +2196,16 @@ async def build_model_settings_payload(
             else "provider_health_unavailable" if health_status in {"unhealthy", "unavailable"}
             else None
         )
+        # The subscription proxy has no shared health probe by design: its
+        # connectivity evidence is the authenticated inventory read owned by
+        # /providers/{id}/connection-diagnostics. Reporting "health unverified"
+        # here would contradict that panel and read as a fault.
+        if (
+            provider.name == HERMES_PROXY_PROVIDER_ID
+            and is_configured
+            and health_status == "unknown"
+        ):
+            degraded_reason = None
         if not provider.enabled:
             health_status = "unavailable"
             healthy = False
