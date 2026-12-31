@@ -117,4 +117,8 @@ layer for earlier development iterations.
 
 ## Context protocol
 
-After the mandatory handoff read, read context/01 through 06 in order, then the applicable scoped instructions and spec. Treat dated queue entries and priority statements as snapshots. Reconcile them with live work before acting. All standing policy, proof requirements and release restrictions above remain binding.
+Owner: `context/README.md`. After the mandatory handoff read, read `context/01` through `06` in order, then `context/memory/index.md` and only the memory files its routing table names for your task. Treat dated queue entries and priority statements as snapshots. Reconcile them with live work before acting.
+
+Before relying on a memory entry, check its `Status` and `Verified` SHA against `HEAD` and re-read its evidence when it is stale or contradicted by source. While working, write what a future agent cannot cheaply infer: a verified invariant with `path:line`, a dead end with its reason, a non-obvious decision with the alternative you rejected, a correction to an entry you disproved. No evidence, no entry, and never bump a `Verified` SHA you did not re-check this session.
+
+Before reporting done, run `python3 scripts/context/context_lint.py` and fix every error; `pytest tests/architecture/test_context_protocol.py` is the CI-shaped equivalent. Keep `context/` `.md`-only. All standing policy, proof requirements and release restrictions above remain binding.
