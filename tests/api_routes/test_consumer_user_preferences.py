@@ -540,6 +540,9 @@ async def test_account_model_selection_http_read_and_reset(monkeypatch):
         get_provider=lambda name: SimpleNamespace(enabled=True, models=[])
         if name == "ollama" else None,
     ))
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
     app = FastAPI()
     app.include_router(settings_routes.router)
     app.dependency_overrides[settings_routes.get_current_user] = _principal
@@ -699,6 +702,9 @@ async def test_model_preference_write_requires_original_session_dependency(monke
         raise HTTPException(status_code=401, detail="Verified authentication required")
 
     monkeypatch.setattr(settings_routes, "get_auth_service", fake_get_auth_service)
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
     app = FastAPI()
     app.include_router(settings_routes.router)
     app.dependency_overrides[settings_routes.get_current_user] = _principal
@@ -709,3 +715,133 @@ async def test_model_preference_write_requires_original_session_dependency(monke
         })
     assert response.status_code == 401
     assert service.preference_updates == []
+
+
+@pytest.mark.asyncio
+async def test_account_model_selection_accepts_provider_default_model(monkeypatch):
+    service = FakeAuthService(preferences={})
+
+    async def fake_get_auth_service():
+        return service
+
+    monkeypatch.setattr(settings_routes, "get_auth_service", fake_get_auth_service)
+    from ai_karen_engine.config import llm_provider_config
+
+    monkeypatch.setattr(llm_provider_config, "get_provider_config_manager", lambda: SimpleNamespace(
+        get_provider=lambda name: SimpleNamespace(
+            enabled=True,
+            default_model="deepseek/deepseek-v4-flash",
+            models=[SimpleNamespace(id="deepseek-chat"), SimpleNamespace(id="deepseek-coder")],
+        ) if name == "deepseek" else None,
+    ))
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    app = FastAPI()
+    app.include_router(settings_routes.router)
+    app.dependency_overrides[settings_routes.get_current_user] = _principal
+    app.dependency_overrides[settings_routes.get_current_user_with_session_witness] = _principal
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        saved = await client.put("/api/settings/model-selection", json={
+            "provider": "deepseek",
+            "model": "deepseek/deepseek-v4-flash",
+            "expected_revision": 0,
+        })
+    assert saved.status_code == 200
+    assert saved.json()["model_selection"] == {
+        "provider": "deepseek",
+        "model": "deepseek/deepseek-v4-flash",
+    }
+
+
+@pytest.mark.asyncio
+async def test_account_model_selection_accepts_live_discovered_nous_model(monkeypatch):
+    service = FakeAuthService(preferences={})
+
+    async def fake_get_auth_service():
+        return service
+
+    monkeypatch.setattr(settings_routes, "get_auth_service", fake_get_auth_service)
+    from ai_karen_engine.config import llm_provider_config
+    from ai_karen_engine.core.model_runtime import provider_execution
+
+    monkeypatch.setattr(llm_provider_config, "get_provider_config_manager", lambda: SimpleNamespace(
+        get_provider=lambda name: SimpleNamespace(
+            enabled=True,
+            default_model="Hermes-4.3-36B",
+            models=[SimpleNamespace(id="Hermes-4.3-36B")],
+            endpoint=SimpleNamespace(
+                base_url="https://inference-api.nousresearch.com/v1",
+                models_endpoint="/models",
+            ),
+        ) if name == "nous" else None,
+        get_api_key=lambda name: "test-key",
+    ))
+    monkeypatch.setattr(
+        provider_execution,
+        "discover_openai_compatible_model_ids",
+        lambda base_url, api_key=None: ["Hermes-4.3-36B", "deepseek/deepseek-v4-flash"],
+    )
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    app = FastAPI()
+    app.include_router(settings_routes.router)
+    app.dependency_overrides[settings_routes.get_current_user] = _principal
+    app.dependency_overrides[settings_routes.get_current_user_with_session_witness] = _principal
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        saved = await client.put("/api/settings/model-selection", json={
+            "provider": "nous",
+            "model": "deepseek/deepseek-v4-flash",
+            "expected_revision": 0,
+        })
+        rejected = await client.put("/api/settings/model-selection", json={
+            "provider": "nous",
+            "model": "invented/nonexistent-model",
+            "expected_revision": 1,
+        })
+    assert saved.status_code == 200
+    assert saved.json()["model_selection"] == {
+        "provider": "nous",
+        "model": "deepseek/deepseek-v4-flash",
+    }
+    assert rejected.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_account_model_selection_preserves_empty_catalog_dynamic_provider(monkeypatch):
+    """Providers with models=[] and a concrete default_model (e.g. Ollama) must still allow
+    selecting any other installed model without 422."""
+    service = FakeAuthService(preferences={})
+
+    async def fake_get_auth_service():
+        return service
+
+    monkeypatch.setattr(settings_routes, "get_auth_service", fake_get_auth_service)
+    from ai_karen_engine.config import llm_provider_config
+
+    monkeypatch.setattr(llm_provider_config, "get_provider_config_manager", lambda: SimpleNamespace(
+        get_provider=lambda name: SimpleNamespace(
+            enabled=True,
+            default_model="deepseek-r1:1.5b",
+            models=[],
+        ) if name == "ollama" else None,
+    ))
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    app = FastAPI()
+    app.include_router(settings_routes.router)
+    app.dependency_overrides[settings_routes.get_current_user] = _principal
+    app.dependency_overrides[settings_routes.get_current_user_with_session_witness] = _principal
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        saved = await client.put("/api/settings/model-selection", json={
+            "provider": "ollama",
+            "model": "qwen3:4b-instruct",
+            "expected_revision": 0,
+        })
+    assert saved.status_code == 200
+    assert saved.json()["model_selection"] == {
+        "provider": "ollama",
+        "model": "qwen3:4b-instruct",
+    }
