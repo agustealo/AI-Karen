@@ -1,0 +1,66 @@
+#!/bin/sh
+# Refuse local pushes that would write to main.
+#
+# Why: `git switch -c <name> origin/main` sets origin/main as the branch's
+# upstream, and GUI clients (GitHub Desktop runs `git push origin <branch>:main`)
+# then push the branch into main with no pull request, no CI and no review. main
+# has no branch protection here, so nothing else refuses the write. This hook
+# does, for every local client that shells out to git.
+#
+# It deliberately does NOT depend on the ref list piped to pre-push: for HTTPS
+# remotes this git build passes an empty stdin, so a stdin-only guard passes
+# silently and blocks nothing. The authoritative signals are the current branch,
+# its configured upstream, and (when present) the piped refspecs.
+#
+# Install once per clone:  sh scripts/git/install-hooks.sh
+# Authorised exception only:  git push --no-verify ...
+set -u
+
+status=0
+reason=""
+
+branch=$(git symbolic-ref --short -q HEAD 2>/dev/null || true)
+if [ -n "$branch" ]; then
+    merge_ref=$(git config --get "branch.$branch.merge" 2>/dev/null || true)
+    upstream=$(git rev-parse --abbrev-ref --symbolic-full-name "@{upstream}" 2>/dev/null || true)
+    case "$branch" in
+        main|master)
+            status=1
+            reason="the checked-out branch is '$branch' itself"
+            ;;
+        *)
+            if [ "$merge_ref" = "refs/heads/main" ] || [ "${upstream##*/}" = "main" ]; then
+                status=1
+                reason="branch '$branch' has main as its upstream (upstream='${upstream:-unset}', branch.$branch.merge='${merge_ref:-unset}')"
+            fi
+            ;;
+    esac
+fi
+
+# Belt and braces: honour the piped refspecs whenever git provides them.
+while read -r local_ref local_sha remote_ref remote_sha; do
+    case "$remote_ref" in
+        refs/heads/main)
+            status=1
+            reason="${reason:+$reason; }push refspec targets refs/heads/main"
+            ;;
+    esac
+done
+
+if [ "$status" -ne 0 ]; then
+    {
+        echo "pre-push: refusing to push to main."
+        echo "  reason        : $reason"
+        echo "  checked-out   : ${branch:-detached HEAD}"
+        echo "  main changes only through a merged pull request: exact-head green checks"
+        echo "  plus independent review. See AGENTS.md and"
+        echo "  docs/handoff/LOCAL_ENGINEERING_DIRECTIVE.md."
+        echo ""
+        echo "  push the branch instead:"
+        echo "    git push -u origin ${branch:-<branch>}"
+        echo "  if this branch tracks main, re-point it first:"
+        echo "    git branch --unset-upstream && git push -u origin ${branch:-<branch>}"
+    } >&2
+fi
+
+exit $status
