@@ -64,3 +64,13 @@ Negative knowledge: surprising traps, misleading files, retired stubs, and CI co
 - Symptom: Dirty working tree shows `docker-compose.yml`, `config_assets/config.json`, `models/llm_registry.json`, or `src/ai_karen_engine/config/settings.json`.
 - Root cause: Local runtime overrides live on tracked paths; `docker compose down -v` destroys durable data.
 - Do instead: Never stage/commit local-only overrides, never force-add ignored `context/current-issues.md` or `context/screenshots/`, and never run `docker compose down -v`.
+
+### Branches created from `origin/main` inherit `main` as their upstream
+- Status: active
+- Scope: workflow, context, toolchains
+- Verified: c574ec84 · 2026-12-31
+- Evidence: `AGENTS.md:112`; `git reflog show origin/main` (two `refs/remotes/origin/main ... update by push` entries)
+- Symptom: `git switch -c <name> origin/main` prints "set up to track 'origin/main'". A later push of that branch — including GitHub Desktop's Push button, which pushes the checked-out branch to its configured upstream — writes the branch's commits straight into `main` with no PR, no CI and no review.
+- Root cause: `branch.autoSetupMerge` makes the start point's remote branch the upstream, and this repository has no branch protection on `main`, so the push is accepted.
+- Do instead: branch with `git switch --no-track -c <name> origin/main`, push with `git push -u origin <name>` so the upstream is set before any GUI push, and confirm `git status -sb` reads `...origin/<name>` rather than `...origin/main`.
+- Guard: `scripts/git/install-hooks.sh` sets `core.hooksPath=scripts/git/hooks` and `branch.autoSetupMerge=false`; `scripts/git/hooks/pre-push` then refuses any push whose branch tracks `main` or whose refspec targets `refs/heads/main`. It lives under `scripts/` because `tests/architecture/test_repository_root_contract.py` admits only owned root entries, and it ignores an empty ref list on purpose: for HTTPS remotes this git build (2.47.3) passes no stdin, so a stdin-only guard would never fire. Covered by `tests/architecture/test_git_push_guard.py`.

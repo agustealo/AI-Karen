@@ -2,6 +2,12 @@
 
 Rolling record of agent sessions: **what changed**, **what was verified**, **what is blocked**, and **exact next action**. Keep the last 20 entries; promote durable facts into `environment.md`, `decisions.md`, `learnings.md`, or `pitfalls.md` before deleting the oldest entry. Task narration belongs in the PR/issue ledger.
 
+## 2026-12-31 · two commits landed on main without a PR (`c574ec84`)
+
+- **What happened:** `feat/context-protocol-enforcement` and `fix/redis-overcommit-fixer` were both created with `git switch -c <name> origin/main`, which set `origin/main` as their upstream. GitHub Desktop's Push then pushed each checked-out branch into `main`: `c5fa4113f` (context protocol) and `c574ec84` (the merge of both). No PR, no CI and no review — `main` carries no branch protection and Main Quality Gate triggers on `pull_request` only.
+- **State:** `main` at `c574ec84` contains documentation, one stdlib checker, its contract test and the Redis host-tuning script — nothing else. Verified at that exact commit in a detached checkout: `context-lint` PASS and 7 contract tests passed. Local overrides (`docker-compose.yml`, `config_assets/config.json`) and the legacy `Context/` deletions remain uncommitted.
+- **Next:** decide keep-vs-revert with the owner (reverting is also a direct push; force-rewinding `main` is forbidden). Branch with `--no-track` and set the upstream before any GUI push — see the new entry in [pitfalls.md](pitfalls.md).
+
 ## 2026-12-31 · mechanical context enforcement (`f70e9f8bc`, uncommitted)
 
 - **Changed:** Added `scripts/context/context_lint.py` (stdlib checker: layout + CI path regex, word/file/line/entry budgets, entry schema, `Verified` drift against `HEAD`, evidence path and `:line` anchor resolution, index agreement, duplicate titles, secret literals) and `tests/architecture/test_context_protocol.py`; rewrote the protocol's verification section around it; added an 8-line core-constraint digest to `memory/index.md`; wired the "run the linter before done" rule into `04-ai-workflow-rules.md`.
