@@ -17,7 +17,7 @@ import subprocess
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-HOOK = REPO_ROOT / ".githooks" / "pre-push"
+HOOK = REPO_ROOT / "scripts" / "git" / "hooks" / "pre-push"
 INSTALLER = REPO_ROOT / "scripts" / "git" / "install-hooks.sh"
 
 
@@ -56,8 +56,8 @@ def run_hook(repo: Path) -> subprocess.CompletedProcess:
 
 
 def test_hook_is_present_and_executable() -> None:
-    assert HOOK.is_file(), ".githooks/pre-hook is missing"
-    assert HOOK.stat().st_mode & 0o111, ".githooks/pre-push is not executable"
+    assert HOOK.is_file(), "scripts/git/hooks/pre-push is missing"
+    assert HOOK.stat().st_mode & 0o111, "scripts/git/hooks/pre-push is not executable"
 
 
 def test_hook_refuses_branch_that_tracks_main(tmp_path: Path) -> None:
@@ -77,7 +77,7 @@ def test_hook_refuses_branch_that_tracks_main(tmp_path: Path) -> None:
     # with the hook wired the way the installer wires it. A plain `git push` is
     # already refused by git's own `simple` push mode when the names differ, so the
     # explicit refspec is the case that actually reached main before.
-    git(work, "config", "core.hooksPath", str(REPO_ROOT / ".githooks"))
+    git(work, "config", "core.hooksPath", str(REPO_ROOT / "scripts" / "git" / "hooks"))
     main_before = git(work, "rev-parse", "refs/remotes/origin/main").stdout.strip()
     pushed = git(work, "push", "origin", "HEAD:main", check=False)
     assert pushed.returncode != 0, "push reached main despite the guard"
@@ -113,7 +113,7 @@ def test_hook_allows_a_normal_feature_push(tmp_path: Path) -> None:
     git(work, "switch", "-q", "-c", "feature")
     (work / "file.txt").write_text("change\n", encoding="utf8")
     git(work, "commit", "-q", "-am", "change")
-    git(work, "config", "core.hooksPath", str(REPO_ROOT / ".githooks"))
+    git(work, "config", "core.hooksPath", str(REPO_ROOT / "scripts" / "git" / "hooks"))
 
     assert run_hook(work).returncode == 0, "hook blocks a legitimate feature branch"
     assert git(work, "push", "-q", "-u", "origin", "feature", check=False).returncode == 0
@@ -124,12 +124,12 @@ def test_installer_closes_the_upstream_trap(tmp_path: Path) -> None:
     target = work / "scripts" / "git"
     target.mkdir(parents=True)
     shutil.copy2(INSTALLER, target / "install-hooks.sh")
-    shutil.copytree(REPO_ROOT / ".githooks", work / ".githooks")
+    shutil.copytree(REPO_ROOT / "scripts" / "git" / "hooks", work / "scripts" / "git" / "hooks")
 
     subprocess.run(["sh", str(target / "install-hooks.sh")], cwd=work, check=True,
                    capture_output=True, text=True)
 
-    assert git(work, "config", "--get", "core.hooksPath").stdout.strip() == ".githooks"
+    assert git(work, "config", "--get", "core.hooksPath").stdout.strip() == "scripts/git/hooks"
     assert git(work, "config", "--get", "branch.autoSetupMerge").stdout.strip() == "false"
 
     # The trap itself: a branch started from origin/main must not inherit it.

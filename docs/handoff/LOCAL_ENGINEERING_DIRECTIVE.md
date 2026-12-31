@@ -25,7 +25,7 @@ that is approved this document is the effective local directive.
 - Never `docker compose down -v`; never delete durable data. No production
   activation; `PRODUCTION_HOLD` stays true.
 - Install the push guards once per clone: `sh scripts/git/install-hooks.sh`. It
-  sets `core.hooksPath=.githooks` and `branch.autoSetupMerge=false`, so a new
+  sets `core.hooksPath=scripts/git/hooks` and `branch.autoSetupMerge=false`, so a new
   branch does not inherit `main` as its upstream and any local push that would
   update `refs/heads/main` is refused before it reaches the remote. Create
   branches from main with `git switch --no-track -c <name> origin/main`, and
