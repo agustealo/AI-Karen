@@ -104,6 +104,16 @@ const CHAT_RESPONSE_MODES: ChatResponseMode[] = [
   'non_streaming',
 ];
 
+/** Failure codes the connection check can report, in operator language. */
+const CONNECTION_ERROR_MESSAGES: Record<string, string> = {
+  deployment_target_not_approved: 'The configured proxy address is not an approved local target.',
+  credential_missing: 'No proxy token is stored yet.',
+  endpoint_unreachable: 'The API container cannot reach the proxy at that address.',
+  authentication_rejected: 'The proxy rejected the stored token.',
+  inventory_invalid: 'The proxy returned an inventory Karen cannot publish.',
+  connection_not_configured: 'The proxy connection is not configured.',
+};
+
 interface ProviderModelsResponse {
   provider: string;
   base_url?: string | null;
@@ -112,6 +122,131 @@ interface ProviderModelsResponse {
   inventory_source?: 'configured_catalog' | 'local_runtime' | 'provider_live' | 'ollama_native' | 'mixed' | 'none';
   live_discovery_failed?: boolean;
   workspace_inventory_verified?: boolean;
+}
+
+/** Deployment-owned connection facts for the shared Hermes proxy. */
+interface ProviderConnectionDiagnostics {
+  provider: string;
+  display_name: string;
+  ready: boolean;
+  deployment: {
+    env_var: string;
+    target: string | null;
+    approved: boolean;
+    env_managed: boolean;
+    editable: boolean;
+    restart_required: boolean;
+    compose_hint: string;
+  };
+  credential: {
+    env_var: string;
+    present: boolean;
+    source: 'environment' | 'managed' | 'missing';
+    editable: boolean;
+    detail: string;
+  };
+  runtime: { enabled: boolean; chat_enabled: boolean; configured_model_count: number };
+  probe: {
+    supported: boolean;
+    ran: boolean;
+    reachable: boolean;
+    authenticated: boolean | null;
+    model_count: number | null;
+    latency_ms: number | null;
+    error_code: string | null;
+  };
+  blockers: string[];
+  next_actions: { code: string; message: string }[];
+}
+
+function ConnectionStatusRow({ label, ok, value }: { label: string; ok: boolean | null; value: string }) {
+  return (
+    <div className="flex items-start justify-between gap-3 text-sm">
+      <span className="shrink-0 text-muted-foreground">{label}</span>
+      <span className="flex min-w-0 items-start justify-end gap-2 text-right">
+        {ok === null ? (
+          <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+        ) : ok ? (
+          <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+        ) : (
+          <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-destructive" />
+        )}
+        <span className="break-words">{value}</span>
+      </span>
+    </div>
+  );
+}
+
+export interface ConnectionDiagnosticsPresentation {
+  rows: { key: string; label: string; ok: boolean | null; value: string }[];
+  requiresOperatorSetup: boolean;
+  setupHint: string;
+  actions: string[];
+  ready: boolean;
+}
+
+/**
+ * Project the deployment-owned connection facts into operator-facing rows.
+ *
+ * Nothing here is inferred: an unavailable destination never renders as ready,
+ * and the address the token is sent to is only ever shown from the deployment.
+ */
+export function resolveHermesConnectionPresentation(
+  diagnostics: ProviderConnectionDiagnostics | null,
+): ConnectionDiagnosticsPresentation {
+  if (!diagnostics) {
+    return { rows: [], requiresOperatorSetup: false, setupHint: '', actions: [], ready: false };
+  }
+  const { deployment, credential, runtime, probe } = diagnostics;
+  const rows = [
+    {
+      key: 'deployment',
+      label: 'Deployment target',
+      ok: deployment.approved,
+      value:
+        deployment.target ?? `Not an approved target for ${deployment.env_var}`,
+    },
+    {
+      key: 'credential',
+      label: 'Proxy token',
+      ok: credential.present,
+      value:
+        credential.source === 'environment'
+          ? 'Supplied by deployment'
+          : credential.source === 'managed'
+            ? 'Stored encrypted'
+            : 'Not stored yet',
+    },
+    {
+      key: 'runtime',
+      label: 'Runtime',
+      ok: runtime.enabled,
+      value: runtime.enabled ? 'Enabled' : 'Disabled',
+    },
+    {
+      key: 'chat',
+      label: 'Chat publication',
+      ok: runtime.chat_enabled,
+      value: runtime.chat_enabled ? 'Offered in chat' : 'Not offered in chat',
+    },
+    {
+      key: 'inventory',
+      label: 'Live inventory',
+      ok: probe.ran ? (probe.model_count ?? 0) > 0 : null,
+      value: probe.ran
+        ? `${probe.model_count ?? 0} models${
+            probe.latency_ms !== null ? ` · ${probe.latency_ms} ms` : ''
+          }`
+        : 'Run a check to verify',
+    },
+  ];
+  return {
+    rows,
+    requiresOperatorSetup: !deployment.approved,
+    setupHint: deployment.compose_hint,
+    actions: diagnostics.next_actions.map((action) => action.message),
+    ready: diagnostics.ready,
+  };
 }
 
 function formatErrorMessage(error: unknown, fallback: string): string {
@@ -299,6 +434,9 @@ export default function ModelSettings() {
   const [modelDiscoveryError, setModelDiscoveryError] = useState('');
   const [modelDiscoveryNotice, setModelDiscoveryNotice] = useState('');
   const [hermesInventoryReceipt, setHermesInventoryReceipt] = useState<{ provider: string; baseUrl: string; settings: ModelSettingsResponse | null } | null>(null);
+  const [connectionDiagnostics, setConnectionDiagnostics] = useState<ProviderConnectionDiagnostics | null>(null);
+  const [diagnosticsError, setDiagnosticsError] = useState('');
+  const [isCheckingConnection, setIsCheckingConnection] = useState(false);
   const modelDiscoveryRequestId = useRef(0);
   const [isLoading, setIsLoading] = useState(true);
   const [settingsLoadError, setSettingsLoadError] = useState('');
@@ -404,14 +542,21 @@ export default function ModelSettings() {
     isEditingApiKey
   );
 
+  // The proxy has no shared health probe: an authenticated inventory read tied
+  // to the saved settings is the only evidence that its connection works.
+  const hermesProxyInventoryVerified =
+    selectedProviderDetails?.id === 'hermes_proxy' &&
+    hermesInventoryReceipt?.provider === selectedProviderDetails.id &&
+    hermesInventoryReceipt?.baseUrl === (selectedProviderDetails.base_url || selectedProviderDetails.default_base_url) &&
+    hermesInventoryReceipt?.settings === settings &&
+    verifiedModels.length > 0;
+
   const providerReadyForChat = Boolean(
     selectedProviderDetails?.enabled === true &&
     selectedProviderDetails?.chat_enabled !== false &&
     selectedProviderDetails?.is_configured === true &&
     (selectedProviderDetails.id === 'hermes_proxy'
-      ? hermesInventoryReceipt?.provider === selectedProviderDetails.id &&
-        hermesInventoryReceipt?.baseUrl === (selectedProviderDetails.base_url || selectedProviderDetails.default_base_url) &&
-        hermesInventoryReceipt?.settings === settings
+      ? hermesProxyInventoryVerified
       : selectedProviderDetails.healthy === true && selectedProviderDetails.health_status === 'healthy') &&
     verifiedModels.length > 0 &&
     !isLoadingModels &&
@@ -419,6 +564,10 @@ export default function ModelSettings() {
   );
   const configuredEndpoint = normalizeDisplayBaseUrl(
     selectedProviderDetails?.base_url || selectedProviderDetails?.default_base_url,
+  );
+  const connectionPresentation = useMemo(
+    () => resolveHermesConnectionPresentation(connectionDiagnostics),
+    [connectionDiagnostics],
   );
   const canSetWorkspaceDefault = providerReadyForChat &&
     !isEditingApiKey &&
@@ -913,6 +1062,76 @@ export default function ModelSettings() {
     }
   };
 
+  const loadConnectionDiagnostics = useCallback(async (providerId: string, probe: boolean) => {
+    const scope = settingsScopeRef.current;
+    if (!providerId || !scope || !isCurrentApiPrincipalScope(scope)) return null;
+    try {
+      const result = await apiClient.get<ProviderConnectionDiagnostics>(
+        `/api/settings/model/providers/${encodeURIComponent(providerId)}/connection-diagnostics?probe=${probe ? 'true' : 'false'}`,
+        scope,
+      );
+      if (!isCurrentApiPrincipalScope(scope)) return null;
+      setConnectionDiagnostics(result);
+      setDiagnosticsError('');
+      return result;
+    } catch (error) {
+      if (!isCurrentApiPrincipalScope(scope)) return null;
+      setDiagnosticsError(
+        formatErrorMessage(error, 'Karen could not read the Hermes proxy connection state.'),
+      );
+      return null;
+    }
+  }, []);
+
+  // Configuration-only facts on selection; the network probe stays explicit.
+  useEffect(() => {
+    if (!canManageRuntime || selectedProvider !== 'hermes_proxy') {
+      setConnectionDiagnostics(null);
+      setDiagnosticsError('');
+      return;
+    }
+    void loadConnectionDiagnostics('hermes_proxy', false);
+  }, [canManageRuntime, selectedProvider, loadConnectionDiagnostics]);
+
+  const copySetupSnippet = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast({ title: 'Setup snippet copied' });
+    } catch {
+      toast({
+        title: 'Copy unavailable',
+        description: 'Select the snippet and copy it manually.',
+        variant: 'destructive',
+      });
+    }
+  };
+
+  const handleCheckConnection = async () => {
+    if (!canManageRuntime || !selectedProviderDetails || isCheckingConnection) return;
+    setIsCheckingConnection(true);
+    try {
+      const result = await loadConnectionDiagnostics(selectedProviderDetails.id, true);
+      if (!result) return;
+      if (result.probe.error_code) {
+        toast({
+          title: 'Connection check failed',
+          description: CONNECTION_ERROR_MESSAGES[result.probe.error_code]
+            ?? 'The proxy could not be verified.',
+          variant: 'destructive',
+        });
+        return;
+      }
+      toast({
+        title: 'Connection verified',
+        description: `${result.probe.model_count ?? 0} models returned by the proxy.`,
+      });
+      // Discovery refresh is read-only and never silently changes the selection.
+      await loadProviderModels(selectedProviderDetails.id, configuredEndpoint || undefined);
+    } finally {
+      setIsCheckingConnection(false);
+    }
+  };
+
   const handleSaveUserModelSelection = async (clear = false) => {
     if (!canUsePersonalModelSwitch || isSavingUserModel) return;
     const scope = settingsScopeRef.current;
@@ -1166,12 +1385,16 @@ export default function ModelSettings() {
                     {selectedProviderDetails.enabled !== true
                       ? 'This provider is disabled.'
                       : selectedProviderDetails.is_configured !== true
-                        ? 'Connection is not configured. Add credentials or a reachable local runtime, then save the connection.'
-                        : selectedProviderDetails.health_status !== 'healthy'
-                          ? 'Connection is saved, but runtime health is not confirmed. Check the provider and refresh its inventory.'
-                          : verifiedModels.length === 0
-                            ? 'No live-verified models yet. Refresh model discovery; catalog entries are not chat-ready.'
-                            : 'Live model inventory is available. Select a verified model to set the workspace default.'}
+                        ? 'Connection is not configured. Add credentials or a reachable runtime, then save the connection.'
+                        : selectedProviderDetails.id === 'hermes_proxy'
+                          ? (hermesProxyInventoryVerified
+                              ? 'Proxy inventory verified for this connection. Select a verified model to set the workspace default.'
+                              : 'Run the connection check to verify the proxy and load its live model inventory.')
+                          : selectedProviderDetails.health_status !== 'healthy'
+                            ? 'Connection is saved, but runtime health is not confirmed. Check the provider and refresh its inventory.'
+                            : verifiedModels.length === 0
+                              ? 'No live-verified models yet. Refresh model discovery; catalog entries are not chat-ready.'
+                              : 'Live model inventory is available. Select a verified model to set the workspace default.'}
                   </p>
                 </div>
               )}
@@ -1440,6 +1663,87 @@ export default function ModelSettings() {
                       </span>
                     </Button>
                   </div>
+                </div>
+              )}
+
+              {canManageRuntime && selectedProvider === 'hermes_proxy' && (
+                <div
+                  role="region"
+                  aria-label="Hermes proxy connection"
+                  className="rounded-xl border border-border/60 bg-muted/10 p-4 space-y-3"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="space-y-1">
+                      <p className="text-sm font-semibold">Connection check</p>
+                      <p className="text-xs text-muted-foreground">
+                        The proxy address is a deployment setting: it is the destination your proxy token is
+                        sent to, so this page can never retype it. Everything else here is configured in place.
+                      </p>
+                    </div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={isCheckingConnection}
+                      onClick={() => void handleCheckConnection()}
+                    >
+                      {isCheckingConnection ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="h-3.5 w-3.5" />
+                      )}
+                      <span className="ml-2">Check connection</span>
+                    </Button>
+                  </div>
+
+                  {diagnosticsError && (
+                    <Alert variant="destructive">
+                      <AlertDescription>{diagnosticsError}</AlertDescription>
+                    </Alert>
+                  )}
+
+                  {connectionDiagnostics && (
+                    <>
+                      <div className="space-y-2">
+                        {connectionPresentation.rows.map((row) => (
+                          <ConnectionStatusRow
+                            key={row.key}
+                            label={row.label}
+                            ok={row.ok}
+                            value={row.value}
+                          />
+                        ))}
+                      </div>
+
+                      {connectionPresentation.requiresOperatorSetup && (
+                        <div className="space-y-2 rounded-lg border border-destructive/30 bg-destructive/5 p-3">
+                          <p className="text-xs font-semibold">Operator step required</p>
+                          <pre className="overflow-x-auto whitespace-pre-wrap rounded bg-background/70 p-2 text-[11px] leading-relaxed">
+                            {connectionPresentation.setupHint}
+                          </pre>
+                          <button
+                            type="button"
+                            className="text-xs font-medium text-primary hover:underline"
+                            onClick={() =>
+                              void copySetupSnippet(
+                                connectionPresentation.setupHint,
+                              )
+                            }
+                          >
+                            Copy setup snippet
+                          </button>
+                        </div>
+                      )}
+
+                      {connectionDiagnostics.next_actions.length > 0 && (
+                        <ul className="list-disc space-y-1 pl-5 text-xs text-muted-foreground">
+                          {connectionDiagnostics.next_actions.map((action) => (
+                            <li key={action.code}>{action.message}</li>
+                          ))}
+                        </ul>
+                      )}
+                    </>
+                  )}
                 </div>
               )}
 
