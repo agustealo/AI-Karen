@@ -26,19 +26,26 @@ async def test_style_update_only_changes_requested_column():
             return False
 
     service = PersonaService.__new__(PersonaService)
-    service._user_preferences_cache = {"tenant-a:user-a": object()}
+
+    reads = 0
 
     async def preferences(*args):
-        return UserPersonaPreferences(user_id="user-a", tenant_id="tenant-a")
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            return UserPersonaPreferences(user_id="user-a", tenant_id="tenant-a")
+        return UserPersonaPreferences(
+            user_id="user-a", tenant_id="tenant-a", default_language="french", revision=1
+        )
 
     service.get_user_preferences = preferences
     service._tenant_session = lambda tenant_id: Context()
-    service._cache_key = lambda user_id, tenant_id: f"{tenant_id}:{user_id}"
     result = await service.update_user_preferences(
         "user-a", "tenant-a", {"default_language": "french"}
     )
     assert result.user_id == "user-a"
-    assert "tenant-a:user-a" not in service._user_preferences_cache
+    assert result.default_language == "french"
+    assert result.revision == 1
 
 @pytest.mark.asyncio
 async def test_invalid_language_rejected_before_sql_write():

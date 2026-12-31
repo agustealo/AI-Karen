@@ -1,6 +1,7 @@
 """Fail-closed persona preference persistence contract."""
-
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -8,46 +9,41 @@ from ai_karen_engine.services.persona import persona_service as module
 
 
 @pytest.mark.asyncio
-async def test_failed_preference_write_never_acknowledges_or_updates_cache(monkeypatch):
-    class Preferences:
-        def __init__(self, **values):
-            self.__dict__.update(values)
-
-        def dict(self):
-            return vars(self).copy()
-
-    monkeypatch.setattr(module, "UserPersonaPreferences", Preferences)
-    service = module.PersonaService.__new__(module.PersonaService)
-    original = Preferences(
-        user_id="alice",
-        tenant_id="tenant-a",
-        active_persona_id=None,
-        updated_at=None,
+async def test_failed_preference_write_never_acknowledges_or_changes_selection():
+    service = module.PersonaService(db_client=object(), nlp_analyzer=object())
+    original = module.UserPersonaPreferences(
+        user_id="alice", tenant_id="tenant-a", revision=4,
     )
-    service._user_preferences_cache = {"alice:tenant-a": original}
+    service._load_user_preferences = AsyncMock(
+        return_value=original.model_dump(exclude={"custom_personas"})
+    )
+    service._load_custom_personas = AsyncMock(return_value=[])
+    service._save_user_preferences = AsyncMock()
+    session = AsyncMock()
+    session.execute.side_effect = [
+        SimpleNamespace(fetchone=lambda: (1,)),
+        SimpleNamespace(fetchone=lambda: (1,)),
+        SimpleNamespace(rowcount=0),
+    ]
 
-    async def get_preferences(user_id, tenant_id):
-        return original
+    @asynccontextmanager
+    async def transaction(tenant_id):
+        assert tenant_id == "tenant-a"
+        yield session
 
-    async def get_persona(persona_id, user_id, tenant_id):
-        return SimpleNamespace(id=persona_id)
-
-    async def failing_save(user_id, tenant_id, preferences):
-        return False
-
-    service.get_user_preferences = get_preferences
-    service.get_persona = get_persona
-    service._save_user_preferences = failing_save
-
+    service._tenant_session = transaction
     with pytest.raises(RuntimeError, match="not persisted"):
         await service.update_user_preferences(
             "alice", "tenant-a", {"active_persona_id": "troy"}
         )
 
-    assert original.active_persona_id is None
-    assert service._user_preferences_cache["alice:tenant-a"] is original
+    assert session.execute.await_count == 3
+    result = await service.get_user_preferences("alice", "tenant-a")
+    assert result.model_dump() == original.model_dump()
+    service._save_user_preferences.assert_not_awaited()
 
     with pytest.raises(ValueError, match="Unsupported"):
         await service.update_user_preferences(
             "alice", "tenant-a", {"is_admin": True}
         )
+    assert session.execute.await_count == 3

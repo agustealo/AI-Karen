@@ -473,6 +473,14 @@ jobs:
           pytest tests/unit/core/personalization/test_preference_resolution_scope_contract.py -q
           pytest tests/services/test_persona_style_analysis_contract.py -q
           pytest tests/services/test_persona_save_fail_closed.py -q
+          pytest tests/services/test_persona_activation_guards.py \
+            tests/services/test_persona_crud_cache_consistency.py \
+            tests/services/test_persona_delete_consistency.py \
+            tests/services/test_persona_preference_atomicity.py \
+            tests/services/test_persona_preference_write_guard.py \
+            tests/services/test_persona_style_partial_updates.py \
+            tests/services/test_persona_tenant_cache_isolation.py \
+            tests/core/persona/test_preference_persistence_truth.py -q
 
       - name: Memory recall, STM closure, and tenant security proofs
         run: |

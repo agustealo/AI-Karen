@@ -36,7 +36,6 @@ class PersonaService:
         self.nlp_analyzer = nlp_analyzer or self._create_default_nlp_analyzer()
 
         self._persona_cache: Dict[str, Persona] = {}  # System personas only; never cache tenant-owned personas globally.
-        self._user_preferences_cache: Dict[str, UserPersonaPreferences] = {}
 
         for persona in SYSTEM_PERSONAS:
             self._persona_cache[persona.id] = persona
@@ -63,10 +62,6 @@ class PersonaService:
                 {"tenant": tenant},
             )
             yield session
-
-    @staticmethod
-    def _cache_key(user_id: str, tenant_id: str) -> str:
-        return f"{user_id}:{tenant_id}"
 
     @staticmethod
     def _normalize_tenant_id(tenant_id: Optional[str]) -> str:
@@ -367,9 +362,7 @@ class PersonaService:
 
         await self._insert_persona(user_id, tenant_id, persona)
         # The custom_personas table is authoritative for definitions. Do not
-        # write a second, unrelated preferences record or mutate a cached
-        # preferences object before the persona insert succeeds.
-        self._user_preferences_cache.pop(self._cache_key(user_id, tenant_id), None)
+        # write a second, unrelated preferences record.
         logger.info("Created persona '%s' for user %s", persona.name, user_id)
         return persona
 
@@ -404,8 +397,6 @@ class PersonaService:
         updated_persona = Persona(**persona_dict)
 
         await self._update_persona_record(user_id, tenant_id, updated_persona)
-        # Reload definitions from their database owner on the next read.
-        self._user_preferences_cache.pop(self._cache_key(user_id, tenant_id), None)
         logger.info("Updated persona '%s' for user %s", updated_persona.name, user_id)
         return updated_persona
 
@@ -480,7 +471,6 @@ class PersonaService:
             if result.rowcount != 1:
                 raise ValueError("Persona preference revision conflict")
 
-        self._user_preferences_cache.pop(self._cache_key(user_id, tenant_id), None)
         return persona, await self.get_user_preferences(user_id, tenant_id)
 
     async def save_and_activate_existing_persona(
@@ -556,7 +546,6 @@ class PersonaService:
             if activated.rowcount != 1:
                 raise ValueError("Persona preference revision conflict")
 
-        self._user_preferences_cache.pop(self._cache_key(user_id, tenant_id), None)
         return await self.get_user_preferences(user_id, tenant_id)
 
     async def delete_persona(self, user_id: str, tenant_id: str, persona_id: str) -> bool:
@@ -569,7 +558,6 @@ class PersonaService:
         if deleted == 0:
             return False
 
-        self._user_preferences_cache.pop(self._cache_key(user_id, tenant_id), None)
         logger.info("Deleted persona %s for user %s", persona_id, user_id)
         return True
 
@@ -605,26 +593,26 @@ class PersonaService:
         return [persona for persona in personas if persona.is_active]
 
     async def get_user_preferences(self, user_id: str, tenant_id: str) -> UserPersonaPreferences:
-        """Get user's persona preferences."""
-        tenant_id = self._normalize_tenant_id(tenant_id)
-        cache_key = self._cache_key(user_id, tenant_id)
-        if cache_key in self._user_preferences_cache:
-            return self._user_preferences_cache[cache_key]
+        """Read current scoped preferences and definitions from PostgreSQL.
 
+        Do not retain mutable user state across requests: other workers can
+        commit preference revisions or edit/delete definitions independently
+        of this process, including without changing the preference revision.
+        """
+        tenant_id = self._normalize_tenant_id(tenant_id)
         preferences_data = await self._load_user_preferences(user_id, tenant_id)
         if preferences_data is None:
             defaults = UserPersonaPreferences(user_id=user_id, tenant_id=tenant_id)
             if not await self._save_user_preferences(user_id, tenant_id, defaults):
                 raise RuntimeError("Initial persona preferences were not persisted")
             # A concurrent initializer may have won and subsequently updated the
-            # row. Never publish or cache speculative defaults as persisted state.
+            # row. Never publish speculative defaults as persisted state.
             preferences_data = await self._load_user_preferences(user_id, tenant_id)
             if preferences_data is None:
                 raise RuntimeError("Initial persona preferences were not persisted")
 
         preferences = UserPersonaPreferences(**preferences_data)
         preferences.custom_personas = await self._load_custom_personas(user_id, tenant_id)
-        self._user_preferences_cache[cache_key] = preferences
         return preferences
 
     async def update_user_preferences(
@@ -694,7 +682,6 @@ class PersonaService:
                 if expected_revision is not None:
                     raise ValueError("Persona preference revision conflict")
                 raise RuntimeError("Persona preferences were not persisted")
-        self._user_preferences_cache.pop(self._cache_key(user_id, tenant_id), None)
         return await self.get_user_preferences(user_id, tenant_id)
 
     async def switch_persona(
@@ -756,7 +743,6 @@ class PersonaService:
                 if expected_revision is not None:
                     raise ValueError("Persona preference revision conflict")
                 raise RuntimeError("Persona activation was not persisted")
-        self._user_preferences_cache.pop(self._cache_key(user_id, tenant_id), None)
         return await self.get_user_preferences(user_id, tenant_id)
 
     async def analyze_user_style(self, message: str) -> Dict[str, Any]:
