@@ -806,3 +806,42 @@ async def test_account_model_selection_accepts_live_discovered_nous_model(monkey
         "model": "deepseek/deepseek-v4-flash",
     }
     assert rejected.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_account_model_selection_preserves_empty_catalog_dynamic_provider(monkeypatch):
+    """Providers with models=[] and a concrete default_model (e.g. Ollama) must still allow
+    selecting any other installed model without 422."""
+    service = FakeAuthService(preferences={})
+
+    async def fake_get_auth_service():
+        return service
+
+    monkeypatch.setattr(settings_routes, "get_auth_service", fake_get_auth_service)
+    from ai_karen_engine.config import llm_provider_config
+
+    monkeypatch.setattr(llm_provider_config, "get_provider_config_manager", lambda: SimpleNamespace(
+        get_provider=lambda name: SimpleNamespace(
+            enabled=True,
+            default_model="deepseek-r1:1.5b",
+            models=[],
+        ) if name == "ollama" else None,
+    ))
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    app = FastAPI()
+    app.include_router(settings_routes.router)
+    app.dependency_overrides[settings_routes.get_current_user] = _principal
+    app.dependency_overrides[settings_routes.get_current_user_with_session_witness] = _principal
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        saved = await client.put("/api/settings/model-selection", json={
+            "provider": "ollama",
+            "model": "qwen3:4b-instruct",
+            "expected_revision": 0,
+        })
+    assert saved.status_code == 200
+    assert saved.json()["model_selection"] == {
+        "provider": "ollama",
+        "model": "qwen3:4b-instruct",
+    }
