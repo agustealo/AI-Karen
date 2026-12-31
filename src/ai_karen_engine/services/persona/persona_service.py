@@ -329,13 +329,15 @@ class PersonaService:
             )
             deleted = int(result.rowcount or 0)
             if deleted:
-                # Clear selection in the same database transaction. A failure
-                # must roll back deletion instead of leaving an orphaned active ID.
+                # Clear selection and advance its revision in the same database
+                # transaction. A stale selection edit must not survive deletion.
+                # Deleting an unselected persona leaves selection revision intact.
                 await session.execute(
                     text(
                         """
                         UPDATE user_persona_preferences
-                        SET active_persona_id = NULL, updated_at = CURRENT_TIMESTAMP
+                        SET active_persona_id = NULL, revision = revision + 1,
+                            updated_at = CURRENT_TIMESTAMP
                         WHERE tenant_id = :tenant_id AND user_id = :user_id
                           AND active_persona_id = :persona_id
                         """

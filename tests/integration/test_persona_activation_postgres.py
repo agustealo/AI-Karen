@@ -90,6 +90,8 @@ async def test_concurrent_switch_delete_and_scoped_denial() -> None:
                     {"candidate": str(uuid4()), "tenant": tenant_id, "user": user_id},
                 )
 
+        before_delete = await observer.get_user_preferences(user_id, tenant_id)
+        assert before_delete.active_persona_id == persona_id
         outcomes = await asyncio.gather(
             service.switch_persona(user_id, tenant_id, persona_id),
             service.delete_persona(user_id, tenant_id, persona_id),
@@ -115,7 +117,20 @@ async def test_concurrent_switch_delete_and_scoped_denial() -> None:
         assert existing is None
         # The already-warm observer cannot retain the deleted definition or
         # selection after the database transaction has committed.
-        assert (await observer.get_user_preferences(user_id, tenant_id)).active_persona_id is None
+        after_delete = await observer.get_user_preferences(user_id, tenant_id)
+        assert after_delete.active_persona_id is None
+        # Deletion clears one active selection. A successful overlapping switch
+        # advances one more revision; a denied switch must not advance it.
+        assert after_delete.revision == before_delete.revision + 1 + int(
+            not isinstance(outcomes[0], Exception)
+        )
+        with pytest.raises(ValueError, match="revision conflict"):
+            await service.update_user_preferences(
+                user_id, tenant_id, {"active_persona_id": "assistant"},
+                expected_revision=before_delete.revision,
+            )
+        assert not await service.delete_persona(user_id, tenant_id, persona_id)
+        assert (await observer.get_user_preferences(user_id, tenant_id)).revision == after_delete.revision
         assert await observer.get_persona(persona_id, user_id, tenant_id) is None
         assert persona_id not in {
             item.id for item in await observer.list_available_personas(user_id, tenant_id)
@@ -233,6 +248,24 @@ async def test_concurrent_switch_delete_and_scoped_denial() -> None:
         durable_reader = PersonaService(db_client=MultiTenantPostgresClient())
         durable = await durable_reader.get_user_preferences(user_id, tenant_id)
         assert durable.model_dump() == committed.model_dump()
+
+        # A different, unselected definition must not advance the selection
+        # revision or affect the existing chosen persona.
+        unselected = str(uuid4())
+        try:
+            await service.create_persona(user_id, tenant_id, {
+                "id": unselected, "name": "Unselected " + unselected[:8],
+                "system_prompt": "Unselected test persona.",
+            })
+            before_unselected_delete = await observer.get_user_preferences(user_id, tenant_id)
+            assert before_unselected_delete.active_persona_id == "assistant"
+            assert await service.delete_persona(user_id, tenant_id, unselected)
+            after_unselected_delete = await observer.get_user_preferences(user_id, tenant_id)
+            assert after_unselected_delete.active_persona_id == before_unselected_delete.active_persona_id
+            assert after_unselected_delete.revision == before_unselected_delete.revision
+        finally:
+            await service._delete_persona_record(user_id, tenant_id, unselected)
+
         # Same worker that previously read the private persona now sees the
         # latest independently committed preference revision and settings.
         assert (await observer.get_user_preferences(user_id, tenant_id)).model_dump() == committed.model_dump()
