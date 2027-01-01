@@ -859,6 +859,61 @@ def _provider_http_client(timeout_seconds: float):
     )
 
 
+_MAX_PROVIDER_ERROR_BODY_BYTES = 2048
+
+
+def _bounded_model_token(model: str | None) -> str:
+    """Model identity that is safe to publish inside a bounded internal code."""
+    if not model:
+        return "unspecified"
+    token = "".join(ch if (ch.isalnum() or ch in "._:-") else "_" for ch in str(model))
+    return token[:64] or "unspecified"
+
+
+def _classify_provider_failure(
+    provider_id: str,
+    request_model: str | None,
+    status: int,
+    body: bytes,
+    *,
+    default_code: str = "provider_http_error",
+) -> str:
+    """Return a truthful, bounded code for a non-2xx provider response.
+
+    The provider body never reaches the caller: only its class decides the code.
+    A model the provider does not have is therefore distinguishable from a wrong
+    route or an upstream fault, instead of collapsing into an unclassified 404
+    that no one can act on.
+    """
+    error_type = ""
+    message = ""
+    if body:
+        try:
+            parsed = json.loads(body.decode("utf-8", "replace"))
+        except (ValueError, RecursionError):
+            parsed = None
+        if isinstance(parsed, dict):
+            error = parsed.get("error")
+            if isinstance(error, dict):
+                value = error.get("type") or error.get("code") or ""
+                error_type = str(value).lower()
+                message = str(error.get("message") or "").lower()
+            elif isinstance(error, str):
+                message = error.lower()
+            else:
+                message = str(parsed.get("message") or "").lower()
+
+    model_unavailable = status == 404 and (
+        error_type in {"not_found_error", "model_not_found", "not_found"}
+        or ("not found" in message and "model" in message)
+    )
+    if model_unavailable:
+        return f"provider_model_unavailable:{provider_id}:{_bounded_model_token(request_model)}"
+    if status == 404:
+        return f"provider_route_unavailable:{provider_id}"
+    return f"{default_code}:{provider_id}:{status}"
+
+
 async def _post_chat_completions(
     endpoint: ProviderEndpoint,
     base_url: str,
@@ -935,8 +990,18 @@ async def _post_chat_completions(
                     if observation is not None:
                         observation.response_status = response.status_code
                     if not 200 <= response.status_code < 300:
+                        failure = bytearray()
+                        async for chunk in response.aiter_bytes(chunk_size=8192):
+                            if len(failure) + len(chunk) > _MAX_PROVIDER_ERROR_BODY_BYTES:
+                                break
+                            failure += chunk
                         raise ProviderExecutionError(
-                            f"provider_http_error:{endpoint.provider_id}:{response.status_code}"
+                            _classify_provider_failure(
+                                endpoint.provider_id,
+                                payload.get("model"),
+                                response.status_code,
+                                bytes(failure),
+                            )
                         )
                     async for chunk in response.aiter_bytes(chunk_size=65536):
                         if len(raw) + len(chunk) > _MAX_COMPLETION_RESPONSE_BYTES:
@@ -1594,8 +1659,19 @@ async def stream_provider_endpoint(
                     ) as response:
                         observation.response_status = response.status_code
                         if not 200 <= response.status_code < 300:
+                            failure = bytearray()
+                            async for chunk in response.aiter_bytes(chunk_size=8192):
+                                if len(failure) + len(chunk) > _MAX_PROVIDER_ERROR_BODY_BYTES:
+                                    break
+                                failure += chunk
                             raise ProviderExecutionError(
-                                f"provider_stream_http_error:{endpoint.provider_id}:{response.status_code}"
+                                _classify_provider_failure(
+                                    endpoint.provider_id,
+                                    selected_model,
+                                    response.status_code,
+                                    bytes(failure),
+                                    default_code="provider_stream_http_error",
+                                )
                             )
                         if "text/event-stream" not in response.headers.get("content-type", "").lower():
                             raise ProviderExecutionError("provider_stream_invalid_content_type")
