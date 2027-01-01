@@ -1213,6 +1213,13 @@ async def _request_text_chat(
     request_model = model or endpoint.default_model
     if request_model == "auto":
         request_model = None
+    # TEMPORARY CI DIAGNOSTIC (diag/model-selection-trace): the model this transport
+    # will actually send, and where it came from.
+    logger.info(
+        "ci_model_trace stage=json_transport provider_id=%s caller_model=%s "
+        "endpoint_default_model=%s wire_model=%s",
+        endpoint.provider_id, model, endpoint.default_model, request_model,
+    )
     if endpoint.provider_id == "hermes_proxy" and not request_model:
         raise ProviderExecutionError("provider_model_selection_required")
 
@@ -1614,6 +1621,13 @@ async def stream_provider_endpoint(
     selected_model = model or endpoint.default_model
     if selected_model == "auto":
         selected_model = None
+    # TEMPORARY CI DIAGNOSTIC (diag/model-selection-trace): the model the SSE
+    # transport will actually send, and where it came from.
+    logger.info(
+        "ci_model_trace stage=sse_transport provider_id=%s caller_model=%s "
+        "endpoint_default_model=%s wire_model=%s",
+        endpoint.provider_id, model, endpoint.default_model, selected_model,
+    )
     if endpoint.provider_id == "hermes_proxy" and not selected_model:
         raise ProviderExecutionError("provider_model_selection_required")
     payload: dict[str, Any] = {

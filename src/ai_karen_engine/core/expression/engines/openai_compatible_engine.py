@@ -97,6 +97,14 @@ class OpenAICompatibleEngine(BaseExpressionEngine):
                 requested_provider, endpoint.provider_id, registry,
             )
         )
+        # TEMPORARY CI DIAGNOSTIC (diag/model-selection-trace): identifies which
+        # layer supplies the model that reaches the provider. No content, no secrets.
+        logger.info(
+            "ci_model_trace stage=engine requested_provider=%s provider_id=%s "
+            "requested_model=%s endpoint_default_model=%s provider_changed=%s",
+            requested_provider, endpoint.provider_id, requested_model,
+            endpoint.default_model, provider_changed,
+        )
         if (
             task.execution_admission is not None
             and not task.execution_admission.plan.degraded_allowed
