@@ -845,3 +845,36 @@ async def test_create_job_validates_and_persists_step_bindings(job):
                 {"task_id": "task-second"},
             ],
         }, user_context=user)
+
+
+@pytest.mark.asyncio
+async def test_stale_manual_revision_rejected_before_claim(monkeypatch):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, MagicMock
+    from ai_karen_engine.persistence.repositories import automation_repository as repo
+
+    original = {"name": "Original", "tasks": [{"task_id": "a"}]}
+    current = {**original, "name": "Edited elsewhere"}
+    result = MagicMock()
+    result.mappings.return_value.one_or_none.return_value = current
+    session = MagicMock()
+    session.execute = AsyncMock(return_value=result)
+
+    @asynccontextmanager
+    async def transaction(*args, **kwargs):
+        yield session
+
+    monkeypatch.setattr(repo, "async_transaction_scope", transaction)
+    repository = repo.SqlAutomationRepository()
+    monkeypatch.setattr(repository, "_reject_consumed_execution_request", AsyncMock())
+    consume = AsyncMock()
+    monkeypatch.setattr(repository, "_consume_execution_request", consume)
+    with pytest.raises(repo.JobRevisionConflictError):
+        await repository.mark_job_running(
+            "job-a", "tenant-a", created_by="owner-a", claim_token=str(uuid.uuid4()),
+            lease_seconds=60, authorize_claim=AsyncMock(), idempotency_key=uuid.uuid4(),
+            expected_revision=repo.compute_job_revision(original),
+        )
+    session.execute.assert_awaited_once()
+    assert "FOR UPDATE" in str(session.execute.await_args.args[0])
+    consume.assert_not_awaited()

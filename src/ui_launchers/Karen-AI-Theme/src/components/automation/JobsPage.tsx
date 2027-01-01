@@ -177,7 +177,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
     mounted.current && !!scope && isCurrentApiPrincipalScope(scope), [scope]);
   const executionRequests = React.useRef(new Set<string>());
   const [pendingRuns, setPendingRuns] = React.useState<ReadonlySet<string>>(new Set());
-  const [runNotice, setRunNotice] = React.useState<{ scope: ApiPrincipalScope; jobId: string; message: string; retryKey?: string } | null>(null);
+  const [runNotice, setRunNotice] = React.useState<{ scope: ApiPrincipalScope; jobId: string; message: string; retryKey?: string; revision?: string | null } | null>(null);
   const runKey = (id: string) => JSON.stringify([principal, id]);
   const abandoning = React.useRef(new Set<string>());
   const [pendingAbandonments, setPendingAbandonments] = React.useState<ReadonlySet<string>>(new Set());
@@ -419,7 +419,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
     }
   };
 
-  const handleExecuteJob = async (id: string, retryKey?: string) => {
+  const handleExecuteJob = async (id: string, revision?: string | null, retryKey?: string) => {
     if (savedActionBlocked(id)) return;
     if (!principal || !verifiedJobs) {
       setErrorMsg("Sign in to manage jobs.");
@@ -442,7 +442,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
 
       if (!current()) return;
       await apiClient.post(`/api/automation/jobs/${encodeURIComponent(id)}/execute`,
-        { idempotency_key: idempotencyKey }, {}, scope);
+        { idempotency_key: idempotencyKey, ...(revision ? { expected_revision: revision } : {}) }, {}, scope);
       if (!current()) return;
       await fetchJobs(scope);
     } catch (error: unknown) {
@@ -451,7 +451,9 @@ function PrincipalJobsPage({ auth, principalScope }: {
       const consumed = response?.status === 409 &&
         response.details?.detail?.code === "execution_request_consumed";
       const acceptanceCode = response?.status === 409 ? response.details?.detail?.code : undefined;
-      const acceptanceMessage = acceptanceCode === "job_reference_recovery_required"
+      const acceptanceMessage = acceptanceCode === "job_revision_conflict"
+        ? "Workflow changed. Refresh and review the latest version before running."
+        : acceptanceCode === "job_reference_recovery_required"
         ? "Sequence not started: its saved task references must be recovered."
         : acceptanceCode === "workflow_capability_unavailable"
           ? `Sequence stopped: ${response?.details?.detail?.message || "A required workflow capability is unavailable."}`
@@ -462,7 +464,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
               : acceptanceCode === "job_verification_contract_invalid"
                 ? "Sequence stopped: a saved task's verification contract is invalid. Correct its definition before running again."
                 : undefined;
-      setRunNotice({ scope, jobId: id,
+      setRunNotice({ scope, jobId: id, revision,
         retryKey: consumed || acceptanceMessage ? undefined : idempotencyKey,
         message: consumed
           ? "The original job request is already consumed. No additional execution was started"
@@ -948,7 +950,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
               onNameChange={(value) => { if (isWorkspaceCurrent() && !editorRequest.current && !deleting.current) setEditName(value); }}
               onDescriptionChange={(value) => { if (isWorkspaceCurrent() && !editorRequest.current && !deleting.current) setEditDescription(value); }}
               onSave={() => void handleStudioRequest("saving")}
-              onRun={() => void handleExecuteJob(studioJob.id)}
+              onRun={() => void handleExecuteJob(studioJob.id, studioJob.revision)}
               onSchedule={() => openSavedSchedule(studioJob)}
               onExport={() => void handleExportTemplate(studioJob)}
               onImport={() => setImportOpen(true)}
@@ -1083,7 +1085,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
                           onClick={() => setPreviewId(job.id)}><Network className="h-4 w-4" /></Button>
                         <Button variant="ghost" size="icon" aria-label={`Run job ${job.name}`}
                           disabled={savedActionBlocked(job.id) || editorBusy || pendingRuns.has(runKey(job.id)) || job.status === "Running" || job.status === "Abandoned" || job.tasks?.some(task => task.review_required || isStepReferenceMissing(task))}
-                          onClick={() => handleExecuteJob(job.id)}>
+                          onClick={() => handleExecuteJob(job.id, job.revision)}>
                           <Play className="h-4 w-4 text-muted-foreground hover:text-green-500" />
                         </Button>
                         <Button variant="ghost" size="icon" aria-label={`Delete job ${job.name}`}
@@ -1198,7 +1200,7 @@ function PrincipalJobsPage({ auth, principalScope }: {
                         disabled={savedActionBlocked(runNotice.jobId) || pendingRuns.has(runKey(runNotice.jobId))}
                         onClick={() => {
                           if (isCurrentApiPrincipalScope(runNotice.scope)) {
-                            void handleExecuteJob(runNotice.jobId, runNotice.retryKey);
+                            void handleExecuteJob(runNotice.jobId, runNotice.revision, runNotice.retryKey);
                           }
                         }}>
                         Retry same job request

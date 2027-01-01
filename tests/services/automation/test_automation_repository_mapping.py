@@ -276,7 +276,7 @@ async def test_unresolved_job_claim_never_updates_history_or_consumes_request(mo
     class Session(_ScopedCronSession):
         async def execute(self, statement, parameters):
             self.executed.append((str(statement), dict(parameters)))
-            if "SELECT tasks FROM public.automation_jobs" in str(statement):
+            if "SELECT tasks, name, description, trigger, updated_at FROM public.automation_jobs" in str(statement):
                 assert "FOR UPDATE" in str(statement)
                 return CandidateResult()
             return _EmptyResult()
@@ -299,7 +299,7 @@ async def test_unresolved_job_claim_never_updates_history_or_consumes_request(mo
         )
     assert len(session.executed) == 2
     assert "automation_execution_requests" in session.executed[0][0]
-    assert "SELECT tasks FROM public.automation_jobs" in session.executed[1][0]
+    assert "SELECT tasks, name, description, trigger, updated_at FROM public.automation_jobs" in session.executed[1][0]
 
 
 @pytest.mark.asyncio

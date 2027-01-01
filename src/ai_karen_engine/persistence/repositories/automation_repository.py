@@ -1640,6 +1640,7 @@ class SqlAutomationRepository:
         claim_token: str, lease_seconds: int,
         authorize_claim: Callable[[AsyncSession], Awaitable[None]],
         idempotency_key: uuid.UUID,
+        expected_revision: Optional[str] = None,
         authorize_source: Optional[Callable[[AsyncSession], Awaitable[None]]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Acquire an exclusive, freshly authorized job claim and consume its request.
@@ -1668,7 +1669,7 @@ class SqlAutomationRepository:
             # request, lock and inspect the actual eligible definition. Both
             # scheduled and manual execution use this single admission fence.
             candidate = (await session.execute(text("""
-                SELECT tasks FROM public.automation_jobs
+                SELECT tasks, name, description, trigger, updated_at FROM public.automation_jobs
                 WHERE job_id = :job_id
                   AND tenant_id = CAST(:tenant_id AS uuid)
                   AND created_by = CAST(:created_by AS uuid)
@@ -1683,6 +1684,8 @@ class SqlAutomationRepository:
                     idempotency_key=idempotency_key, target_type="Job", target_id=job_id,
                 )
                 return None
+            if expected_revision is not None and compute_job_revision(candidate) != expected_revision:
+                raise JobRevisionConflictError("Workflow changed. Reload before running.")
             steps = candidate["tasks"]
             if not isinstance(steps, list) or not steps or any(
                 not isinstance(step, dict)

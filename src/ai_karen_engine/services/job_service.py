@@ -570,6 +570,7 @@ class JobService:
 
     async def execute_job(
         self, job_id: str, user_context: Any, *, idempotency_key: uuid.UUID,
+        expected_revision: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Manual execution requires an original authenticated session."""
         if not isinstance(user_context, UserData):
@@ -578,6 +579,7 @@ class JobService:
             raise ValueError("A UUIDv4 execution request key is required")
         return await self._execute_job(
             job_id, user_context, require_session=True, idempotency_key=idempotency_key,
+            expected_revision=expected_revision,
         )
 
     async def execute_scheduled_job(
@@ -598,6 +600,7 @@ class JobService:
         self, job_id: str, user: UserData, *, require_session: bool,
         idempotency_key: uuid.UUID,
         source_claim: Optional[ScheduledSourceClaim] = None,
+        expected_revision: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Run serial steps through ChatRuntime under one exclusive job lease."""
         self._assert_legacy_cutover()
@@ -630,6 +633,7 @@ class JobService:
             job_id, tenant_id, created_by=owner_id, claim_token=claim_token,
             lease_seconds=lease_seconds, authorize_claim=authorize,
             idempotency_key=idempotency_key,
+            **({"expected_revision": expected_revision} if expected_revision is not None else {}),
             **({"authorize_source": authorize_source} if authorize_source is not None else {}),
         )
         if job is None:
@@ -820,6 +824,7 @@ class JobService:
                     unresolved_step = False
                     results.append({
                         "step": step_name,
+                        **({"executed_revision": expected_revision} if expected_revision is not None else {}),
                         "step_kind": "capability",
                         "task_definition_id": step_ref,
                         "capability_id": step_ref,
@@ -915,6 +920,7 @@ class JobService:
                 unresolved_step = False
                 results.append({
                     "step": step_name,
+                    **({"executed_revision": expected_revision} if expected_revision is not None else {}),
                     "task_definition_id": step_ref,
                     "success": success,
                     "accepted": accepted,

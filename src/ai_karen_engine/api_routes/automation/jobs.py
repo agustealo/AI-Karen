@@ -45,6 +45,7 @@ router = APIRouter(prefix="/automation/jobs", tags=["automation-jobs"])
 
 class JobExecutionRequest(BaseModel):
     idempotency_key: UUID4
+    expected_revision: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{16}$")
 
 
 class JobTemplateImportRequest(BaseModel):
@@ -563,7 +564,10 @@ async def execute_job(
     try:
         return await job_service.execute_job(
             job_id, user_context=user, idempotency_key=execution_request.idempotency_key,
+            **execution_request.model_dump(include={"expected_revision"}, exclude_none=True),
         )
+    except JobRevisionConflictError as exc:
+        raise HTTPException(status_code=409, detail={"code": "job_revision_conflict"}) from exc
     except LegacyAutomationMigrationRequired as exc:
         raise _migration_required(exc) from exc
     except JobNotFoundError as exc:
