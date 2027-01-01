@@ -586,3 +586,46 @@ async def test_partial_durable_selection_updates_are_bound_to_shared_read_revisi
     assert repo.state.workflow_provider_id == "custom-wf"
     with pytest.raises(RuntimeError, match="durable_selection_requires_async_access"):
         a.get_selection("tenant-1")
+
+
+def test_native_mixed_workflow_round_trip():
+    from ai_karen_engine.extensions.automation.native_providers import (
+        _job_to_normalized,
+        _native_payload,
+    )
+
+    provider = "karen-jobs"
+    tasks = [
+        {
+            "step_kind": "capability",
+            "provider_id": provider,
+            "capability_id": "karen.capability.search.intelligent",
+            "config": {"query": "Jamaica news", "max_urls": 3},
+        },
+        {
+            "task_id": "briefing",
+            "instructions": "Summarize",
+            "inputs": [{
+                "name": "publisher",
+                "source": {"step": 0, "field": "structured", "path": "provider"},
+                "type": "string",
+                "required": False,
+            }],
+        },
+        {
+            "task_id": "publish",
+            "instructions": "Prepare draft",
+            "when": {"source_step": 1, "field": "verified", "equals": False},
+            "else_task_id": "review",
+        },
+    ]
+    payload = {"name": "News", "description": "Briefing", "tasks": tasks, "trigger": "Manual Run"}
+    job = {"id": "job-1", "revision": "a" * 64, **payload}
+    definition = _job_to_normalized(job, provider_id=provider)
+    assert definition.revision == job["revision"]
+    assert len(definition.nodes) == 3
+    assert _native_payload(definition, provider) == payload
+    with pytest.raises(ValueError):
+        _native_payload(definition, "other-provider")
+    with pytest.raises(ValueError):
+        _native_payload(definition.model_copy(update={"edges": definition.edges[:1]}), provider)

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
-from typing import Any, Mapping, Optional, Protocol
+from typing import Annotated, Any, Mapping, Optional, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
@@ -156,7 +156,9 @@ class NormalizedWorkflowDefinition(_AutomationRecord):
     description: str = Field(default="", max_length=4000)
     nodes: tuple[NormalizedWorkflowNode, ...] = ()
     edges: tuple[NormalizedWorkflowEdge, ...] = ()
-    revision: int = Field(default=1, ge=1)
+    revision: Annotated[int, Field(ge=1)] | Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] = 1
+    trigger: str = Field(default="Manual Run", min_length=1)
+
     read_only: StrictBool = False
     schema_version: str = Field(default="1.0.0", min_length=1, max_length=32)
 
