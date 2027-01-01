@@ -589,7 +589,7 @@ async def test_partial_durable_selection_updates_are_bound_to_shared_read_revisi
 
 
 @pytest.mark.parametrize("field", ["verified", "f" * 65, "f" * 128])
-def test_native_mixed_workflow_round_trip(field):
+def test_native_workflow_provider_mixed_round_trip(field):
     from ai_karen_engine.extensions.automation.native_providers import (
         _job_to_normalized,
         _native_payload,
@@ -643,7 +643,7 @@ def test_native_mixed_workflow_round_trip(field):
 
 
 @pytest.mark.parametrize("fields", [{}, {"capability_id": None}, {"capability_id": " "}, {"capability_id": 5}])
-def test_invalid_persisted_capability_identity(fields):
+def test_native_workflow_provider_invalid_persisted_capability_identity(fields):
     from ai_karen_engine.extensions.automation.native_providers import _job_to_normalized
 
     job = {"id": "job-1", "tasks": [{"step_kind": "capability", **fields}]}
@@ -652,7 +652,7 @@ def test_invalid_persisted_capability_identity(fields):
 
 
 @pytest.mark.asyncio
-async def test_invalid_workflow_listing_returns_safe_error():
+async def test_native_workflow_provider_invalid_listing_returns_safe_error():
     from fastapi import HTTPException
     from ai_karen_engine.api_routes.automation.providers import list_normalized_workflows
 
