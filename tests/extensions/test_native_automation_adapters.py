@@ -586,3 +586,82 @@ async def test_partial_durable_selection_updates_are_bound_to_shared_read_revisi
     assert repo.state.workflow_provider_id == "custom-wf"
     with pytest.raises(RuntimeError, match="durable_selection_requires_async_access"):
         a.get_selection("tenant-1")
+
+
+@pytest.mark.parametrize("field", ["verified", "f" * 65, "f" * 128])
+def test_native_workflow_provider_mixed_round_trip(field):
+    from ai_karen_engine.extensions.automation.native_providers import (
+        _job_to_normalized,
+        _native_payload,
+    )
+
+    provider = "karen-jobs"
+    tasks = [
+        {
+            "step_kind": "capability",
+            "provider_id": provider,
+            "capability_id": "karen.capability.search.intelligent",
+            "config": {"query": "Jamaica news", "max_urls": 3},
+        },
+        {
+            "task_id": "briefing",
+            "instructions": "Summarize",
+            "inputs": [{
+                "name": "ResearchAnswer",
+                "source": {"step": 0, "field": "structured", "path": "provider"},
+                "type": "string",
+                "required": False,
+            }],
+        },
+        {
+            "task_id": "publish",
+            "instructions": "Prepare draft",
+            "when": {"source_step": 1, "field": field, "equals": False},
+            "else_task_id": "review",
+        },
+    ]
+    payload = {"name": "News", "description": "Briefing", "tasks": tasks, "trigger": "Manual Run"}
+    from ai_karen_engine.persistence.repositories.automation_repository import compute_job_revision
+
+    job = {"id": "job-1", "revision": compute_job_revision(payload), **payload}
+    definition = _job_to_normalized(job, provider_id=provider)
+    assert definition.revision == job["revision"]
+    assert definition.edges[-1].condition_field == field
+    assert definition.nodes[1].inputs[0].name == "ResearchAnswer"
+    assert len(definition.nodes) == 3
+    assert _native_payload(definition, provider) == payload
+    with pytest.raises(ValueError):
+        _native_payload(definition, "other-provider")
+    with pytest.raises(ValueError):
+        _native_payload(definition.model_copy(update={"edges": definition.edges[:1]}), provider)
+    with pytest.raises(ValueError):
+        _native_payload(definition.model_copy(update={"edges": ()}), provider)
+    for invalid in [None, [None], [{}], [{"source": None}], [{"source": {"step": 0}}]]:
+        broken = {**tasks[1], "inputs": invalid}
+        with pytest.raises(ValueError):
+            _job_to_normalized({**job, "tasks": [tasks[0], broken]}, provider_id=provider)
+
+
+@pytest.mark.parametrize("fields", [{}, {"capability_id": None}, {"capability_id": " "}, {"capability_id": 5}])
+def test_native_workflow_provider_invalid_persisted_capability_identity(fields):
+    from ai_karen_engine.extensions.automation.native_providers import _job_to_normalized
+
+    job = {"id": "job-1", "tasks": [{"step_kind": "capability", **fields}]}
+    with pytest.raises(ValueError, match="Invalid persisted capability identifier"):
+        _job_to_normalized(job, provider_id="karen-jobs")
+
+
+@pytest.mark.asyncio
+async def test_native_workflow_provider_invalid_listing_returns_safe_error():
+    from fastapi import HTTPException
+    from ai_karen_engine.api_routes.automation.providers import list_normalized_workflows
+
+    gateway = MagicMock()
+    gateway.get_selection_async = AsyncMock(return_value=AutomationProviderSelection(tenant_id="tenant-1"))
+    gateway.connection_for.return_value.enabled = True
+    adapter = gateway.resolve_workflow_adapter.return_value
+    adapter.list_workflows = AsyncMock(side_effect=ValueError("private workflow content"))
+    with pytest.raises(HTTPException) as error:
+        await list_normalized_workflows(user=MagicMock(tenant_id="tenant-1"), gateway=gateway)
+    assert error.value.status_code == 503
+    assert error.value.detail == "workflow_listing_unavailable"

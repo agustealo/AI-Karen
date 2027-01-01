@@ -79,58 +79,71 @@ def _task_to_normalized(task: Mapping[str, Any], *, provider_id: str) -> Normali
     )
 
 
+def _normalize_binding(item: Any, step_index: int) -> NormalizedWorkflowBinding:
+    if not isinstance(item, Mapping):
+        raise ValueError("Invalid persisted binding")
+    source = item.get("source", item)
+    if not isinstance(source, Mapping):
+        raise ValueError("Invalid persisted binding source")
+    index = source.get("step") if "source" in item else item.get("source_step")
+    if type(index) is not int or not 0 <= index < step_index:
+        raise ValueError("Binding must reference an earlier step")
+    return NormalizedWorkflowBinding(
+        name=item.get("name"),
+        source_node_id=f"step-{index}",
+        field=source.get("field"),
+        path=source.get("path"),
+        value_type=item.get("type", "string"),
+        required=item.get("required", True),
+    )
+
+
 def _job_to_normalized(job: Mapping[str, Any], *, provider_id: str) -> NormalizedWorkflowDefinition:
-    steps = list(job.get("steps") or [])
+    steps = list(job.get("tasks", job.get("steps")) or [])
     nodes: list[NormalizedWorkflowNode] = []
     edges: list[NormalizedWorkflowEdge] = []
     for idx, step in enumerate(steps):
         if not isinstance(step, Mapping):
-            continue
+            raise ValueError("Invalid native workflow step")
         node_id = f"step-{idx}"
-        task_id = str(step.get("task_definition_id") or "")
-        raw_inputs = list(step.get("inputs") or [])
-        bindings = tuple(
-            NormalizedWorkflowBinding(
-                name=str(item["name"]),
-                source_node_id=f"step-{int(item['source_step'])}",
-                field=str(item["field"]),
-                path=str(item["path"]) if item.get("path") is not None else None,
-                value_type=str(item.get("type") or "string"),
-                required=bool(item.get("required", True)),
-            )
-            for item in raw_inputs
-            if isinstance(item, Mapping)
-            and item.get("name")
-            and item.get("source_step") is not None
-            and item.get("field")
-        )
+        task_id = str(step.get("task_id") or step.get("task_definition_id") or "")
+        capability = step.get("step_kind") == "capability"
+        capability_id = step.get("capability_id") if capability else f"karen.task.{task_id}"
+        if not isinstance(capability_id, str) or not capability_id.strip():
+            raise ValueError("Invalid persisted capability identifier")
+        condition = step.get("when") or {}
+        cond_source = condition.get("source_step", step.get("condition_source_step"))
+        cond_field = condition.get("field", step.get("condition_field"))
+        config = dict(step.get("config") or {}) if capability else {
+            "task_definition_id": task_id,
+            "instructions": step.get("instructions"),
+        }
+        if cond_source is not None:
+            config["when"] = condition or {"source_step": cond_source, "field": cond_field, "equals": True}
+            config["else_task_id"] = step.get("else_task_id", step.get("else_task_definition_id"))
+        raw_inputs = step.get("inputs", [])
+        if not isinstance(raw_inputs, (list, tuple)):
+            raise ValueError("Invalid persisted workflow inputs")
+        bindings = tuple(_normalize_binding(item, idx) for item in raw_inputs)
         nodes.append(
             NormalizedWorkflowNode(
                 node_id=node_id,
-                capability_id=f"karen.task.{task_id}" if task_id else "karen.task",
-                title=str(step.get("task_name") or f"Step {idx + 1}")[:240],
-                provider_id=provider_id,
-                config={
-                    "task_definition_id": task_id,
-                    "instructions": step.get("instructions"),
-                    "condition_source_step": step.get("condition_source_step"),
-                    "condition_field": step.get("condition_field"),
-                    "else_task_definition_id": step.get("else_task_definition_id"),
-                },
+                capability_id=capability_id,
+                title=str(step.get("name") or step.get("task_name") or f"Step {idx + 1}")[:240],
+                provider_id=step.get("provider_id") or provider_id,
+                config=config,
                 inputs=bindings,
             )
         )
         if idx > 0:
-            cond_source = step.get("condition_source_step")
-            cond_field = step.get("condition_field")
             if cond_source is not None and cond_field:
                 edges.append(
                     NormalizedWorkflowEdge(
                         edge_id=f"edge-cond-{int(cond_source)}-{idx}",
                         source_node_id=f"step-{int(cond_source)}",
                         target_node_id=node_id,
-                        condition_field=str(cond_field)[:64],
-                        label=f"if {cond_field}",
+                        condition_field=str(cond_field),
+                        label=f"if {cond_field}"[:120],
                     )
                 )
             else:
@@ -148,10 +161,73 @@ def _job_to_normalized(job: Mapping[str, Any], *, provider_id: str) -> Normalize
         description=str(job.get("description") or "")[:4000],
         nodes=tuple(nodes),
         edges=tuple(edges),
-        revision=1,
+        revision=job.get("revision", 1),
+        trigger=job.get("trigger") or "Manual Run",
         read_only=False,
         schema_version="1.0.0",
     )
+
+
+def _native_payload(definition: NormalizedWorkflowDefinition, provider_id: str) -> dict[str, Any]:
+    """Translate ordered nodes into JobService input for both create and update."""
+    if definition.provider_id != provider_id or definition.read_only:
+        raise ValueError("Workflow is not writable by this provider")
+    if not definition.nodes:
+        raise ValueError("Workflow must contain at least one step")
+    tasks: list[dict[str, Any]] = []
+    indices: dict[str, int] = {}
+    expected_edges = []
+    for index, node in enumerate(definition.nodes):
+        if node.provider_id != provider_id or node.node_id in indices:
+            raise ValueError("Invalid workflow node identity")
+        config = dict(node.config)
+        step: dict[str, Any]
+        if node.capability_id.startswith("karen.task."):
+            task_id = node.capability_id.removeprefix("karen.task.")
+            if not task_id or config.pop("task_definition_id", task_id) != task_id:
+                raise ValueError("Inconsistent task identity")
+            if config.keys() - {"instructions", "when", "else_task_id"}:
+                raise ValueError("Unsupported native task configuration")
+            step = {"task_id": task_id, **config}
+        elif node.capability_id.startswith("karen.capability."):
+            step = {
+                "step_kind": "capability",
+                "capability_id": node.capability_id,
+                "provider_id": provider_id,
+                "config": config,
+            }
+        else:
+            raise ValueError("Unsupported native capability")
+        inputs = []
+        for binding in node.inputs:
+            if binding.source_node_id not in indices:
+                raise ValueError("Binding must reference an earlier workflow node")
+            source = {"step": indices[binding.source_node_id], "field": binding.field}
+            if binding.path is not None:
+                source["path"] = binding.path
+            inputs.append({"name": binding.name, "source": source,
+                           "type": binding.value_type, "required": binding.required})
+        if inputs:
+            step["inputs"] = inputs
+        condition = step.get("when") or {}
+        if not isinstance(condition, Mapping):
+            raise ValueError("Invalid workflow condition")
+        source_index = condition.get("source_step", index - 1)
+        if condition and (type(source_index) is not int or not 0 <= source_index < index):
+            raise ValueError("Condition must reference an earlier workflow node")
+        if index:
+            expected_edges.append((definition.nodes[source_index].node_id, node.node_id, condition.get("field")))
+        indices[node.node_id] = index
+        tasks.append(step)
+    edges = [(edge.source_node_id, edge.target_node_id, edge.condition_field) for edge in definition.edges]
+    if len(edges) != len(expected_edges) or set(edges) != set(expected_edges):
+        raise ValueError("Unsupported native workflow edges")
+    return {
+        "name": definition.name,
+        "description": definition.description,
+        "trigger": definition.trigger,
+        "tasks": tasks,
+    }
 
 
 class KarenNativeTaskProvider:
@@ -377,34 +453,8 @@ class KarenNativeWorkflowProvider:
         user: Optional[UserData] = None,
     ) -> NormalizedWorkflowDefinition:
         principal = _require_user(user, connection=connection)
-        steps = []
-        for node in definition.nodes:
-            cfg = node.config
-            step_payload: dict[str, Any] = {
-                "task_definition_id": str(cfg.get("task_definition_id") or node.capability_id.removeprefix("karen.task.")),
-            }
-            if cfg.get("instructions") is not None:
-                step_payload["instructions"] = cfg["instructions"]
-            if node.inputs:
-                step_payload["inputs"] = [
-                    {
-                        "name": binding.name,
-                        "source_step": int(binding.source_node_id.removeprefix("step-")),
-                        "field": binding.field,
-                        **({"path": binding.path} if binding.path is not None else {}),
-                        "type": binding.value_type,
-                        "required": binding.required,
-                    }
-                    for binding in node.inputs
-                ]
-            steps.append(step_payload)
         created = await self._jobs.create_job(
-            {
-                "name": definition.name,
-                "description": definition.description,
-                "steps": steps,
-                "trigger": "Manual Run",
-            },
+            _native_payload(definition, self.provider_id),
             user_context=principal,
         )
         return _job_to_normalized(created, provider_id=self.provider_id)
@@ -419,52 +469,16 @@ class KarenNativeWorkflowProvider:
         expected_revision: Optional[str] = None,
     ) -> NormalizedWorkflowDefinition:
         principal = _require_user(user, connection=connection)
-        revision = str(expected_revision or definition.revision or "").strip()
-        steps = [
-            {
-                "task_id": str(
-                    node.config.get("task_definition_id")
-                    or node.capability_id.removeprefix("karen.task.")
-                ),
-                **(
-                    {"instructions": node.config["instructions"]}
-                    if node.config.get("instructions") is not None
-                    else {}
-                ),
-                **(
-                    {
-                        "inputs": [
-                            {
-                                "name": binding.name,
-                                "source": {
-                                    "step": int(binding.source_node_id.removeprefix("step-")),
-                                    "field": binding.field,
-                                    **(
-                                        {"path": binding.path}
-                                        if binding.path is not None
-                                        else {}
-                                    ),
-                                },
-                                "type": binding.value_type,
-                                "required": binding.required,
-                            }
-                            for binding in node.inputs
-                        ]
-                    }
-                    if node.inputs
-                    else {}
-                ),
-            }
-            for node in definition.nodes
-        ]
+        if definition.workflow_id != workflow_id:
+            raise ValueError("Workflow identity mismatch")
+        revision = expected_revision or definition.revision
+        if isinstance(definition.revision, str) and revision != definition.revision:
+            raise ValueError("Conflicting workflow revisions")
+        if not isinstance(revision, str) or not revision.strip():
+            raise ValueError("Native workflow revision required")
         updated = await self._jobs.update_job(
             workflow_id,
-            {
-                "name": definition.name,
-                "description": definition.description,
-                "tasks": steps,
-                "trigger": "Manual Run",
-            },
+            _native_payload(definition, self.provider_id),
             expected_revision=revision,
             user_context=principal,
         )
@@ -476,18 +490,11 @@ class KarenNativeWorkflowProvider:
         connection: AutomationProviderConnection,
         definition: NormalizedWorkflowDefinition,
     ) -> tuple[str, ...]:
-        errors: list[str] = []
-        if not definition.nodes:
-            errors.append("Workflow must contain at least one step")
-        seen_ids: set[str] = set()
-        for idx, node in enumerate(definition.nodes):
-            seen_ids.add(node.node_id)
-            for binding in node.inputs:
-                if binding.source_node_id not in seen_ids or binding.source_node_id == node.node_id:
-                    errors.append(
-                        f"Step {idx + 1} binding '{binding.name}' must reference an earlier step"
-                    )
-        return tuple(errors)
+        try:
+            _native_payload(definition, self.provider_id)
+        except ValueError as error:
+            return (str(error),)
+        return ()
 
     async def execute_workflow(
         self,
