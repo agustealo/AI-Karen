@@ -588,7 +588,8 @@ async def test_partial_durable_selection_updates_are_bound_to_shared_read_revisi
         a.get_selection("tenant-1")
 
 
-def test_native_mixed_workflow_round_trip():
+@pytest.mark.parametrize("field", ["verified", "f" * 65, "f" * 128])
+def test_native_mixed_workflow_round_trip(field):
     from ai_karen_engine.extensions.automation.native_providers import (
         _job_to_normalized,
         _native_payload,
@@ -606,7 +607,7 @@ def test_native_mixed_workflow_round_trip():
             "task_id": "briefing",
             "instructions": "Summarize",
             "inputs": [{
-                "name": "publisher",
+                "name": "ResearchAnswer",
                 "source": {"step": 0, "field": "structured", "path": "provider"},
                 "type": "string",
                 "required": False,
@@ -615,7 +616,7 @@ def test_native_mixed_workflow_round_trip():
         {
             "task_id": "publish",
             "instructions": "Prepare draft",
-            "when": {"source_step": 1, "field": "verified", "equals": False},
+            "when": {"source_step": 1, "field": field, "equals": False},
             "else_task_id": "review",
         },
     ]
@@ -625,6 +626,8 @@ def test_native_mixed_workflow_round_trip():
     job = {"id": "job-1", "revision": compute_job_revision(payload), **payload}
     definition = _job_to_normalized(job, provider_id=provider)
     assert definition.revision == job["revision"]
+    assert definition.edges[-1].condition_field == field
+    assert definition.nodes[1].inputs[0].name == "ResearchAnswer"
     assert len(definition.nodes) == 3
     assert _native_payload(definition, provider) == payload
     with pytest.raises(ValueError):

@@ -139,8 +139,8 @@ def _job_to_normalized(job: Mapping[str, Any], *, provider_id: str) -> Normalize
                         edge_id=f"edge-cond-{int(cond_source)}-{idx}",
                         source_node_id=f"step-{int(cond_source)}",
                         target_node_id=node_id,
-                        condition_field=str(cond_field)[:64],
-                        label=f"if {cond_field}",
+                        condition_field=str(cond_field),
+                        label=f"if {cond_field}"[:120],
                     )
                 )
             else:
