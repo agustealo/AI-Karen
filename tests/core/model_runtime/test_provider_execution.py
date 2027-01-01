@@ -75,6 +75,105 @@ def test_explicit_ollama_override_path_remains_authoritative(monkeypatch) -> Non
 
 
 @pytest.mark.asyncio
+async def test_missing_model_404_is_reported_as_model_unavailable(monkeypatch) -> None:
+    """Ollama answers 404 when the model is absent; that must be named, not collapsed."""
+    import json
+
+    from ai_karen_engine.core.model_runtime import provider_execution
+    from ai_karen_engine.core.model_runtime.provider_execution import ProviderExecutionError
+
+    body = json.dumps({
+        "error": {
+            "message": "model 'qwen3:4b-instruct' not found",
+            "type": "not_found_error",
+        }
+    }).encode()
+
+    def not_found(request):
+        return httpx.Response(404, content=body)
+
+    _mock_client(monkeypatch, not_found)
+    with pytest.raises(ProviderExecutionError) as excinfo:
+        await provider_execution.execute_provider_endpoint(
+            _endpoint("ollama-local"),
+            messages=[{"role": "user", "content": "hi"}],
+            model="qwen3:4b-instruct",
+            max_tokens=16,
+            temperature=0.0,
+            response_schema={"type": "object"},
+        )
+    assert str(excinfo.value) == "provider_model_unavailable:ollama-local:qwen3:4b-instruct"
+
+
+@pytest.mark.asyncio
+async def test_404_without_model_semantics_is_reported_as_route_unavailable(monkeypatch) -> None:
+    from ai_karen_engine.core.model_runtime import provider_execution
+    from ai_karen_engine.core.model_runtime.provider_execution import ProviderExecutionError
+
+    def bare_404(request):
+        return httpx.Response(404, content=b"<html>Not Found</html>")
+
+    _mock_client(monkeypatch, bare_404)
+    with pytest.raises(ProviderExecutionError) as excinfo:
+        await provider_execution.execute_provider_endpoint(
+            _endpoint("ollama-local"),
+            messages=[{"role": "user", "content": "hi"}],
+            model="qwen3:4b-instruct",
+            max_tokens=16,
+            temperature=0.0,
+        )
+    assert str(excinfo.value) == "provider_route_unavailable:ollama-local"
+
+
+@pytest.mark.asyncio
+async def test_non_404_provider_failure_keeps_legacy_code(monkeypatch) -> None:
+    from ai_karen_engine.core.model_runtime import provider_execution
+    from ai_karen_engine.core.model_runtime.provider_execution import ProviderExecutionError
+
+    def upstream_failure(request):
+        return httpx.Response(503, content=b'{"error": {"type": "overloaded"}}')
+
+    _mock_client(monkeypatch, upstream_failure)
+    with pytest.raises(ProviderExecutionError) as excinfo:
+        await provider_execution.execute_provider_endpoint(
+            _endpoint("ollama-local"),
+            messages=[{"role": "user", "content": "hi"}],
+            model="qwen3:4b-instruct",
+            max_tokens=16,
+            temperature=0.0,
+        )
+    assert str(excinfo.value) == "provider_http_error:ollama-local:503"
+
+
+@pytest.mark.asyncio
+async def test_stream_missing_model_404_is_reported_as_model_unavailable(monkeypatch) -> None:
+    import json
+
+    from ai_karen_engine.core.model_runtime import provider_execution
+    from ai_karen_engine.core.model_runtime.provider_execution import ProviderExecutionError
+
+    body = json.dumps({
+        "error": {"message": "model 'qwen3:4b-instruct' not found", "type": "not_found_error"}
+    }).encode()
+
+    def not_found(request):
+        return httpx.Response(404, content=body)
+
+    _mock_client(monkeypatch, not_found)
+    with pytest.raises(ProviderExecutionError) as excinfo:
+        async for _ in provider_execution.stream_provider_endpoint(
+            _endpoint("ollama-local"),
+            messages=[{"role": "user", "content": "hi"}],
+            model="qwen3:4b-instruct",
+            max_tokens=16,
+            temperature=0.0,
+            timeout_ms=5000,
+        ):
+            pass
+    assert str(excinfo.value) == "provider_model_unavailable:ollama-local:qwen3:4b-instruct"
+
+
+@pytest.mark.asyncio
 async def test_openai_compatible_executor_retains_finish_reason(monkeypatch) -> None:
     import json
 
