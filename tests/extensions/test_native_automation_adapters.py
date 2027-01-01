@@ -640,3 +640,28 @@ def test_native_mixed_workflow_round_trip(field):
         broken = {**tasks[1], "inputs": invalid}
         with pytest.raises(ValueError):
             _job_to_normalized({**job, "tasks": [tasks[0], broken]}, provider_id=provider)
+
+
+@pytest.mark.parametrize("fields", [{}, {"capability_id": None}, {"capability_id": " "}, {"capability_id": 5}])
+def test_invalid_persisted_capability_identity(fields):
+    from ai_karen_engine.extensions.automation.native_providers import _job_to_normalized
+
+    job = {"id": "job-1", "tasks": [{"step_kind": "capability", **fields}]}
+    with pytest.raises(ValueError, match="Invalid persisted capability identifier"):
+        _job_to_normalized(job, provider_id="karen-jobs")
+
+
+@pytest.mark.asyncio
+async def test_invalid_workflow_listing_returns_safe_error():
+    from fastapi import HTTPException
+    from ai_karen_engine.api_routes.automation.providers import list_normalized_workflows
+
+    gateway = MagicMock()
+    gateway.get_selection_async = AsyncMock(return_value=AutomationProviderSelection(tenant_id="tenant-1"))
+    gateway.connection_for.return_value.enabled = True
+    adapter = gateway.resolve_workflow_adapter.return_value
+    adapter.list_workflows = AsyncMock(side_effect=ValueError("private workflow content"))
+    with pytest.raises(HTTPException) as error:
+        await list_normalized_workflows(user=MagicMock(tenant_id="tenant-1"), gateway=gateway)
+    assert error.value.status_code == 503
+    assert error.value.detail == "workflow_listing_unavailable"

@@ -113,7 +113,10 @@ async def list_normalized_workflows(
     )
     if not conn.enabled:
         raise HTTPException(status_code=503, detail="workflow_provider_unavailable")
-    workflows = await adapter.list_workflows(connection=conn, user=user)
+    try:
+        workflows = await adapter.list_workflows(connection=conn, user=user)
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail="workflow_listing_unavailable") from exc
     return {
         "provider_id": selection.workflow_provider_id,
         "workflows": [wf.model_dump() for wf in workflows],

@@ -108,6 +108,9 @@ def _job_to_normalized(job: Mapping[str, Any], *, provider_id: str) -> Normalize
         node_id = f"step-{idx}"
         task_id = str(step.get("task_id") or step.get("task_definition_id") or "")
         capability = step.get("step_kind") == "capability"
+        capability_id = step.get("capability_id") if capability else f"karen.task.{task_id}"
+        if not isinstance(capability_id, str) or not capability_id.strip():
+            raise ValueError("Invalid persisted capability identifier")
         condition = step.get("when") or {}
         cond_source = condition.get("source_step", step.get("condition_source_step"))
         cond_field = condition.get("field", step.get("condition_field"))
@@ -125,7 +128,7 @@ def _job_to_normalized(job: Mapping[str, Any], *, provider_id: str) -> Normalize
         nodes.append(
             NormalizedWorkflowNode(
                 node_id=node_id,
-                capability_id=step["capability_id"] if capability else f"karen.task.{task_id}",
+                capability_id=capability_id,
                 title=str(step.get("name") or step.get("task_name") or f"Step {idx + 1}")[:240],
                 provider_id=step.get("provider_id") or provider_id,
                 config=config,

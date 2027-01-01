@@ -184,3 +184,5 @@ The task palette combines search with availability filtering. Check the alternat
 ## KAS-03B first slice — native workflow conversion
 
 Candidate based on 0b03b42a3810. Native hydration reads tasks and nested binding sources with legacy steps compatibility. Create, update and structural validation share the native payload conversion. Preserve the native revision token on update. Mixed Search and task conversion checked in isolation with Pydantic. Adapter integration, real database concurrency and signed-in local acceptance pending.
+
+PR #1727 follow-up. Native revision tokens use 16 lowercase hex characters. Binding names preserve case and condition fields preserve all 128 characters. Malformed capability identifiers fail validation. A failed workflow projection returns HTTP 503 with a redacted detail code so callers can distinguish an unavailable listing from an empty one.
