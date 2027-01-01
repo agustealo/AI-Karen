@@ -57,7 +57,49 @@ async def test_concurrent_switch_delete_and_scoped_denial() -> None:
         edited = await service.update_persona(
             user_id, tenant_id, persona_id, {"name": "Edited " + persona_id[:8]}
         )
-        assert (await observer.get_persona(persona_id, user_id, tenant_id)).name == edited.name
+        persisted_edit = await observer.get_persona(persona_id, user_id, tenant_id)
+        assert persisted_edit.name == edited.name
+        assert persisted_edit.updated_at == edited.updated_at
+
+        # Force a second worker to hold an actually observed, now-stale
+        # definition. Both subsequent writes use the actual database CAS.
+        stale = await observer.get_user_preferences(user_id, tenant_id)
+        winner = await service.update_persona(
+            user_id, tenant_id, persona_id, {"description": "Committed winner"}
+        )
+        assert winner.updated_at > persisted_edit.updated_at
+        assert (await service.get_user_preferences(user_id, tenant_id)).revision == stale.revision
+        stale_worker = PersonaService(db_client=MultiTenantPostgresClient())
+
+        async def stale_read(scoped_user, scoped_tenant):
+            assert (scoped_user, scoped_tenant) == (user_id, tenant_id)
+            return stale
+
+        stale_worker.get_user_preferences = stale_read
+        with pytest.raises(ValueError, match="definition revision conflict"):
+            await stale_worker.update_persona(
+                user_id, tenant_id, persona_id, {"description": "Stale overwrite"}
+            )
+        with pytest.raises(ValueError, match="definition revision conflict"):
+            await stale_worker.save_and_activate_existing_persona(
+                user_id, tenant_id, persona_id, name=winner.name,
+                description="Stale activation", system_prompt="Stale but valid instructions.",
+                expected_revision=stale.revision,
+            )
+        final_definition = await observer.get_persona(persona_id, user_id, tenant_id)
+        assert final_definition.model_dump() == winner.model_dump()
+        assert (await observer.get_user_preferences(user_id, tenant_id)).revision == stale.revision
+
+        # A fresh atomic save still succeeds and advances both versions.
+        fresh_save = await observer.save_and_activate_existing_persona(
+            user_id, tenant_id, persona_id, name=winner.name,
+            description="Fresh activation", system_prompt="Fresh and valid instructions.",
+            expected_revision=stale.revision,
+        )
+        assert fresh_save.revision == stale.revision + 1
+        fresh_definition = await service.get_persona(persona_id, user_id, tenant_id)
+        assert fresh_definition.description == "Fresh activation"
+        assert fresh_definition.updated_at > winner.updated_at
 
         # Deny cross-user/tenant use while the custom persona still exists.
         # The fixture user/tenant values are isolated to disposable CI.
