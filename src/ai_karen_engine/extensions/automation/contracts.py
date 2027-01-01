@@ -156,7 +156,7 @@ class NormalizedWorkflowDefinition(_AutomationRecord):
     description: str = Field(default="", max_length=4000)
     nodes: tuple[NormalizedWorkflowNode, ...] = ()
     edges: tuple[NormalizedWorkflowEdge, ...] = ()
-    revision: Annotated[int, Field(ge=1)] | Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")] = 1
+    revision: Annotated[int, Field(strict=True, ge=1)] | Annotated[str, Field(pattern=r"^[a-f0-9]{16}$")] = 1
     trigger: str = Field(default="Manual Run", min_length=1)
 
     read_only: StrictBool = False

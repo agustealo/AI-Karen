@@ -620,7 +620,9 @@ def test_native_mixed_workflow_round_trip():
         },
     ]
     payload = {"name": "News", "description": "Briefing", "tasks": tasks, "trigger": "Manual Run"}
-    job = {"id": "job-1", "revision": "a" * 64, **payload}
+    from ai_karen_engine.persistence.repositories.automation_repository import compute_job_revision
+
+    job = {"id": "job-1", "revision": compute_job_revision(payload), **payload}
     definition = _job_to_normalized(job, provider_id=provider)
     assert definition.revision == job["revision"]
     assert len(definition.nodes) == 3
@@ -629,3 +631,9 @@ def test_native_mixed_workflow_round_trip():
         _native_payload(definition, "other-provider")
     with pytest.raises(ValueError):
         _native_payload(definition.model_copy(update={"edges": definition.edges[:1]}), provider)
+    with pytest.raises(ValueError):
+        _native_payload(definition.model_copy(update={"edges": ()}), provider)
+    for invalid in [None, [None], [{}], [{"source": None}], [{"source": {"step": 0}}]]:
+        broken = {**tasks[1], "inputs": invalid}
+        with pytest.raises(ValueError):
+            _job_to_normalized({**job, "tasks": [tasks[0], broken]}, provider_id=provider)

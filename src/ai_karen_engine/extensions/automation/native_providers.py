@@ -79,6 +79,25 @@ def _task_to_normalized(task: Mapping[str, Any], *, provider_id: str) -> Normali
     )
 
 
+def _normalize_binding(item: Any, step_index: int) -> NormalizedWorkflowBinding:
+    if not isinstance(item, Mapping):
+        raise ValueError("Invalid persisted binding")
+    source = item.get("source", item)
+    if not isinstance(source, Mapping):
+        raise ValueError("Invalid persisted binding source")
+    index = source.get("step") if "source" in item else item.get("source_step")
+    if type(index) is not int or not 0 <= index < step_index:
+        raise ValueError("Binding must reference an earlier step")
+    return NormalizedWorkflowBinding(
+        name=item.get("name"),
+        source_node_id=f"step-{index}",
+        field=source.get("field"),
+        path=source.get("path"),
+        value_type=item.get("type", "string"),
+        required=item.get("required", True),
+    )
+
+
 def _job_to_normalized(job: Mapping[str, Any], *, provider_id: str) -> NormalizedWorkflowDefinition:
     steps = list(job.get("tasks", job.get("steps")) or [])
     nodes: list[NormalizedWorkflowNode] = []
@@ -99,18 +118,10 @@ def _job_to_normalized(job: Mapping[str, Any], *, provider_id: str) -> Normalize
         if cond_source is not None:
             config["when"] = condition or {"source_step": cond_source, "field": cond_field, "equals": True}
             config["else_task_id"] = step.get("else_task_id", step.get("else_task_definition_id"))
-        raw_inputs = list(step.get("inputs") or [])
-        bindings = tuple(
-            NormalizedWorkflowBinding(
-                name=str(item["name"]),
-                source_node_id=f"step-{int(item.get('source', item).get('step', item.get('source_step')))}",
-                field=str(item.get("source", item)["field"]),
-                path=item.get("source", item).get("path"),
-                value_type=str(item.get("type") or "string"),
-                required=bool(item.get("required", True)),
-            )
-            for item in raw_inputs
-        )
+        raw_inputs = step.get("inputs", [])
+        if not isinstance(raw_inputs, (list, tuple)):
+            raise ValueError("Invalid persisted workflow inputs")
+        bindings = tuple(_normalize_binding(item, idx) for item in raw_inputs)
         nodes.append(
             NormalizedWorkflowNode(
                 node_id=node_id,
@@ -147,7 +158,7 @@ def _job_to_normalized(job: Mapping[str, Any], *, provider_id: str) -> Normalize
         description=str(job.get("description") or "")[:4000],
         nodes=tuple(nodes),
         edges=tuple(edges),
-        revision=job.get("revision") or 1,
+        revision=job.get("revision", 1),
         trigger=job.get("trigger") or "Manual Run",
         read_only=False,
         schema_version="1.0.0",
@@ -206,7 +217,7 @@ def _native_payload(definition: NormalizedWorkflowDefinition, provider_id: str) 
         indices[node.node_id] = index
         tasks.append(step)
     edges = [(edge.source_node_id, edge.target_node_id, edge.condition_field) for edge in definition.edges]
-    if edges and (len(edges) != len(expected_edges) or set(edges) != set(expected_edges)):
+    if len(edges) != len(expected_edges) or set(edges) != set(expected_edges):
         raise ValueError("Unsupported native workflow edges")
     return {
         "name": definition.name,
