@@ -84,7 +84,13 @@ class SpacyAnalyzer:
         self._last_error: str | None = None
         self._model_source = "unavailable"
         self._local_pipeline_incompatible = False
+        self._cache_compatibility: dict[str, Any] | None = None
         self._initialize()
+
+    @property
+    def cache_compatibility(self) -> dict[str, Any] | None:
+        """Diagnostics for a rejected local pipeline cache, or None when compatible."""
+        return dict(self._cache_compatibility) if self._cache_compatibility else None
 
     @staticmethod
     def _pipeline_compatible(metadata: Any) -> bool:
@@ -136,8 +142,24 @@ class SpacyAnalyzer:
                         )
                 else:
                     self._local_pipeline_incompatible = True
+                    # Report the exact mismatch: the cache is user-owned data and
+                    # must be repaired from the packaged pipeline, never deleted
+                    # or silently swapped.
+                    self._cache_compatibility = {
+                        "cache_path": str(local_model_path),
+                        "installed_spacy": spacy.__version__,
+                        "required_by_cache": str(metadata.get("spacy_version")),
+                        "cached_pipeline_version": str(metadata.get("version")),
+                        "action": "reinstall_local_cache_from_packaged_pipeline",
+                    }
                     logger.warning(
-                        "Skipping local spaCy pipeline incompatible with installed runtime"
+                        "Skipping local spaCy pipeline incompatible with installed runtime "
+                        "(installed=%s required_by_cache=%s cached_pipeline_version=%s cache=%s); "
+                        "repair the cache from the packaged pipeline, do not delete user-owned models",
+                        spacy.__version__,
+                        metadata.get("spacy_version"),
+                        metadata.get("version"),
+                        local_model_path,
                     )
             except (OSError, ValueError, OverflowError, TypeError) as exc:
                 self._last_error = f"{type(exc).__name__}: {exc}"
