@@ -256,6 +256,11 @@ jobs:
           KAREN_SMOKE_LIVE_MODEL_BASE_URL: http://127.0.0.1:11434/v1
           KAREN_SMOKE_LIVE_MODEL_PROVIDER: ollama-local
           KAREN_SMOKE_LIVE_MODEL_TIMEOUT_SECONDS: "120"
+          # Hosted CPU needs the same wall clock the transport timeout already
+          # allows: a single measured call took 36.9s against a fixed 30s
+          # proof budget. The proof still asserts the granted plan equals the
+          # requested budget, so this sizes the host, not the acceptance bar.
+          KAREN_STRATEGY_PROOF_DURATION_MS: "120000"
           KAREN_SMOKE_ONLY_OLLAMA_SETTINGS: "true"
           KAREN_SMOKE_DUAL_STRATEGY_LIVE_PROOF: ${{ env.KAREN_OLLAMA_MODEL_QUALIFICATION }}
           # Explicit maintainer opt-in on same-repository PR synchronization.
