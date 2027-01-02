@@ -30,7 +30,7 @@ class OwnerLocalGate(unittest.TestCase):
         self.git("commit", "-qm", "base", "--allow-empty")
         self.base = self.git("rev-parse", "HEAD")
         self.git("checkout", "-qb", "topic")
-        self.path = Path("src/ai_karen_engine/services/tooling/internet_capability_service.py")
+        self.path = Path("src/ai_karen_engine/services/search/search_query_planner.py")
         self.path.parent.mkdir(parents=True)
         self.path.write_text("x = 1\n")
         self.git("add", ".")
@@ -49,7 +49,7 @@ class OwnerLocalGate(unittest.TestCase):
         self.receipt = {
             "repository_id": 11, "pr": 5, "head": self.head, "base": self.base,
             "tree": self.tree, "attestation": "owner-local-passed",
-            "checks": [{"command": "pytest tests/services/test_internet_capability_cortex_mode.py -q", "exit_code": 0}],
+            "checks": [{"command": "pytest tests/services/test_search_query_planner.py -q", "exit_code": 0}],
         }
 
     @staticmethod
@@ -66,6 +66,28 @@ class OwnerLocalGate(unittest.TestCase):
     def test_real_merge_tree_and_receipt(self):
         self.assertEqual(proof.candidate_tree(self.event), (self.tree, {"pytest"}))
         self.assertEqual(proof.matching_receipt(self.event, [self.comment()], self.tree, {"pytest"}), 101)
+
+    def test_authorization_and_persistence_owner_is_never_eligible(self):
+        # Even a valid owner receipt for the exact mixed integration tree
+        # cannot opt an authorization or tenant-persistence change out of CI.
+        self.git("checkout", "-q", "topic")
+        sensitive = Path("src/ai_karen_engine/services/tooling/internet_capability_service.py")
+        sensitive.parent.mkdir(parents=True, exist_ok=True)
+        sensitive.write_text("authority_change = True\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "mixed authority change")
+        self.head = self.git("rev-parse", "HEAD")
+        self.merge()
+        self.tree = self.git("rev-parse", "HEAD^{tree}")
+        self.event["pull_request"]["head"]["sha"] = self.head
+        self.receipt.update(head=self.head, tree=self.tree)
+        self.assertEqual(proof.matching_receipt(self.event, [self.comment()], self.tree, {"pytest"}), 101)
+        self.assertIsNone(proof.eligible_diff(self.base, self.head))
+        self.assertIsNone(proof.candidate_tree(self.event))
+        event_file = Path(self.tmp.name) / "event.json"
+        event_file.write_text(json.dumps(self.event))
+        with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": str(event_file)}), patch.object(proof, "github_comments", return_value=[self.comment()]):
+            self.assertEqual(proof.verify(), 1)
 
     def test_owner_identity_is_not_commit_author_or_label(self):
         for change in ("author", "fork", "draft", "organization", "closed", "other_base"):
@@ -112,7 +134,15 @@ class OwnerLocalGate(unittest.TestCase):
         self.git("checkout", "-q", "topic")
         for path in (".github/workflows/main-quality-gate.yml", "scripts/ci/owner_local_proof.py",
                      "src/ai_karen_engine/services/search/web_search_client.py",
-                     "supabase/migrations/001.sql", "src/ai_karen_engine/core/runtime/chat_runtime.py"):
+                     "supabase/migrations/001.sql", "src/ai_karen_engine/core/runtime/chat_runtime.py",
+                     "src/ai_karen_engine/services/tooling/internet_capability_service.py",
+                     "src/ai_karen_engine/services/search/search_result_processor.py",
+                     "src/ai_karen_engine/services/search/evidence_graph_projection.py",
+                     "src/ai_karen_engine/extensions/plugins/intelligent-search/ui/components/Actions.tsx",
+                     "tests/services/test_internet_capability_cortex_mode.py",
+                     "tests/services/test_search_crawl_execution_contract.py",
+                     "tests/services/test_search_result_processor.py",
+                     "tests/core/runtime/test_direct_live_capabilities.py"):
             with self.subTest(path=path):
                 file = Path(path)
                 file.parent.mkdir(parents=True, exist_ok=True)
@@ -121,6 +151,21 @@ class OwnerLocalGate(unittest.TestCase):
                 self.git("commit", "-qm", "unsafe")
                 self.assertIsNone(proof.eligible_diff(self.base, self.git("rev-parse", "HEAD")))
                 self.git("reset", "--hard", self.head)
+
+    def test_ordinary_docs_and_isolated_planner_tests_remain_eligible(self):
+        self.git("checkout", "-qb", "docs-only", self.base)
+        doc = Path("docs/user-guide.md")
+        doc.parent.mkdir()
+        doc.write_text("# Guide\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "docs")
+        self.assertEqual(proof.eligible_diff(self.base, self.git("rev-parse", "HEAD")), set())
+        check = Path("tests/services/test_search_query_planner.py")
+        check.parent.mkdir(parents=True)
+        check.write_text("def test_planner(): pass\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "planner contract")
+        self.assertEqual(proof.eligible_diff(self.base, self.git("rev-parse", "HEAD")), {"pytest"})
 
     def test_advanced_base_requires_fresh_integration_tree(self):
         self.git("checkout", "-q", "--detach", self.base)

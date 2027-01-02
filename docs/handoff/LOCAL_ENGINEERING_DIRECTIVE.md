@@ -111,9 +111,12 @@ Only the repository's authenticated user owner, on their own same-repository PR,
 lane. CI reads the verifier from the PR base commit, checks the owner-authored
 comment against repository/PR IDs, exact base and head SHAs, and verifies the
 tested head's tree equals GitHub's proposed integration tree. The initial scope
-is allowlisted ordinary docs and search discovery/presentation with relevant
-tests. Search provider transport/registry changes, policy/auth, runtime,
-migrations, dependencies, deployment, CI/test infrastructure and unknown paths
+is allowlisted ordinary docs, context Markdown, and the isolated search query
+planner plus its explicitly named test module. Mixed search services that
+own authorization, tenant persistence, evidence processing/projection, or
+consumer actions, and their broader contract tests, remain on hosted validation.
+Search provider transport/registry changes, policy/auth, runtime, migrations,
+dependencies, deployment, CI/test infrastructure and unknown paths likewise
 fall back to full validation. Scope expansion requires deliberate review of
 affected owners and verification requirements. The gate validates test command
 types, not the correctness of an owner's test selection. Owner identity alone,
