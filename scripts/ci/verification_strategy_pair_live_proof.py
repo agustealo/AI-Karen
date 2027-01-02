@@ -22,7 +22,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from typing import Any, Iterator
+from typing import Any, Iterator, NoReturn
 
 from scripts.ci.reviewed_formalization import (
     ComparisonCase, ComparisonGold, FORMALIZATION_COMPARISON_CASES,
@@ -371,7 +371,7 @@ def require_calibration_revision(registry, before, after, *, endpoint, model: st
         _revision_evidence_failure("installed_corroboration", exc)
 
 
-def _revision_evidence_failure(site: str, exc: BaseException | None = None) -> "NoReturn":
+def _revision_evidence_failure(site: str, exc: BaseException | None = None) -> NoReturn:
     """Fail closed with the gate unchanged, but say which observation failed.
 
     The gate error is deliberately identical so nothing downstream can start
