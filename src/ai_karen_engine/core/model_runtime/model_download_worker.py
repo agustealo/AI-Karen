@@ -13,6 +13,11 @@ from ai_karen_engine.core.logging import get_logger
 from ai_karen_engine.core.model_runtime.model_download_publication_recovery import (
     ModelDownloadPublicationRecoveryRequired,
 )
+from ai_karen_engine.core.runtime.resilience.connection_health_manager import (
+    RetryConfig,
+    is_transient_database_error as is_transient_error,
+    retry_delay_seconds,
+)
 
 logger = get_logger(__name__)
 
@@ -70,6 +75,8 @@ class ModelDownloadWorker:
         logger.info("model_download_worker_stopped worker_id=%s", self.worker_id)
 
     async def _run(self) -> None:
+        retry_config = RetryConfig()
+        consecutive_failures = 0
         while not self._stop.is_set():
             try:
                 self._prune_finished()
@@ -94,22 +101,56 @@ class ModelDownloadWorker:
                     self._executions.add(task)
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                # A transient database outage must degrade queue throughput, not
-                # permanently kill the application-owned worker. The next poll
-                # retries against durable truth without inventing local state.
+            except Exception as exc:
+                consecutive_failures += 1
+                # A database outage must degrade queue throughput, not kill the
+                # application-owned worker or flood the log once per poll. Only
+                # outages a healthy database heals on its own are quieted; a
+                # programming, schema, or authentication defect keeps its full
+                # traceback so it is never mistaken for a transient blip.
+                if is_transient_error(exc):
+                    logger.warning(
+                        "model_download_worker_paused reason=transient_db_error "
+                        "error_type=%s consecutive_failures=%s",
+                        type(exc).__name__,
+                        consecutive_failures,
+                    )
+                    logger.debug(
+                        "model_download_worker_poll_failure_detail worker_id=%s",
+                        self.worker_id,
+                        exc_info=exc,
+                    )
+                    if await self._wait_for_shutdown(
+                        retry_delay_seconds(
+                            retry_config,
+                            consecutive_failures,
+                            minimum=self._settings.poll_interval_seconds,
+                        )
+                    ):
+                        break
+                    continue
                 logger.exception(
                     "model_download_worker_poll_failed worker_id=%s",
                     self.worker_id,
                 )
 
-            try:
-                await asyncio.wait_for(
-                    self._stop.wait(),
-                    timeout=self._settings.poll_interval_seconds,
+            if consecutive_failures:
+                logger.info(
+                    "model_download_worker_resumed after_db_outage consecutive_failures=%s",
+                    consecutive_failures,
                 )
-            except TimeoutError:
-                pass
+                consecutive_failures = 0
+
+            if await self._wait_for_shutdown(self._settings.poll_interval_seconds):
+                break
+
+    async def _wait_for_shutdown(self, timeout: float) -> bool:
+        """Sleep for ``timeout`` seconds unless shutdown is requested first."""
+        try:
+            await asyncio.wait_for(self._stop.wait(), timeout=timeout)
+        except TimeoutError:
+            return False
+        return True
 
     def _prune_finished(self) -> None:
         finished = {task for task in self._executions if task.done()}

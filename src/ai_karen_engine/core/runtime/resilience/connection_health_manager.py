@@ -496,8 +496,103 @@ async def initialize_connection_health_manager(
 
 
 async def shutdown_connection_health_manager():
-    """Shutdown the global connection health manager"""
+    """Stop the shared connection health manager."""
     global _connection_health_manager
     if _connection_health_manager:
         await _connection_health_manager.stop_monitoring()
         _connection_health_manager = None
+
+
+# ---------------------------------------------------------------------------
+# Shared classification + backoff for long-lived poll loops
+# ---------------------------------------------------------------------------
+# Background loops (model download worker, automation queue) must survive a
+# database restart without flooding logs or tight-looping. They must NOT treat a
+# permanent defect (auth failure, invalid SQL, missing relation) as transient.
+
+_PERMANENT_DB_ERROR_NAMES = frozenset(
+    {
+        "ProgrammingError",
+        "IntegrityError",
+        "DataError",
+        "SyntaxError",
+        "UndefinedTable",
+        "UndefinedColumn",
+        "UndefinedObject",
+        "DuplicateTable",
+        "DuplicateColumn",
+        "InvalidPassword",
+        "InvalidPasswordError",
+        "InvalidAuthorizationSpecification",
+        "InvalidAuthorizationSpecificationError",
+        "InsufficientPrivilege",
+        "InsufficientPrivilegeError",
+        "PermissionDeniedError",
+        "FeatureNotSupportedError",
+    }
+)
+
+_TRANSIENT_DB_ERROR_NAMES = frozenset(
+    {
+        "OperationalError",
+        "InterfaceError",
+        "DBAPIError",
+        "CannotConnectNowError",
+        "ConnectionDoesNotExistError",
+        "ConnectionResetError",
+        "ConnectionRefusedError",
+        "ConnectionClosedError",
+        "TooManyConnectionsError",
+        "QueryCanceledError",
+        "ReadTimeoutError",
+        "PoolTimeoutError",
+        "TimeoutError",
+        "OSError",
+    }
+)
+
+_TRANSIENT_DB_MESSAGE_MARKERS = (
+    "the database system is shutting down",
+    "connection reset by peer",
+    "server closed the connection",
+    "connection is closed",
+    "could not connect",
+    "connection refused",
+    "terminating connection due to administrator command",
+    "timeout expired",
+    "too many connections",
+    "connection was closed in the middle",
+)
+
+
+def is_transient_database_error(exc: BaseException) -> bool:
+    """Classify a database failure as recoverable without operator action.
+
+    Permanent failures keep their full diagnostics: only outages a healthy
+    database heals on its own are quieted and retried with backoff.
+    """
+    type_names = {cls.__name__ for cls in type(exc).__mro__}
+    if type_names & _PERMANENT_DB_ERROR_NAMES:
+        return False
+    if type_names & _TRANSIENT_DB_ERROR_NAMES:
+        return True
+    message = str(exc).casefold()
+    return any(marker in message for marker in _TRANSIENT_DB_MESSAGE_MARKERS)
+
+
+def retry_delay_seconds(
+    retry_config: RetryConfig,
+    failures: int,
+    *,
+    minimum: float = 1.0,
+) -> float:
+    """Bounded exponential backoff with jitter, floored at ``minimum``."""
+    attempt = max(1, int(failures))
+    base = max(retry_config.base_delay, minimum)
+    delay = min(
+        base * (retry_config.exponential_base ** min(attempt - 1, 6)),
+        max(retry_config.max_delay, base),
+    )
+    if retry_config.jitter:
+        delay *= 0.5 + random.random() / 2
+    return max(minimum, delay)
