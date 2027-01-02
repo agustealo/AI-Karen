@@ -72,12 +72,61 @@ review is the independent review; record that substitution in the PR.
 1. Exact head is the reviewed head; no commits after review without re-review.
 2. Relevant and required CI checks are green. `ci:merge-gate` must be present at
    the triggering event (adding it later requires a fresh push/empty commit).
+   For the owner-local lane only, the exact-head gate may accept authenticated
+   local proof instead of running the four aggregate suites. See §4a.
 3. Independent review is recorded on that head. External Codex review is not
    required when unavailable or irrelevant to a local slice; the owner review
    satisfies this gate and the substitution is named in the PR.
 4. Squash merge only. Never force-push, never merge with a stale head, never
    bypass a protection rule.
 5. `PRODUCTION_HOLD` unchanged; no deploy, no production activation.
+
+## 4a. Owner-local proof (owner decision 2027-01-02)
+
+Do not re-run unrelated aggregate suites solely because a PR was pushed by the
+owner after successful local verification. This is a limited exception to the
+**location** of proof, not to test success, authorization, independent review,
+other required workflows, or release readiness.
+
+From a clean candidate checkout with its committed branch already pushed and a
+ready PR to main, after completing the actual affected tests successfully:
+
+```bash
+python3 scripts/ci/owner_local_proof.py record \
+  --repo agustealo/AI-Karen --pr 1234 --attest \
+  --check 'pytest tests/services/test_internet_capability_cortex_mode.py -q' \
+  --check 'pytest tests/core/runtime/test_direct_live_capabilities.py tests/services/test_search_crawl_execution_contract.py -q'
+```
+
+Replace the example PR and test commands with the actual passing commands.
+The CLI uses the authenticated GitHub account, checks the clean local HEAD and
+current PR/base, posts an explicit owner-authored receipt, and adds the existing
+merge label if missing. If already labeled, re-run Main Quality Gate on the
+current head after posting; do not create an empty commit (it invalidates the
+receipt). Avoid secrets or private logs in command strings. The receipt is an
+owner attestation, not independently reproduced CI execution or proof of the
+physical machine.
+
+Only the repository's authenticated user owner, on their own same-repository PR, can use the
+lane. CI reads the verifier from the PR base commit, checks the owner-authored
+comment against repository/PR IDs, exact base and head SHAs, and verifies the
+tested head's tree equals GitHub's proposed integration tree. The initial scope
+is allowlisted ordinary docs and search discovery/presentation with relevant
+tests. Search provider transport/registry changes, policy/auth, runtime,
+migrations, dependencies, deployment, CI/test infrastructure and unknown paths
+fall back to full validation. Scope expansion requires deliberate review of
+affected owners and verification requirements. The gate validates test command
+types, not the correctness of an owner's test selection. Owner identity alone,
+a label, contributor attestation, a dirty checkout, or a stale receipt cannot
+certify local tests. A new head/base requires fresh evidence.
+
+For valid receipts Main Quality Gate records owner-local acceptance and skips
+only its classifier, backend, frontend and deployment aggregate jobs.
+DEV_FAST, dedicated plugin/runtime/security/DB/provider, first-boot,
+post-merge, explicit and release checks keep their current behavior. All
+required checks and independent exact-head review must still pass. Never push
+directly to main, bypass a protection rule, treat skipped hosted tests as
+passed, or deploy.
 
 ## 5. Current priority snapshot (2026-12-23)
 

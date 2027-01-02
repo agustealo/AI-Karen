@@ -33,6 +33,14 @@ Companion: `docs/handoff/LOCAL_ENGINEERING_DIRECTIVE.md`.
 - Merge requirements stay: exact-head green on relevant and required checks,
   `ci:merge-gate` present at the triggering event, independent review on the
   exact head, squash merge, no force push, `PRODUCTION_HOLD` unchanged.
+- Owner-local validation (owner decision 2027-01-02): for the explicitly
+  allowlisted ordinary slices, an authenticated owner attestation of successful
+  focused local tests on the exact clean PR head, base and integration tree can
+  satisfy Main Quality Gate's aggregate proof without rerunning its four broad
+  suites. Use `scripts/ci/owner_local_proof.py record`. This is owner-attested
+  evidence, not hosted suite success. Non-owner, missing/stale evidence, mixed
+  or unknown scope uses ordinary CI. Dedicated proof gates, first boot, PR
+  review, post-merge checks and release qualification remain unchanged.
 - Local development uses the local stack only; never `docker compose down -v`;
   never commit local overrides or secrets. Backend-only changes restart the API
   container; full rebuild only for dependency or image changes.

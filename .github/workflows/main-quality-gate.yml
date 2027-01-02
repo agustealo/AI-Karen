@@ -23,6 +23,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      issues: read
+      pull-requests: read
     outputs:
       scope: ${{ steps.classify.outputs.scope }}
     steps:
@@ -35,7 +37,19 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          # Use only the base-commit verifier. A newly introduced or edited
+          # verifier cannot approve its own PR. Missing evidence stays full.
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" && "$BASE" =~ ^[0-9a-f]{40}$ ]]; then
+            verifier="$(mktemp)"
+            if git show "$BASE:scripts/ci/owner_local_proof.py" > "$verifier" 2>/dev/null && python3 -I "$verifier" verify; then
+              echo "scope=owner-local" >> "$GITHUB_OUTPUT"
+              rm -f "$verifier"
+              exit 0
+            fi
+            rm -f "$verifier"
+          fi
           python3 -I - <<'PY'
           import os
           import re
@@ -105,7 +119,9 @@ jobs:
           python -m pip install -r requirements/ci/runtime-contract.txt
 
       - name: Verify merge scope decisions
-        run: python tests/ci/test_kctx_gate.py
+        run: |
+          python tests/ci/test_kctx_gate.py
+          python tests/ci/test_owner_local_proof.py
 
       - name: Compile classifier surfaces
         run: |
@@ -759,6 +775,11 @@ jobs:
           if [[ "$SCOPE" == "context" ]]; then
             [[ "$CLASSIFIER_RESULT:$BACKEND_RESULT:$FRONTEND_RESULT:$DEPLOYMENT_RESULT" == "skipped:skipped:skipped:skipped" ]] || exit 1
             echo "Context checks passed. Runtime suites out of scope."
+            exit 0
+          fi
+          if [[ "$SCOPE" == "owner-local" ]]; then
+            [[ "$CLASSIFIER_RESULT:$BACKEND_RESULT:$FRONTEND_RESULT:$DEPLOYMENT_RESULT" == "skipped:skipped:skipped:skipped" ]] || exit 1
+            echo "Authenticated exact-head owner-local attestation accepted; aggregate hosted suites not run."
             exit 0
           fi
           [[ "$SCOPE" == "full" ]] || exit 1
