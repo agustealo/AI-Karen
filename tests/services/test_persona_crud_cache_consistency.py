@@ -65,7 +65,8 @@ async def test_update_persona_without_rewriting_preferences() -> None:
     service._save_user_preferences = forbidden_preferences_write
 
     result = await service.update_persona(
-        "alice", "tenant-a", original.id, {"name": "Troy Design"}
+        "alice", "tenant-a", original.id, {"name": "Troy Design"},
+        expected_definition_updated_at=original.updated_at,
     )
 
     assert result.name == "Troy Design"
@@ -137,7 +138,7 @@ async def test_atomic_save_definition_conflict_does_not_mutate_selection():
                 assert "AND updated_at = :expected_updated_at" in statement
                 assert "GREATEST(updated_at + INTERVAL '1 microsecond'" in statement
                 assert params["expected_updated_at"] == service._db_timestamp(original.updated_at)
-                return SimpleNamespace(rowcount=0)
+                return SimpleNamespace(scalar_one_or_none=lambda: None)
             raise AssertionError("Selection must not mutate after a definition conflict")
 
     @asynccontextmanager
@@ -151,7 +152,7 @@ async def test_atomic_save_definition_conflict_does_not_mutate_selection():
         await service.save_and_activate_existing_persona(
             "alice", "tenant-a", original.id, name="Troy",
             description="Edited", system_prompt="Updated guidance for Troy.",
-            expected_revision=3,
+            expected_revision=3, expected_definition_updated_at=original.updated_at,
         )
     assert len(seen) == 3
 
@@ -165,23 +166,127 @@ async def test_definition_conflict_is_http_409_for_both_edit_routes(monkeypatch)
     class Service:
         async def update_persona(self, **kwargs):
             assert (kwargs["user_id"], kwargs["tenant_id"]) == ("alice", "tenant-a")
+            assert kwargs["expected_definition_updated_at"].microsecond == 123456
             raise ValueError("Persona definition revision conflict")
 
         async def save_and_activate_existing_persona(self, **kwargs):
             assert (kwargs["user_id"], kwargs["tenant_id"]) == ("alice", "tenant-a")
+            assert kwargs["expected_definition_updated_at"].microsecond == 123456
             raise ValueError("Persona definition revision conflict")
 
     monkeypatch.setattr(routes, "get_persona_service", lambda: Service())
     principal = {"user_id": "alice", "tenant_id": "tenant-a"}
     with pytest.raises(HTTPException) as edit_error:
         await routes.update_persona(
-            "troy", routes.UpdatePersonaRequest(name="Troy revised"), principal,
+            "troy", routes.UpdatePersonaRequest(name="Troy revised", expected_definition_updated_at="2027-01-01T11:00:00.123456"), principal,
         )
     assert edit_error.value.status_code == 409
     with pytest.raises(HTTPException) as atomic_error:
         await routes.save_and_activate_existing_persona(
             "troy", routes.SaveAndActivateExistingPersonaRequest(
                 name="Troy", system_prompt="Revised instructions.", expected_revision=3,
+                expected_definition_updated_at="2027-01-01T11:00:00.123456",
             ), principal,
         )
     assert atomic_error.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_fresh_server_read_cannot_refresh_stale_editor_token():
+    service = PersonaService.__new__(PersonaService)
+    original = Persona(name="Troy", system_prompt="Original instructions")
+    current = original.model_copy(update={
+        "updated_at": original.updated_at + timedelta(microseconds=1),
+        "system_prompt": "Committed elsewhere",
+    })
+    prefs = UserPersonaPreferences(user_id="alice", tenant_id="tenant-a", revision=3,
+                                   custom_personas=[current])
+
+    async def get_preferences(user_id, tenant_id):
+        return prefs
+
+    async def forbidden(*args, **kwargs):
+        raise AssertionError("A stale editor must never reach a write")
+
+    service.get_user_preferences = get_preferences
+    service._update_persona_record = forbidden
+    service._tenant_session = forbidden
+    with pytest.raises(ValueError, match="definition revision conflict"):
+        await service.update_persona("alice", "tenant-a", original.id,
+                                     {"system_prompt": "Stale draft"},
+                                     expected_definition_updated_at=original.updated_at)
+    with pytest.raises(ValueError, match="definition revision conflict"):
+        await service.save_and_activate_existing_persona(
+            "alice", "tenant-a", original.id, name="Troy", description="Stale draft",
+            system_prompt="Stale editor instructions", expected_revision=3,
+            expected_definition_updated_at=original.updated_at,
+        )
+
+
+def test_edit_requests_require_precise_definition_token():
+    from pydantic import ValidationError
+    from ai_karen_engine.api_routes.users import persona as routes
+
+    for model, payload in [
+        (routes.UpdatePersonaRequest, {"name": "Troy"}),
+        (routes.SaveAndActivateExistingPersonaRequest, {
+            "name": "Troy", "system_prompt": "Valid instructions", "expected_revision": 3,
+        }),
+    ]:
+        with pytest.raises(ValidationError):
+            model(**payload)
+        for invalid in (None, 1730000000, "2027-01-01", "2027-01-01T11:00:00.1234567"):
+            with pytest.raises(ValidationError):
+                model(**payload, expected_definition_updated_at=invalid)
+        assert model(**payload, expected_definition_updated_at="2027-01-01T11:00:00.123456").expected_definition_updated_at.microsecond == 123456
+
+
+@pytest.mark.asyncio
+async def test_atomic_save_receipt_keeps_its_own_committed_versions():
+    service = PersonaService.__new__(PersonaService)
+    original = Persona(name="Troy", system_prompt="Original instructions")
+    prefs = UserPersonaPreferences(user_id="alice", tenant_id="tenant-a", revision=3,
+                                   custom_personas=[original])
+    new_version = service._db_timestamp(original.updated_at) + timedelta(microseconds=1)
+    row = SimpleNamespace(**prefs.model_dump())
+    row.active_persona_id = original.id
+    row.revision = 4
+    row.updated_at = new_version
+    reads = 0
+
+    async def get_preferences(user_id, tenant_id):
+        nonlocal reads
+        reads += 1
+        assert reads == 1, "Post-commit read could adopt a different worker's version"
+        return prefs
+
+    class Session:
+        async def execute(self, sql, params):
+            statement = str(sql)
+            if "SELECT revision" in statement:
+                return SimpleNamespace(fetchone=lambda: SimpleNamespace(revision=3))
+            if "SELECT 1" in statement:
+                return SimpleNamespace(fetchone=lambda: None)
+            if "UPDATE custom_personas SET" in statement:
+                assert "RETURNING updated_at" in statement
+                return SimpleNamespace(scalar_one_or_none=lambda: new_version)
+            if "UPDATE user_persona_preferences SET" in statement:
+                assert "RETURNING *" in statement
+                return SimpleNamespace(fetchone=lambda: row)
+            raise AssertionError(statement)
+
+    @asynccontextmanager
+    async def tenant_session(tenant_id):
+        yield Session()
+
+    service.get_user_preferences = get_preferences
+    service._tenant_session = tenant_session
+    receipt = await service.save_and_activate_existing_persona(
+        "alice", "tenant-a", original.id, name="Troy", description="Edited",
+        system_prompt="Valid edited instructions", expected_revision=3,
+        expected_definition_updated_at=original.updated_at,
+    )
+    assert receipt.revision == 4
+    assert receipt.active_persona_id == original.id
+    assert receipt.definition_updated_at == new_version
+    assert reads == 1

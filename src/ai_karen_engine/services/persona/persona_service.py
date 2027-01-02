@@ -20,6 +20,7 @@ from ai_karen_engine.core.persona.contracts import (
     Persona,
     PersonaMemoryEntry,
     PersonaStyleOverride,
+    SavedPersonaPreferences,
     ToneEnum,
     UserPersonaPreferences,
     VerbosityEnum,
@@ -385,6 +386,8 @@ class PersonaService:
         tenant_id: str,
         persona_id: str,
         updates: Dict[str, Any],
+        *,
+        expected_definition_updated_at: datetime,
     ) -> Persona:
         """Update an existing persona."""
         tenant_id = self._normalize_tenant_id(tenant_id)
@@ -399,18 +402,20 @@ class PersonaService:
         if persona_index is None:
             raise ValueError(f"Persona {persona_id} not found")
 
-        candidate_name = str(updates.get("name", preferences.custom_personas[persona_index].name)).strip().lower()
+        original = preferences.custom_personas[persona_index]
+        if self._db_timestamp(original.updated_at) != self._db_timestamp(expected_definition_updated_at):
+            raise ValueError("Persona definition revision conflict")
+        candidate_name = str(updates.get("name", original.name)).strip().lower()
         for existing in preferences.custom_personas:
             if existing.id != persona_id and existing.name.lower() == candidate_name:
                 raise ValueError(f"Persona name '{updates.get('name')}' already exists")
 
-        original = preferences.custom_personas[persona_index]
         persona_dict = original.dict()
         persona_dict.update(updates)
         updated_persona = Persona(**persona_dict)
 
         updated_persona.updated_at = await self._update_persona_record(
-            user_id, tenant_id, updated_persona, expected_updated_at=original.updated_at,
+            user_id, tenant_id, updated_persona, expected_updated_at=expected_definition_updated_at,
         )
         logger.info("Updated persona '%s' for user %s", updated_persona.name, user_id)
         return updated_persona
@@ -498,7 +503,8 @@ class PersonaService:
         description: str,
         system_prompt: str,
         expected_revision: int,
-    ) -> UserPersonaPreferences:
+        expected_definition_updated_at: datetime,
+    ) -> SavedPersonaPreferences:
         """Persist an owned persona edit and active selection in one transaction.
 
         A failed authorization, stale revision, duplicate name or SQL mutation
@@ -524,6 +530,8 @@ class PersonaService:
         )
         if original is None:
             raise ValueError("Selected persona is unavailable")
+        if self._db_timestamp(original.updated_at) != self._db_timestamp(expected_definition_updated_at):
+            raise ValueError("Persona definition revision conflict")
         async with self._tenant_session(tenant_id) as session:
             revision = await session.execute(
                 text("SELECT revision FROM user_persona_preferences "
@@ -551,27 +559,36 @@ class PersonaService:
                      "clock_timestamp() AT TIME ZONE 'UTC') "
                      "WHERE id = :persona_id AND tenant_id = :tenant_id "
                      "AND user_id = :user_id AND is_active = TRUE "
-                     "AND updated_at = :expected_updated_at"),
+                     "AND updated_at = :expected_updated_at RETURNING updated_at"),
                 {"name": name.strip(), "description": description,
                  "system_prompt": system_prompt.strip(),
                  "persona_id": persona_id, "tenant_id": tenant_id, "user_id": user_id,
-                 "expected_updated_at": self._db_timestamp(original.updated_at)},
+                 "expected_updated_at": self._db_timestamp(expected_definition_updated_at)},
             )
-            if changed.rowcount != 1:
+            committed_definition = changed.scalar_one_or_none()
+            if committed_definition is None:
                 raise ValueError("Persona definition revision conflict")
 
             activated = await session.execute(
                 text("UPDATE user_persona_preferences SET active_persona_id = :persona_id, "
                      "revision = revision + 1, updated_at = CURRENT_TIMESTAMP "
                      "WHERE tenant_id = :tenant_id AND user_id = :user_id "
-                     "AND revision = :expected_revision"),
+                     "AND revision = :expected_revision RETURNING *"),
                 {"persona_id": persona_id, "tenant_id": tenant_id,
                  "user_id": user_id, "expected_revision": expected_revision},
             )
-            if activated.rowcount != 1:
+            committed_row = activated.fetchone()
+            if committed_row is None:
                 raise ValueError("Persona preference revision conflict")
+            committed = self._preferences_from_row(
+                committed_row, user_id=user_id, tenant_id=tenant_id,
+            )
+            receipt = SavedPersonaPreferences(
+                **committed.model_dump(), definition_updated_at=committed_definition,
+            )
 
-        return await self.get_user_preferences(user_id, tenant_id)
+        # A later concurrent edit must not replace the token of this write.
+        return receipt
 
     async def delete_persona(self, user_id: str, tenant_id: str, persona_id: str) -> bool:
         """Delete a custom persona."""

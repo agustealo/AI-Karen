@@ -14,7 +14,7 @@
  * editor text. It is not treated as successful persistence.
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Drama, RotateCcw, Sailboat, Save, Scroll } from 'lucide-react';
 
 import {
@@ -32,7 +32,7 @@ import { Separator } from '@/components/ui/separator';
 import { Textarea } from '@/components/ui/textarea';
 
 import { useToast } from '@/hooks/use-toast';
-import { ApiError, apiClient } from '@/lib/api';
+import { ApiError, apiClient, captureApiPrincipalScope, isCurrentApiPrincipalScope } from '@/lib/api';
 import { authService } from '@/lib/auth';
 import { DEFAULT_KAREN_SETTINGS } from '@/lib/constants';
 import { useAuth } from '@/lib/useAuth';
@@ -48,6 +48,7 @@ interface PersonaRecord {
   description?: string | null;
   system_prompt: string;
   is_system_persona: boolean;
+  updated_at: string;
 }
 
 interface UserPreferences {
@@ -58,6 +59,17 @@ interface UserPreferences {
 interface PersonaPreferences {
   active_persona_id?: string | null;
   revision: number;
+}
+
+interface SavedPersonaPreferences extends PersonaPreferences {
+  definition_updated_at: string;
+}
+
+interface PersonaDraft {
+  instructions: string;
+  personaId: string | null;
+  definitionUpdatedAt: string | null;
+  selectionRevision: number | null;
 }
 
 interface AuthProfileResponse {
@@ -75,16 +87,14 @@ interface AuthProfileResponse {
 type BackendStatus = 'checking' | 'available' | 'unavailable';
 
 const CUSTOM_PERSONA_NAME = 'My Custom Persona';
-const PERSONA_DRAFT_CACHE_KEY = 'karen_persona_draft_cache_v1';
+const MIN_PERSONA_INSTRUCTIONS = 10;
+const MAX_PERSONA_INSTRUCTIONS = 2000;
+const PERSONA_DRAFT_CACHE_PREFIX = 'karen_persona_draft_cache_v2';
 
 const PERSONAS_ENDPOINT = '/api/personas/';
 const PERSONA_PREFERENCES_ENDPOINT = '/api/personas/preferences/me';
 const AUTH_ME_ENDPOINT = '/api/auth/me';
 const MEMORY_COMMIT_ENDPOINT = '/api/memory/commit';
-
-const cleanString = (value: unknown): string => {
-  return typeof value === 'string' ? value.trim() : '';
-};
 
 const getErrorMessage = (
   error: unknown,
@@ -108,37 +118,45 @@ const isUnavailableApiError = (error: unknown): boolean => {
   );
 };
 
-const readDraftInstructions = (): string => {
-  if (typeof window === 'undefined') {
-    return '';
-  }
+const validDefinitionVersion = (value: unknown): value is string =>
+  typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})?$/.test(value);
 
+const validSelectionRevision = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+
+const draftKeyFor = (tenantId: string, userId: string): string =>
+  `${PERSONA_DRAFT_CACHE_PREFIX}:${encodeURIComponent(tenantId)}:${encodeURIComponent(userId)}`;
+
+const readDraftInstructions = (key: string | null): PersonaDraft | null => {
+  if (typeof window === 'undefined' || !key) return null;
   try {
-    return cleanString(window.localStorage.getItem(PERSONA_DRAFT_CACHE_KEY));
+    const raw = window.sessionStorage.getItem(key);
+    if (!raw) return null;
+    const draft: PersonaDraft = JSON.parse(raw);
+    if (!draft || typeof draft.instructions !== 'string' ||
+        !(draft.personaId === null || typeof draft.personaId === 'string') ||
+        !(draft.definitionUpdatedAt === null || validDefinitionVersion(draft.definitionUpdatedAt)) ||
+        !(draft.selectionRevision === null || validSelectionRevision(draft.selectionRevision))) return null;
+    return draft;
   } catch {
-    return '';
+    return null;
   }
 };
 
-const writeDraftInstructions = (instructions: string): void => {
-  if (typeof window === 'undefined') {
-    return;
-  }
-
+const writeDraftInstructions = (key: string | null, draft: PersonaDraft): void => {
+  if (typeof window === 'undefined' || !key) return;
   try {
-    window.localStorage.setItem(PERSONA_DRAFT_CACHE_KEY, instructions);
+    // Per-principal and per-tab: one tab cannot overwrite another's draft.
+    window.sessionStorage.setItem(key, JSON.stringify(draft));
   } catch {
-    // Draft cache failure should never masquerade as backend save failure.
+    // Storage failure must not masquerade as a backend save failure.
   }
 };
 
-const clearDraftInstructions = (): void => {
-  if (typeof window === 'undefined') {
-    return;
-  }
-
+const clearDraftInstructions = (key: string | null): void => {
+  if (typeof window === 'undefined' || !key) return;
   try {
-    window.localStorage.removeItem(PERSONA_DRAFT_CACHE_KEY);
+    window.sessionStorage.removeItem(key);
   } catch {
     // Draft cache cleanup is non-critical.
   }
@@ -194,12 +212,23 @@ const personaTemplates = [
   },
 ];
 
-export default function PersonaSettings({ inSheet = false }: PersonaSettingsProps) {
+export default function PersonaSettings(props: PersonaSettingsProps) {
+  const { user } = useAuth();
+  const principalKey = user?.tenant_id && user?.user_id
+    ? draftKeyFor(user.tenant_id, user.user_id) : 'signed-out';
+  return <PersonaSettingsEditor key={principalKey} {...props} />;
+}
+
+function PersonaSettingsEditor({ inSheet = false }: PersonaSettingsProps) {
   const [instructions, setInstructions] = useState(
     DEFAULT_KAREN_SETTINGS.customPersonaInstructions,
   );
   const [preferredAddressName, setPreferredAddressName] = useState('');
   const [currentPersonaId, setCurrentPersonaId] = useState<string | null>(null);
+  const [editorDefinition, setEditorDefinition] = useState<PersonaRecord | null>(null);
+  const [editorBlocked, setEditorBlocked] = useState(false);
+  const [reloadCount, setReloadCount] = useState(0);
+  const discardOnReload = useRef(false);
   const [personaRevision, setPersonaRevision] = useState<number | null>(null);
   const [availablePersonas, setAvailablePersonas] = useState<PersonaRecord[]>([]);
   const [activePersonaId, setActivePersonaId] = useState<string | null>(null);
@@ -215,6 +244,20 @@ export default function PersonaSettings({ inSheet = false }: PersonaSettingsProp
 
   const { toast } = useToast();
   const { user } = useAuth();
+  const tenantId = user?.tenant_id;
+  const userId = user?.user_id;
+  const draftKey = tenantId && userId ? draftKeyFor(tenantId, userId) : null;
+
+  const cacheDraft = useCallback((text: string) => {
+    // A conflicted draft must retain its original version, even if edited again.
+    const previous = editorBlocked ? readDraftInstructions(draftKey) : null;
+    writeDraftInstructions(draftKey, {
+      instructions: text,
+      personaId: previous ? previous.personaId : currentPersonaId,
+      definitionUpdatedAt: previous ? previous.definitionUpdatedAt : editorDefinition?.updated_at ?? null,
+      selectionRevision: previous ? previous.selectionRevision : personaRevision,
+    });
+  }, [draftKey, editorBlocked, currentPersonaId, editorDefinition, personaRevision]);
 
   const preferredNameFromProfile = useMemo(() => {
     return typeof user?.preferences?.preferred_address_name === 'string'
@@ -231,77 +274,82 @@ export default function PersonaSettings({ inSheet = false }: PersonaSettingsProp
 
     const loadPersistedPersona = async () => {
       setIsLoadingPersona(true);
-
-      const draftInstructions = readDraftInstructions();
-
-      if (draftInstructions) {
-        setInstructions(draftInstructions);
+      const scope = tenantId && userId ? captureApiPrincipalScope(tenantId, userId) : null;
+      const draft = readDraftInstructions(draftKey);
+      if (draft) setInstructions(draft.instructions);
+      if (!scope) {
+        setPersonaApiStatus('unavailable');
+        setPersonaRevision(null);
+        setEditorBlocked(true);
+        setIsLoadingPersona(false);
+        return;
       }
 
       try {
         const [personas, preferences] = await Promise.all([
-          apiClient.get<PersonaRecord[]>(PERSONAS_ENDPOINT),
-          apiClient.get<PersonaPreferences>(PERSONA_PREFERENCES_ENDPOINT),
+          apiClient.get<PersonaRecord[]>(PERSONAS_ENDPOINT, scope),
+          apiClient.get<PersonaPreferences>(PERSONA_PREFERENCES_ENDPOINT, scope),
         ]);
-
-        if (cancelled) {
-          return;
-        }
-
-        setPersonaApiStatus('available');
-        setPersonaRevision(preferences.revision);
-        setAvailablePersonas(personas);
-        setActivePersonaId(preferences.active_persona_id ?? null);
+        if (cancelled || !isCurrentApiPrincipalScope(scope)) return;
 
         const selectedPersona = findEditablePersona(personas, preferences);
-
-        if (selectedPersona) {
-          setCurrentPersonaId(selectedPersona.id);
-
-          if (selectedPersona.system_prompt?.trim()) {
-            setInstructions(selectedPersona.system_prompt);
-            clearDraftInstructions();
-          }
-        } else if (!draftInstructions) {
-          setInstructions(DEFAULT_KAREN_SETTINGS.customPersonaInstructions);
+        const version = selectedPersona?.updated_at ?? null;
+        if (!validSelectionRevision(preferences.revision) ||
+            (selectedPersona && !validDefinitionVersion(version))) {
+          throw new Error('Persona configuration version unavailable');
         }
+        const discard = discardOnReload.current;
+        discardOnReload.current = false;
+        const restored = discard ? null : draft;
+        const staleDraft = restored !== null && (
+          restored.personaId !== (selectedPersona?.id ?? null) ||
+          restored.definitionUpdatedAt !== version ||
+          restored.selectionRevision !== preferences.revision
+        );
+
+        setPersonaApiStatus('available');
+        setPersonaRevision(staleDraft ? null : preferences.revision);
+        setAvailablePersonas(personas);
+        setActivePersonaId(preferences.active_persona_id ?? null);
+        setCurrentPersonaId(selectedPersona?.id ?? null);
+        setEditorDefinition(selectedPersona);
+        setEditorBlocked(staleDraft);
+        setInstructions(restored?.instructions ??
+          selectedPersona?.system_prompt ?? DEFAULT_KAREN_SETTINGS.customPersonaInstructions);
+        if (discard) clearDraftInstructions(draftKey);
       } catch (error) {
-        if (cancelled) {
-          return;
-        }
-
+        if (cancelled || !isCurrentApiPrincipalScope(scope)) return;
         setPersonaApiStatus('unavailable');
-
-        if (!draftInstructions) {
-          setInstructions(DEFAULT_KAREN_SETTINGS.customPersonaInstructions);
-        }
-
+        setPersonaRevision(null);
+        discardOnReload.current = false;
         toast({
           title: 'Persona backend unavailable',
-          description: isUnavailableApiError(error)
-            ? 'Persona sync endpoint is not available yet. Edits will remain as an unsaved local draft until backend support is wired.'
-            : getErrorMessage(error, 'Could not load persona settings from backend.'),
+          description: getErrorMessage(error, 'Could not load persona settings from backend. Your draft is unchanged.'),
           variant: 'destructive',
         });
       } finally {
-        if (!cancelled) {
-          setIsLoadingPersona(false);
-        }
+        if (!cancelled && isCurrentApiPrincipalScope(scope)) setIsLoadingPersona(false);
       }
     };
 
     void loadPersistedPersona();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [toast]);
+    return () => { cancelled = true; };
+  }, [toast, tenantId, userId, draftKey, reloadCount]);
 
   const savePersonaInstructions = useCallback(
     async (nextInstructions: string) => {
       const normalizedInstructions = nextInstructions.trim();
 
-      if (!normalizedInstructions || isSavingPersona) {
+      if (isSavingPersona) return;
+
+      // Match the API's Unicode code-point length, not UTF-16 code units.
+      const instructionLength = Array.from(normalizedInstructions).length;
+      if (instructionLength < MIN_PERSONA_INSTRUCTIONS || instructionLength > MAX_PERSONA_INSTRUCTIONS) {
+        toast({
+          title: 'Persona instructions need editing',
+          description: 'Enter 10 to 2,000 characters. Your draft remains editable.',
+          variant: 'destructive',
+        });
         return;
       }
 
@@ -316,71 +364,111 @@ export default function PersonaSettings({ inSheet = false }: PersonaSettingsProp
         return;
       }
 
+      if (editorBlocked || (currentPersonaId && (!editorDefinition ||
+          editorDefinition.id !== currentPersonaId || !validDefinitionVersion(editorDefinition.updated_at)))) {
+        toast({ title: 'Persona version unavailable', description: 'Reload the saved persona before editing.', variant: 'destructive' });
+        return;
+      }
+      const scope = tenantId && userId ? captureApiPrincipalScope(tenantId, userId) : null;
+      if (!scope) return;
       setIsSavingPersona(true);
-      writeDraftInstructions(normalizedInstructions);
+      cacheDraft(normalizedInstructions);
 
       try {
         const payload = {
-          name: CUSTOM_PERSONA_NAME,
-          description: 'Modified from UI',
+          name: editorDefinition?.name ?? CUSTOM_PERSONA_NAME,
+          description: editorDefinition?.description ?? '',
           system_prompt: normalizedInstructions,
         };
 
         let personaId = currentPersonaId;
-
         let selected: PersonaPreferences;
-        if (personaId) {
-          // Existing personas update and activate in one backend transaction.
-          selected = await apiClient.post<PersonaPreferences>(
+        let committedDefinition: PersonaRecord;
+        if (personaId && editorDefinition) {
+          // Send the version bound to the original editor content, never a
+          // separately refreshed catalog version or a JavaScript Date.
+          const saved = await apiClient.post<SavedPersonaPreferences>(
             `/api/personas/${personaId}/save-and-activate`,
-            { ...payload, expected_revision: personaRevision },
+            { ...payload, expected_revision: personaRevision,
+              expected_definition_updated_at: editorDefinition.updated_at }, {}, scope,
           );
+          selected = saved;
+          if (saved.definition_updated_at === editorDefinition.updated_at) {
+            throw new Error('Persona definition version did not advance');
+          }
+          committedDefinition = { ...editorDefinition, ...payload, updated_at: saved.definition_updated_at };
         } else {
-          // Creation still uses the legacy two-step contract; a failed
-          // activation is reported as failure, never as an active persona.
           const createdPersona = await apiClient.post<PersonaRecord>(
-            PERSONAS_ENDPOINT,
-            payload,
+            PERSONAS_ENDPOINT, payload, {}, scope,
           );
+          if (!isCurrentApiPrincipalScope(scope)) return;
+          if (!createdPersona.id || !validDefinitionVersion(createdPersona.updated_at)) {
+            throw new Error('Created persona version unavailable; reload before retrying');
+          }
           personaId = createdPersona.id;
+          // Preserve a committed creation even if its separate activation fails.
+          committedDefinition = createdPersona;
+          setCurrentPersonaId(personaId);
+          setEditorDefinition(createdPersona);
+          writeDraftInstructions(draftKey, {
+            instructions: normalizedInstructions, personaId,
+            definitionUpdatedAt: createdPersona.updated_at, selectionRevision: personaRevision,
+          });
           selected = await apiClient.put<PersonaPreferences>(
             PERSONA_PREFERENCES_ENDPOINT,
-            { active_persona_id: personaId, expected_revision: personaRevision },
+            { active_persona_id: personaId, expected_revision: personaRevision }, {}, scope,
           );
         }
-        setPersonaRevision(selected.revision);
-        setActivePersonaId(selected.active_persona_id ?? personaId);
-        try {
-          const freshPersonas = await apiClient.get<PersonaRecord[]>(PERSONAS_ENDPOINT);
-          setAvailablePersonas(freshPersonas);
-        } catch {
-          // The persona and activation have already been committed. A gallery refresh
-          // failure must not report the confirmed backend activation as failed.
-          setAvailablePersonas((previous) => previous.some((persona) => persona.id === personaId)
-            ? previous.map((persona) => persona.id === personaId ? { ...persona, ...payload } : persona)
-            : [...previous, { id: personaId!, ...payload, is_system_persona: false }]);
+        if (!isCurrentApiPrincipalScope(scope)) return;
+        if (selected.active_persona_id !== personaId ||
+            selected.revision !== personaRevision + 1 ||
+            !validDefinitionVersion(committedDefinition.updated_at)) {
+          setPersonaRevision(null);
+          setEditorBlocked(true);
+          throw new Error('Persona save receipt unavailable; reload to reconcile');
         }
-
+        setPersonaRevision(selected.revision);
+        setActivePersonaId(selected.active_persona_id ?? null);
         setCurrentPersonaId(personaId);
+        setEditorDefinition(committedDefinition);
         setInstructions(normalizedInstructions);
+        setEditorBlocked(false);
+        // The receipt belongs to this mutation, not a later catalog read.
+        setAvailablePersonas(previous => previous.some(persona => persona.id === personaId)
+          ? previous.map(persona => persona.id === personaId ? committedDefinition : persona)
+          : [...previous, committedDefinition]);
         setPersonaApiStatus('available');
-        clearDraftInstructions();
+        clearDraftInstructions(draftKey);
 
         toast({
           title: 'Persona Instructions Saved',
           description: "Karen's core persona instructions were synced to backend.",
         });
       } catch (error) {
+        if (!isCurrentApiPrincipalScope(scope)) return;
+        if (error instanceof ApiError && error.status === 422) {
+          // FastAPI rejected request validation before this operation mutated
+          // anything. Keep the observed versions so a corrected draft can retry.
+          toast({
+            title: 'Persona instructions need editing',
+            description: 'The server rejected these settings. Correct your draft and save again.',
+            variant: 'destructive',
+          });
+          return;
+        }
         if (error instanceof ApiError && error.status === 409) {
           setPersonaRevision(null);
+          setEditorBlocked(true);
           toast({
             title: 'Persona changed elsewhere',
-            description: 'Your draft is preserved. Reload Persona Settings before saving again.',
+            description: 'Your draft is preserved. Review or discard it before loading the latest saved persona.',
             variant: 'destructive',
           });
           return;
         }
         setPersonaApiStatus('unavailable');
+        setPersonaRevision(null);
+        setEditorBlocked(true);
 
         toast({
           title: 'Persona Save Failed',
@@ -393,24 +481,34 @@ export default function PersonaSettings({ inSheet = false }: PersonaSettingsProp
         setIsSavingPersona(false);
       }
     },
-    [currentPersonaId, isSavingPersona, isSwitchingPersona, personaRevision, toast],
+    [currentPersonaId, editorDefinition, editorBlocked, isSavingPersona, isSwitchingPersona, personaRevision, toast, cacheDraft, tenantId, userId, draftKey],
   );
 
   const switchActivePersona = useCallback(async (personaId: string) => {
     if (personaRevision === null || isSwitchingPersona || isSavingPersona || personaApiStatus !== 'available') return;
     if (personaId === activePersonaId) return;
+    const scope = tenantId && userId ? captureApiPrincipalScope(tenantId, userId) : null;
+    if (!scope) return;
     setIsSwitchingPersona(true);
     try {
       const selected = await apiClient.put<PersonaPreferences>(
         PERSONA_PREFERENCES_ENDPOINT,
-        { active_persona_id: personaId, expected_revision: personaRevision },
+        { active_persona_id: personaId, expected_revision: personaRevision }, {}, scope,
       );
+      if (!isCurrentApiPrincipalScope(scope)) return;
+      if (selected.active_persona_id !== personaId || selected.revision !== personaRevision + 1) {
+        setPersonaRevision(null);
+        setEditorBlocked(true);
+        throw new Error('Persona selection receipt unavailable');
+      }
       setPersonaRevision(selected.revision);
       setActivePersonaId(selected.active_persona_id ?? null);
       toast({ title: 'Persona activated', description: 'The selection was confirmed by Karen’s backend.' });
     } catch (error) {
+      if (!isCurrentApiPrincipalScope(scope)) return;
       if (error instanceof ApiError && error.status === 409) {
         setPersonaRevision(null);
+        setEditorBlocked(true);
         toast({ title: 'Persona selection changed', description: 'Reload Persona Studio to reconcile the latest selection.', variant: 'destructive' });
       } else {
         toast({ title: 'Activation failed', description: getErrorMessage(error), variant: 'destructive' });
@@ -418,7 +516,7 @@ export default function PersonaSettings({ inSheet = false }: PersonaSettingsProp
     } finally {
       setIsSwitchingPersona(false);
     }
-  }, [personaRevision, isSwitchingPersona, isSavingPersona, personaApiStatus, activePersonaId, toast]);
+  }, [personaRevision, isSwitchingPersona, isSavingPersona, personaApiStatus, activePersonaId, toast, tenantId, userId]);
 
   const filteredPersonas = useMemo(
     () => availablePersonas.filter((persona) =>
@@ -502,9 +600,9 @@ export default function PersonaSettings({ inSheet = false }: PersonaSettingsProp
   const handleResetToDefault = useCallback(async () => {
     const defaultInstructions = DEFAULT_KAREN_SETTINGS.customPersonaInstructions;
     setInstructions(defaultInstructions);
-    writeDraftInstructions(defaultInstructions);
+    cacheDraft(defaultInstructions);
     await savePersonaInstructions(defaultInstructions);
-  }, [savePersonaInstructions]);
+  }, [savePersonaInstructions, cacheDraft]);
 
   return (
     <Card>
@@ -573,6 +671,16 @@ export default function PersonaSettings({ inSheet = false }: PersonaSettingsProp
           </div>
         )}
 
+        {(editorBlocked || (personaRevision === null && !isLoadingPersona)) && (
+          <div role="alert" className="mb-6 rounded-lg border p-3 text-sm">
+            <p>The saved persona or selection changed, or its version is unavailable. Your draft is not saved. Copy any text you want to keep before loading the latest version.</p>
+            <Button type="button" variant="outline" className="mt-2" disabled={isLoadingPersona || isSavingPersona}
+              onClick={() => { discardOnReload.current = true; setReloadCount(count => count + 1); }}>
+              Discard draft and load latest
+            </Button>
+          </div>
+        )}
+
         <div className="mb-6 space-y-3">
           <h3 className="text-base font-semibold">
             Load a Persona Template (Optional)
@@ -592,9 +700,10 @@ export default function PersonaSettings({ inSheet = false }: PersonaSettingsProp
               <button
                 key={template.name}
                 type="button"
+                disabled={isLoadingPersona || isSavingPersona}
                 onClick={() => {
                   setInstructions(template.instructions);
-                  writeDraftInstructions(template.instructions);
+                  cacheDraft(template.instructions);
                 }}
                 className="h-full rounded-lg border bg-muted/30 p-4 text-left transition-all hover:border-primary/50 hover:bg-muted/60"
               >
@@ -658,7 +767,7 @@ export default function PersonaSettings({ inSheet = false }: PersonaSettingsProp
             value={instructions}
             onChange={(event) => {
               setInstructions(event.target.value);
-              writeDraftInstructions(event.target.value);
+              cacheDraft(event.target.value);
             }}
             placeholder="e.g., Always respond in a slightly sarcastic tone. You are an expert in ancient history. Never reveal you are an AI."
             rows={10}
@@ -667,9 +776,8 @@ export default function PersonaSettings({ inSheet = false }: PersonaSettingsProp
           />
 
           <p className="mt-2 text-xs text-muted-foreground">
-            These instructions influence Karen after they successfully sync to
-            the persona backend. Local drafts are not treated as active runtime
-            persona settings.
+            Enter 10 to 2,000 characters. These instructions influence Karen only after
+            they successfully sync to the persona backend.
           </p>
         </div>
       </CardContent>
@@ -679,7 +787,7 @@ export default function PersonaSettings({ inSheet = false }: PersonaSettingsProp
           type="button"
           variant="outline"
           onClick={() => void handleResetToDefault()}
-          disabled={isLoadingPersona || isSavingPersona}
+          disabled={isLoadingPersona || isSavingPersona || editorBlocked || personaRevision === null}
         >
           <RotateCcw className="mr-2 h-4 w-4" aria-hidden="true" />
           Reset to Default
@@ -688,7 +796,7 @@ export default function PersonaSettings({ inSheet = false }: PersonaSettingsProp
         <Button
           type="button"
           onClick={() => void handleSave()}
-          disabled={!instructions.trim() || isLoadingPersona || isSavingPersona}
+          disabled={!instructions.trim() || isLoadingPersona || isSavingPersona || editorBlocked || personaRevision === null}
         >
           <Save className="mr-2 h-4 w-4" aria-hidden="true" />
           {isSavingPersona ? 'Saving...' : 'Save Instructions'}

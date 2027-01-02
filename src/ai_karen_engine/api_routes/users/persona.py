@@ -5,11 +5,12 @@ REST endpoints for managing personas, style controls, and user preferences
 
 from datetime import datetime
 import logging
+import re
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ai_karen_engine.core.services.dependencies import bypass_user_context_func
 from ai_karen_engine.services.persona.persona_service import get_persona_service
@@ -45,7 +46,23 @@ class CreatePersonaRequest(BaseModel):
     creativity_level: float = Field(default=0.5, ge=0.0, le=1.0)
 
 
-class UpdatePersonaRequest(BaseModel):
+class DefinitionVersionRequest(BaseModel):
+    expected_definition_updated_at: datetime
+
+    @field_validator("expected_definition_updated_at", mode="before")
+    @classmethod
+    def validate_definition_version(cls, value):
+        # Browser tokens are opaque ISO timestamps; never accept numeric
+        # epochs or silently truncate precision beyond PostgreSQL microseconds.
+        if not isinstance(value, str) or not re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})?",
+            value,
+        ):
+            raise ValueError("Expected the exact persona updated_at timestamp")
+        return value
+
+
+class UpdatePersonaRequest(DefinitionVersionRequest):
     name: Optional[str] = Field(None, min_length=1, max_length=100)
     description: Optional[str] = Field(None, max_length=500)
     system_prompt: Optional[str] = Field(None, min_length=10, max_length=2000)
@@ -234,13 +251,14 @@ async def update_persona(
 
     try:
         # Filter out None values
-        updates = {k: v for k, v in request.dict().items() if v is not None}
+        updates = request.model_dump(exclude_none=True, exclude={"expected_definition_updated_at"})
 
         persona = await persona_service.update_persona(
             user_id=user_context["user_id"],
             tenant_id=user_context["tenant_id"],
             persona_id=persona_id,
             updates=updates,
+            expected_definition_updated_at=request.expected_definition_updated_at,
         )
 
         return PersonaResponse(**persona.dict())
@@ -253,19 +271,23 @@ async def update_persona(
         raise HTTPException(status_code=500, detail="Failed to update persona")
 
 
-class SaveAndActivateExistingPersonaRequest(BaseModel):
+class SaveAndActivateExistingPersonaRequest(DefinitionVersionRequest):
     name: str = Field(..., min_length=1, max_length=100)
     description: str = Field(default="", max_length=500)
     system_prompt: str = Field(..., min_length=10, max_length=2000)
     expected_revision: int = Field(..., ge=0)
 
 
-@router.post("/{persona_id}/save-and-activate", response_model=PreferencesResponse)
+class SavedPersonaPreferencesResponse(PreferencesResponse):
+    definition_updated_at: datetime
+
+
+@router.post("/{persona_id}/save-and-activate", response_model=SavedPersonaPreferencesResponse)
 async def save_and_activate_existing_persona(
     persona_id: str,
     request: SaveAndActivateExistingPersonaRequest,
     current_user: Dict[str, Any] = Depends(get_current_user),
-) -> PreferencesResponse:
+) -> SavedPersonaPreferencesResponse:
     """Delegate atomic edit and selection to the tenant-scoped persona owner."""
     service = get_persona_service()
     try:
@@ -277,8 +299,9 @@ async def save_and_activate_existing_persona(
             description=request.description,
             system_prompt=request.system_prompt,
             expected_revision=request.expected_revision,
+            expected_definition_updated_at=request.expected_definition_updated_at,
         )
-        return PreferencesResponse(**result.dict())
+        return SavedPersonaPreferencesResponse(**result.dict())
     except ValueError as exc:
         detail = str(exc)
         if "revision conflict" in detail:
