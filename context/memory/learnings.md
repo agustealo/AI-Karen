@@ -36,6 +36,13 @@ Verified codebase invariants with exact `path:line` evidence. Facts about code d
 
 ## Verification workflow
 
+### Search pipeline degraded-node failure modes (2027-01-02 incident)
+- Status: active
+- Scope: search, workflow
+- Verified: 2103e0d77 · 2027-01-02
+- Evidence: `src/ai_karen_engine/services/tooling/internet_capability_service.py:888-893`; live E2E `/api/plugins/execute` mode `news`
+- Discovery budget was consumed by malformed rows before the URL filter: `rows[:max_urls]` sliced first, so hostless Google News redirects (`http:///url?...`, 10/24 rows live) starved candidate URLs to 1 and any single failure produced 0 pages. Fix counts only policy-accepted rows against the budget (uncommitted: `accepted` counter at `:888`). Page failures are then policy-honest: reuters `robots.txt: Disallow: /`, wikinews anti-bot HTTP 429 under rapid probing, SearXNG duckduckgo CAPTCHA suspension (engine-level, environmental). Healthy news run: 5 URLs -> 3 pages, `status: ok`.
+
 ### Repo truth beats external audit snapshots
 - Status: active
 - Scope: workflow, context
