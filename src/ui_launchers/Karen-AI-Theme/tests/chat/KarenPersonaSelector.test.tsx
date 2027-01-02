@@ -14,8 +14,10 @@ vi.mock("@/lib/api", () => ({
   },
 }));
 
-const personas = [{ id: "persona-1", name: "Research", is_active: true }];
+const personas = [{ id: "persona-1", name: "Research", is_active: true,
+  is_system_persona: false, system_prompt: "Research instructions", updated_at: "2027-01-01T11:00:00.123456" }];
 const preferences = {
+  user_id: "u", tenant_id: "t",
   revision: 5,
   active_persona_id: null,
   show_persona_selector: true,
@@ -25,13 +27,14 @@ afterEach(() => { cleanup(); vi.resetAllMocks(); });
 
 describe("authenticated persona selector", () => {
   it("lists only runtime-returned personas and confirms persisted selection", async () => {
-    vi.mocked(apiClient.get).mockImplementation(async (path) =>
-      path === "/api/personas/" ? personas : preferences);
+    vi.mocked(apiClient.get).mockResolvedValue({ ...preferences, available_personas: personas });
     vi.mocked(apiClient.put).mockResolvedValue({
       ...preferences, revision: 6, active_persona_id: "persona-1",
     });
     render(<KarenPersonaSelector />);
     const select = await screen.findByRole("combobox", { name: "Active Karen persona" });
+    expect(apiClient.get).toHaveBeenCalledTimes(1);
+    expect(apiClient.get).toHaveBeenCalledWith("/api/personas/preferences/me?include_personas=true");
     fireEvent.change(select, { target: { value: "persona-1" } });
     await waitFor(() => expect(apiClient.put).toHaveBeenCalledWith(
       "/api/personas/preferences/me",
@@ -41,8 +44,7 @@ describe("authenticated persona selector", () => {
   });
 
   it("keeps the previous choice when the authenticated revision-fenced switch fails", async () => {
-    vi.mocked(apiClient.get).mockImplementation(async (path) =>
-      path === "/api/personas/" ? personas : preferences);
+    vi.mocked(apiClient.get).mockResolvedValue({ ...preferences, available_personas: personas });
     vi.mocked(apiClient.put).mockRejectedValue(new Error("Denied"));
     render(<KarenPersonaSelector />);
     const select = await screen.findByRole("combobox", { name: "Active Karen persona" });
@@ -56,8 +58,7 @@ describe("authenticated persona selector", () => {
   });
 
   it("rejects an unconfirmed persona switch receipt even if the selected ID matches", async () => {
-    vi.mocked(apiClient.get).mockImplementation(async (path) =>
-      path === "/api/personas/" ? personas : preferences);
+    vi.mocked(apiClient.get).mockResolvedValue({ ...preferences, available_personas: personas });
     // A forged/stale response that claims the new persona but not a new
     // persisted revision must not be shown as confirmed.
     vi.mocked(apiClient.put).mockResolvedValue({
@@ -72,8 +73,7 @@ describe("authenticated persona selector", () => {
   });
   it("offers an explicit new conversation only after persisted persona selection", async () => {
     const createNewSession = vi.fn().mockResolvedValue(undefined);
-    vi.mocked(apiClient.get).mockImplementation(async (path) =>
-      path === "/api/personas/" ? personas : preferences);
+    vi.mocked(apiClient.get).mockResolvedValue({ ...preferences, available_personas: personas });
     vi.mocked(apiClient.put).mockResolvedValue({
       ...preferences, revision: 6, active_persona_id: "persona-1",
     });
@@ -94,8 +94,7 @@ describe("authenticated persona selector", () => {
 
   it("retains handoff notice and surfaces canonical creation failures", async () => {
     const createNewSession = vi.fn().mockRejectedValue(new Error("write failed"));
-    vi.mocked(apiClient.get).mockImplementation(async (path) =>
-      path === "/api/personas/" ? personas : preferences);
+    vi.mocked(apiClient.get).mockResolvedValue({ ...preferences, available_personas: personas });
     vi.mocked(apiClient.put).mockResolvedValue({
       ...preferences, revision: 6, active_persona_id: "persona-1",
     });
@@ -115,8 +114,7 @@ describe("authenticated persona selector", () => {
 
   it("does not display a verified handoff after an unconfirmed switch", async () => {
     const createNewSession = vi.fn();
-    vi.mocked(apiClient.get).mockImplementation(async (path) =>
-      path === "/api/personas/" ? personas : preferences);
+    vi.mocked(apiClient.get).mockResolvedValue({ ...preferences, available_personas: personas });
     vi.mocked(apiClient.put).mockRejectedValue(new Error("no confirmation"));
     render(<KarenPersonaSelector onStartNewConversation={createNewSession} />);
     fireEvent.change(await screen.findByRole("combobox", { name: "Active Karen persona" }), {

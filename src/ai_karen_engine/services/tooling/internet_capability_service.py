@@ -882,13 +882,20 @@ class InternetCapabilityService:
                 provider = str(getattr(response, "provider", "") or "").strip()
                 contributed = False
                 rows = getattr(response, "results", None)
-                for result in rows[:max_urls] if isinstance(rows, Sequence) else ():
+                # Acceptance budget counts only rows that pass URL policy;
+                # malformed provider rows (e.g. hostless Google News
+                # redirects) must never consume discovery slots.
+                accepted = 0
+                for result in rows[: max_urls * 4] if isinstance(rows, Sequence) else ():
+                    if accepted >= max_urls:
+                        break
                     try:
                         url = self._normalize_url(getattr(result, "url", None))
                         if not url or not self._is_url_allowed(url, strategy):
                             continue
                     except (TypeError, ValueError):
                         continue
+                    accepted += 1
                     contributed = True
                     if is_research and url not in query_hits:
                         query_hits.append(url)

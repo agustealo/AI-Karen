@@ -24,7 +24,9 @@ describe("Persona Studio canonical integration", () => {
   });
 
   it("gets persona records and active selection from backend APIs", () => {
-    expect(editor).toContain("apiClient.get<PersonaRecord[]>(PERSONAS_ENDPOINT, scope)");
+    expect(editor).toContain("apiClient.get<unknown>(PERSONA_CONFIGURATION_ENDPOINT, scope)");
+    expect(editor).toContain("const preferences = parsePersonaConfiguration(response)");
+    expect(editor).not.toContain("apiClient.get<PersonaRecord[]>(PERSONAS_ENDPOINT, scope)");
     expect(editor).toContain("setAvailablePersonas(personas)");
     expect(editor).toContain("setActivePersonaId(preferences.active_persona_id ?? null)");
     expect(editor).toContain('data-testid="persona-gallery"');

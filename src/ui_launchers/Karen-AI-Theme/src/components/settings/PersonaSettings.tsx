@@ -34,21 +34,13 @@ import { Textarea } from '@/components/ui/textarea';
 import { useToast } from '@/hooks/use-toast';
 import { ApiError, apiClient, captureApiPrincipalScope, isCurrentApiPrincipalScope } from '@/lib/api';
 import { authService } from '@/lib/auth';
+import { PERSONA_CONFIGURATION_ENDPOINT, parsePersonaConfiguration, validDefinitionVersion, validSelectionRevision, type PersonaRecord } from '@/lib/persona-configuration';
 import { DEFAULT_KAREN_SETTINGS } from '@/lib/constants';
 import { useAuth } from '@/lib/useAuth';
 import { cn } from '@/lib/utils';
 
 interface PersonaSettingsProps {
   inSheet?: boolean;
-}
-
-interface PersonaRecord {
-  id: string;
-  name: string;
-  description?: string | null;
-  system_prompt: string;
-  is_system_persona: boolean;
-  updated_at: string;
 }
 
 interface UserPreferences {
@@ -117,12 +109,6 @@ const isUnavailableApiError = (error: unknown): boolean => {
     (error.status === 404 || error.status === 405 || error.status === 501)
   );
 };
-
-const validDefinitionVersion = (value: unknown): value is string =>
-  typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})?$/.test(value);
-
-const validSelectionRevision = (value: unknown): value is number =>
-  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 
 const draftKeyFor = (tenantId: string, userId: string): string =>
   `${PERSONA_DRAFT_CACHE_PREFIX}:${encodeURIComponent(tenantId)}:${encodeURIComponent(userId)}`;
@@ -286,12 +272,13 @@ function PersonaSettingsEditor({ inSheet = false }: PersonaSettingsProps) {
       }
 
       try {
-        const [personas, preferences] = await Promise.all([
-          apiClient.get<PersonaRecord[]>(PERSONAS_ENDPOINT, scope),
-          apiClient.get<PersonaPreferences>(PERSONA_PREFERENCES_ENDPOINT, scope),
-        ]);
+        const response = await apiClient.get<unknown>(PERSONA_CONFIGURATION_ENDPOINT, scope);
         if (cancelled || !isCurrentApiPrincipalScope(scope)) return;
-
+        const preferences = parsePersonaConfiguration(response);
+        if (preferences.user_id !== userId || preferences.tenant_id !== tenantId) {
+          throw new Error('Persona configuration owner mismatch');
+        }
+        const personas = preferences.available_personas;
         const selectedPersona = findEditablePersona(personas, preferences);
         const version = selectedPersona?.updated_at ?? null;
         if (!validSelectionRevision(preferences.revision) ||
@@ -321,6 +308,7 @@ function PersonaSettingsEditor({ inSheet = false }: PersonaSettingsProps) {
         if (cancelled || !isCurrentApiPrincipalScope(scope)) return;
         setPersonaApiStatus('unavailable');
         setPersonaRevision(null);
+        setEditorBlocked(true);
         discardOnReload.current = false;
         toast({
           title: 'Persona backend unavailable',

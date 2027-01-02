@@ -33,3 +33,11 @@ Durable, non-obvious choices so they are not re-litigated. When a new decision r
 - Evidence: `scripts/context/context_lint.py`; `tests/architecture/test_context_protocol.py`; [context/README.md](../README.md)
 - Every mechanically checkable rule in the protocol — layout and CI path regex, budgets, entry schema, `Verified` drift against `HEAD`, evidence path and `:line` anchor resolution, index agreement, duplicate titles, secret patterns — is executed by `scripts/context/context_lint.py`, with a pytest contract wrapping it. The script lives in `scripts/context/` so its `.py` never downgrades a context-only PR to `full` CI. Evidence paths above are working-tree additions pending commit; re-verify at the commit that lands them.
 - Rejected: keeping the rules as prose plus ad-hoc shell snippets — the same pass that wrote them left `Panels.tsx:132-133` and `package.json:77` unqualified, and neither the prose nor the snippets caught that three files share that basename.
+
+### Owner-local merges substitute recorded local proof for redundant CI reruns
+- Status: active
+- Scope: ci, policy
+- Verified: 2103e0d77 · 2027-01-02
+- Evidence: `AGENTS.md` "CI proof scoping" bullet "Owner-local merge exception (owner decision, 2027-01-02)" (working-tree addition pending commit; re-verify at the commit that lands it); `gh api repos/agustealo/AI-Karen/branches/main/protection` shows no required status checks and no approving-review requirement, so the binding merge gate is documented policy, not GitHub enforcement.
+- Owner merges from the local environment, with the slice-scoped acceptance receipt (exact commands and PASS/FAIL) recorded in the PR body, are merged via admin override; the receipt is the review of record and redundant CI reruns of already-locally-proven checks are not blocking. Every non-owner contributor keeps all gates, and the beta-release qualification, `PRODUCTION_HOLD` and release/security/acceptance requirements stay untouched.
+- Rejected: relaxing branch protection or required checks globally — it would weaken gates for every other contributor; waiving beta-release qualification — release approval must keep consuming a real qualification run at its exact checkout SHA.
