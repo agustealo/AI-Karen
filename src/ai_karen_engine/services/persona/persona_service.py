@@ -273,7 +273,10 @@ class PersonaService:
         async with self._tenant_session(tenant_id) as session:
             await session.execute(query, payload)
 
-    async def _update_persona_record(self, user_id: str, tenant_id: str, persona: Persona) -> None:
+    async def _update_persona_record(
+        self, user_id: str, tenant_id: str, persona: Persona, *, expected_updated_at: datetime,
+    ) -> datetime:
+        """Compare the observed definition version and return the committed version."""
         query = text(
             """
             UPDATE custom_personas
@@ -292,15 +295,23 @@ class PersonaService:
                 formality_level = :formality_level,
                 creativity_level = :creativity_level,
                 is_active = :is_active,
-                updated_at = :updated_at
+                updated_at = GREATEST(updated_at + INTERVAL '1 microsecond',
+                                      clock_timestamp() AT TIME ZONE 'UTC')
             WHERE id = :id AND tenant_id = :tenant_id AND user_id = :user_id
+              AND updated_at = :expected_updated_at
+            RETURNING updated_at
             """
         )
         payload = self._persona_payload(persona)
         payload["tenant_id"] = tenant_id
         payload["user_id"] = user_id
+        payload["expected_updated_at"] = self._db_timestamp(expected_updated_at)
         async with self._tenant_session(tenant_id) as session:
-            await session.execute(query, payload)
+            result = await session.execute(query, payload)
+            updated_at = result.scalar_one_or_none()
+            if updated_at is None:
+                raise ValueError("Persona definition revision conflict")
+        return updated_at
 
     async def _delete_persona_record(self, user_id: str, tenant_id: str, persona_id: str) -> int:
         params = {
@@ -393,12 +404,14 @@ class PersonaService:
             if existing.id != persona_id and existing.name.lower() == candidate_name:
                 raise ValueError(f"Persona name '{updates.get('name')}' already exists")
 
-        persona_dict = preferences.custom_personas[persona_index].dict()
+        original = preferences.custom_personas[persona_index]
+        persona_dict = original.dict()
         persona_dict.update(updates)
-        persona_dict["updated_at"] = datetime.utcnow()
         updated_persona = Persona(**persona_dict)
 
-        await self._update_persona_record(user_id, tenant_id, updated_persona)
+        updated_persona.updated_at = await self._update_persona_record(
+            user_id, tenant_id, updated_persona, expected_updated_at=original.updated_at,
+        )
         logger.info("Updated persona '%s' for user %s", updated_persona.name, user_id)
         return updated_persona
 
@@ -501,9 +514,16 @@ class PersonaService:
         if len(description) > 500:
             raise ValueError("Persona description is too long")
 
-        # Initialize the preferences row outside the locked transaction; the
-        # row already has an idempotent tenant/user uniqueness constraint.
-        await self.get_user_preferences(user_id, tenant_id)
+        # Observe the owned definition before locking; preference revision alone
+        # cannot detect an independent definition edit.
+        preferences = await self.get_user_preferences(user_id, tenant_id)
+        original = next(
+            (persona for persona in preferences.custom_personas
+             if persona.id == persona_id and persona.is_active),
+            None,
+        )
+        if original is None:
+            raise ValueError("Selected persona is unavailable")
         async with self._tenant_session(tenant_id) as session:
             revision = await session.execute(
                 text("SELECT revision FROM user_persona_preferences "
@@ -527,15 +547,18 @@ class PersonaService:
             changed = await session.execute(
                 text("UPDATE custom_personas SET name = :name, "
                      "description = :description, system_prompt = :system_prompt, "
-                     "updated_at = CURRENT_TIMESTAMP "
+                     "updated_at = GREATEST(updated_at + INTERVAL '1 microsecond', "
+                     "clock_timestamp() AT TIME ZONE 'UTC') "
                      "WHERE id = :persona_id AND tenant_id = :tenant_id "
-                     "AND user_id = :user_id AND is_active = TRUE"),
+                     "AND user_id = :user_id AND is_active = TRUE "
+                     "AND updated_at = :expected_updated_at"),
                 {"name": name.strip(), "description": description,
                  "system_prompt": system_prompt.strip(),
-                 "persona_id": persona_id, "tenant_id": tenant_id, "user_id": user_id},
+                 "persona_id": persona_id, "tenant_id": tenant_id, "user_id": user_id,
+                 "expected_updated_at": self._db_timestamp(original.updated_at)},
             )
             if changed.rowcount != 1:
-                raise ValueError("Selected persona is unavailable")
+                raise ValueError("Persona definition revision conflict")
 
             activated = await session.execute(
                 text("UPDATE user_persona_preferences SET active_persona_id = :persona_id, "

@@ -246,6 +246,8 @@ async def update_persona(
         return PersonaResponse(**persona.dict())
 
     except ValueError as e:
+        if "revision conflict" in str(e):
+            raise HTTPException(status_code=409, detail="Persona definition revision conflict") from e
         raise HTTPException(status_code=400, detail=str(e))
     except Exception:
         raise HTTPException(status_code=500, detail="Failed to update persona")
