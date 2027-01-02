@@ -31,17 +31,21 @@ const committed = "2027-01-01T11:00:00.123457";
 const other = "2027-01-01T11:00:00.123458";
 const record = {
   id: "troy", name: "Troy", description: "Design collaborator",
-  system_prompt: "Original saved instructions", updated_at: observed, is_system_persona: false,
+  system_prompt: "Original saved instructions", updated_at: observed, is_system_persona: false, is_active: true,
 };
-const originalPrefs = { revision: 7, active_persona_id: "troy" };
+const originalPrefs = { revision: 7, active_persona_id: "troy", show_persona_selector: true };
 const scope = { tenant_id: "tenant-a", user_id: "alice", revision: 1 };
 const editor = () => screen.getByRole("textbox", { name: "Core Instructions Editor" }) as HTMLTextAreaElement;
 const save = () => screen.getByRole("button", { name: "Save Instructions" }) as HTMLButtonElement;
 
 function responses(version = observed, text = record.system_prompt) {
-  mocks.get.mockImplementation((path: string) => Promise.resolve(
-    path === "/api/personas/" ? [{ ...record, updated_at: version, system_prompt: text }] : originalPrefs,
-  ));
+  mocks.get.mockImplementation((path: string) => {
+    expect(path).toBe("/api/personas/preferences/me?include_personas=true");
+    return Promise.resolve({
+      ...originalPrefs, user_id: mocks.user.user_id, tenant_id: mocks.user.tenant_id,
+      available_personas: [{ ...record, updated_at: version, system_prompt: text }],
+    });
+  });
 }
 
 beforeEach(() => {
@@ -82,7 +86,7 @@ describe("Persona editor definition revision integrity", () => {
       { name: record.name, description: record.description, system_prompt: "Second edited instructions",
         expected_revision: 8, expected_definition_updated_at: committed }, {}, scope,
     ));
-    expect(mocks.get).toHaveBeenCalledTimes(2);
+    expect(mocks.get).toHaveBeenCalledTimes(1);
   });
 
   it("blocks an older draft after conflict and reload until the user explicitly discards it", async () => {
@@ -187,5 +191,32 @@ describe("Persona editor definition revision integrity", () => {
     expect(editor().value).toBe("Still unconfirmed instructions");
     expect(save().disabled).toBe(true);
     expect(mocks.toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: "Persona Instructions Saved" }));
+  });
+});
+
+describe("Persona editor coherent configuration projection", () => {
+  it("refuses to edit when the revision arrives without its catalog", async () => {
+    mocks.get.mockResolvedValueOnce({
+      ...originalPrefs, user_id: "alice", tenant_id: "tenant-a", available_personas: null,
+    });
+    render(<PersonaSettings />);
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith(expect.objectContaining({
+      title: "Persona backend unavailable",
+    })));
+    expect(save().disabled).toBe(true);
+    expect(mocks.post).not.toHaveBeenCalled();
+    expect(mocks.get).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects a configuration projection attributed to another owner", async () => {
+    mocks.get.mockResolvedValueOnce({
+      ...originalPrefs, user_id: "bob", tenant_id: "tenant-a", available_personas: [record],
+    });
+    render(<PersonaSettings />);
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith(expect.objectContaining({
+      title: "Persona backend unavailable",
+    })));
+    expect(save().disabled).toBe(true);
+    expect(mocks.post).not.toHaveBeenCalled();
   });
 });
