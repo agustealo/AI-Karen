@@ -113,7 +113,6 @@ class CircuitBreakerRegistry:
         # Default breakers defined by the Karen architecture
         defaults = [
             "spacy",
-            "distilbert",
             "leangraph_projection",
             "profile_synthesis",
             "echocore_batch",

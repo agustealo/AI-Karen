@@ -39,7 +39,6 @@ class FallbackManager:
 
     def _initialize_default_fallbacks(self):
         self.register_fallback("spacy", self._spacy_fallback)
-        self.register_fallback("distilbert", self._distilbert_fallback)
         self.register_fallback("leangraph_projection", self._boolean_false_fallback)
         self.register_fallback("profile_synthesis", self._empty_dict_fallback)
         self.register_fallback("echocore_batch", self._boolean_false_fallback)
@@ -62,11 +61,6 @@ class FallbackManager:
         """Fallback rule-based extraction when spaCy fails."""
         # Simple heuristic fallback or empty signals
         return {"entities": [], "keywords": [], "status": "degraded"}
-
-    def _distilbert_fallback(self, *args, **kwargs) -> float:
-        """Heuristic scoring fallback when DistilBERT fails."""
-        # Return a neutral heuristic score
-        return 0.5
 
     def _empty_list_fallback(self, *args, **kwargs) -> list:
         return []

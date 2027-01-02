@@ -16,8 +16,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ContradictionScorer": (".contradiction_scoring", "ContradictionScorer"),
     "MemoryWorthinessScorer": (".memory_worthiness", "MemoryWorthinessScorer"),
     "ReinforcementScorer": (".reinforcement_scoring", "ReinforcementScorer"),
-    "SemanticSignalScorer": (".semantic_signal_scorer", "SemanticSignalScorer"),
-    "get_semantic_scorer": (".semantic_signal_scorer", "get_semantic_scorer"),
+    "compute_salience": (".memory_worthiness", "compute_salience"),
+    "threshold_for_signal_type": (".memory_worthiness", "threshold_for_signal_type"),
 }
 
 
@@ -42,6 +42,6 @@ __all__ = [
     "MemoryRanker",
     "MemoryWorthinessScorer",
     "ReinforcementScorer",
-    "SemanticSignalScorer",
-    "get_semantic_scorer",
+    "compute_salience",
+    "threshold_for_signal_type",
 ]

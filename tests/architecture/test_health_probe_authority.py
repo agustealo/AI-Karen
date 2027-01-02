@@ -91,8 +91,23 @@ def test_server_app_owns_no_health_routes() -> None:
         assert token not in source
 
 
-def test_server_app_database_shutdown_uses_app_state_not_undefined_global() -> None:
-    source = LEGACY_SERVER_APP.read_text(encoding="utf-8")
+def test_application_runtime_owns_database_cleanup_on_shutdown() -> None:
+    """The canonical lifecycle, not the legacy ASGI shim, owns DB teardown."""
 
-    assert 'getattr(app.state, "database_config", None)' in source
-    assert "await db_config.cleanup()" in source
+    runtime = LEGACY_SERVER_APP.parent.parent / "src" / "ai_karen_engine" / "server" / "application_runtime.py"
+    source = runtime.read_text(encoding="utf-8")
+
+    assert "getattr(app.state, \"settings\", None)" in source
+    assert "await database_config.cleanup()" in source
+    assert "Database cleanup degraded during application shutdown" in source
+
+    shim = LEGACY_SERVER_APP.read_text(encoding="utf-8")
+    forbidden_shim_tokens = (
+        "database_config",
+        "cleanup()",
+        "add_event_handler",
+        "on_event",
+        "lifespan=",
+    )
+    for token in forbidden_shim_tokens:
+        assert token not in shim

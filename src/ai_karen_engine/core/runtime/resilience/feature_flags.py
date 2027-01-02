@@ -12,7 +12,6 @@ class FeatureFlags:
     def __init__(self):
         self._global_defaults: Dict[str, bool] = {
             "spacy_enabled": True,
-            "distilbert_enabled": True,
             "memory_learning_enabled": True,
             "memory_shadow_mode_enabled": False,
             "memory_inspector_enabled": True,
