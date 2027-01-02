@@ -12,12 +12,10 @@ async def test_initial_preferences_failure_does_not_confirm():
     service = module.PersonaService.__new__(module.PersonaService)
     service._load_user_preferences = AsyncMock(return_value=None)
     service._save_user_preferences = AsyncMock(return_value=False)
-    service._load_custom_personas = AsyncMock()
     with pytest.raises(RuntimeError, match="not persisted"):
         await service.get_user_preferences("alice", "tenant-a")
     service._load_user_preferences.assert_awaited_once_with("alice", "tenant-a")
     service._save_user_preferences.assert_awaited_once()
-    service._load_custom_personas.assert_not_awaited()
 
 
 @pytest.mark.asyncio

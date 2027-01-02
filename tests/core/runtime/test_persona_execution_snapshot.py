@@ -1,5 +1,6 @@
 """One server-resolved persona per turn; never trust client persona metadata."""
 
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -18,6 +19,8 @@ from ai_karen_engine.core.runtime.chat_runtime_contract import (
     PersonaExecutionSnapshot,
 )
 from ai_karen_engine.core.runtime.evidence_resolver import RuntimeEvidenceResolver
+from ai_karen_engine.core.persona.contracts import Persona, UserPersonaPreferences
+from ai_karen_engine.services.persona.persona_service import PersonaService
 
 
 def _request():
@@ -35,29 +38,31 @@ def _request():
 @pytest.mark.asyncio
 async def test_backend_selection_is_frozen_despite_concurrent_switch():
     request = _request()
-    service = SimpleNamespace(
-        get_user_preferences=AsyncMock(return_value=SimpleNamespace(
-            active_persona_id="Troy", revision=7,
-            enable_persona_memory_filtering=False,
-            cross_persona_memory_sharing=True,
-        )),
-        get_persona=AsyncMock(return_value=SimpleNamespace(
-            is_active=True, is_system_persona=False,
-            name="Troy", description="Design assistance",
-            domain_knowledge=["Brand strategy", "Typography"],
-            updated_at="2026-12-01T12:00:00+00:00",
-            default_tone=SimpleNamespace(value="professional"),
-            default_verbosity=SimpleNamespace(value="balanced"),
-            default_language=SimpleNamespace(value="en-US"),
-        )),
+    selected = SimpleNamespace(
+        id="Troy", is_active=True, is_system_persona=False,
+        name="Troy", description="Design assistance",
+        domain_knowledge=["Brand strategy", "Typography"],
+        updated_at="2026-12-01T12:00:00+00:00",
+        default_tone=SimpleNamespace(value="professional"),
+        default_verbosity=SimpleNamespace(value="balanced"),
+        default_language=SimpleNamespace(value="en-US"),
     )
+    service = PersonaService(db_client=object(), nlp_analyzer=object())
+    service.get_user_preferences = AsyncMock(return_value=SimpleNamespace(
+        user_id="u1", tenant_id="t1", active_persona_id="Troy", revision=7,
+        enable_persona_memory_filtering=False, cross_persona_memory_sharing=True,
+        custom_personas=[selected],
+    ))
+    service.get_persona = AsyncMock(side_effect=AssertionError(
+        "The execution must not reread a definition after reading preferences"
+    ))
     with patch(
         "ai_karen_engine.services.persona.persona_service.get_persona_service",
         return_value=service,
     ):
         first = await ChatRuntime._freeze_persona_snapshot(request)
         service.get_user_preferences.return_value.active_persona_id = "Morgan"
-        service.get_persona.return_value.description = "Changed purpose"
+        selected.description = "Changed purpose"
         second = await ChatRuntime._freeze_persona_snapshot(request)
 
     assert first is second
@@ -70,7 +75,7 @@ async def test_backend_selection_is_frozen_despite_concurrent_switch():
     assert len(first.definition_digest) == 64
     assert first.memory_filter_required is True
     service.get_user_preferences.assert_awaited_once()
-    service.get_persona.assert_awaited_once()
+    service.get_persona.assert_not_awaited()
     assert "forged-client-persona" != first.persona_id
 
 
@@ -588,3 +593,67 @@ def test_terminal_receipt_uses_only_frozen_in_scope_persona_selection():
     assert unavailable["persona_selection_revision"] is None
     assert unavailable["persona_definition_digest"] is None
     assert unavailable["persona_definition_updated_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_new_turn_uses_new_coherent_configuration_and_old_turn_stays_frozen():
+    service = PersonaService(db_client=object(), nlp_analyzer=object())
+    first_definition = Persona(id="Troy", name="Troy", description="Original context")
+    next_definition = first_definition.model_copy(update={
+        "description": "New context",
+        "updated_at": first_definition.updated_at + timedelta(microseconds=1),
+    })
+    first_view = UserPersonaPreferences(user_id="u1", tenant_id="t1",
+        active_persona_id="Troy", revision=7, custom_personas=[first_definition])
+    next_view = first_view.model_copy(update={"revision": 8, "custom_personas": [next_definition]})
+    service.get_user_preferences = AsyncMock(side_effect=[first_view, next_view])
+    service.get_persona = AsyncMock(side_effect=AssertionError("no second read"))
+    old_request, new_request = _request(), _request()
+    with patch("ai_karen_engine.services.persona.persona_service.get_persona_service", return_value=service):
+        old = await ChatRuntime._freeze_persona_snapshot(old_request)
+        new = await ChatRuntime._freeze_persona_snapshot(new_request)
+        assert await ChatRuntime._freeze_persona_snapshot(old_request) is old
+    assert old.selection_revision == 7
+    assert old.declared_purpose == "Original context"
+    assert new.selection_revision == 8
+    assert new.declared_purpose == "New context"
+    assert new.definition_digest != old.definition_digest
+    assert service.get_user_preferences.await_count == 2
+    service.get_persona.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_wrong_owner_configuration_cannot_be_used_for_execution():
+    service = PersonaService(db_client=object(), nlp_analyzer=object())
+    private = Persona(id="private", name="Private")
+    service.get_user_preferences = AsyncMock(return_value=UserPersonaPreferences(
+        user_id="other", tenant_id="t1", active_persona_id=private.id,
+        custom_personas=[private],
+    ))
+    with patch("ai_karen_engine.services.persona.persona_service.get_persona_service", return_value=service):
+        result = await ChatRuntime._freeze_persona_snapshot(_request())
+    assert result.status == "unavailable"
+    assert result.persona_id is None
+
+
+@pytest.mark.asyncio
+async def test_builtin_definition_digest_does_not_depend_on_worker_creation_time():
+    first_worker = PersonaService(db_client=object(), nlp_analyzer=object())
+    other_worker = PersonaService(db_client=object(), nlp_analyzer=object())
+    definition = first_worker._persona_cache["assistant"]
+    # One process can construct its built-in model at a different time; that
+    # is not a new durable version of the code-defined persona.
+    other_worker._persona_cache["assistant"] = definition.model_copy(update={
+        "updated_at": datetime.now(timezone.utc) + timedelta(days=1),
+    })
+    for worker in (first_worker, other_worker):
+        worker.get_user_preferences = AsyncMock(return_value=UserPersonaPreferences(
+            user_id="u1", tenant_id="t1", active_persona_id="assistant", revision=3,
+        ))
+    with patch("ai_karen_engine.services.persona.persona_service.get_persona_service",
+               side_effect=[first_worker, other_worker]):
+        first = await ChatRuntime._freeze_persona_snapshot(_request())
+        other = await ChatRuntime._freeze_persona_snapshot(_request())
+    assert first.status == other.status == "ready"
+    assert first.definition_updated_at == other.definition_updated_at == ""
+    assert first.definition_digest == other.definition_digest

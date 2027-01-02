@@ -15,9 +15,8 @@ async def test_failed_persona_preference_write_preserves_committed_selection():
         user_id="user-a", tenant_id="tenant-a", revision=4, active_persona_id="expert",
     )
     service._load_user_preferences = AsyncMock(
-        return_value=previous.model_dump(exclude={"custom_personas"})
+        return_value=previous.model_dump()
     )
-    service._load_custom_personas = AsyncMock(return_value=[])
     service._save_user_preferences = AsyncMock()
 
     @asynccontextmanager
