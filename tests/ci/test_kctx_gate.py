@@ -29,8 +29,11 @@ class ContextGate(unittest.TestCase):
             git("checkout", "-qb", "topic")
             output = Path(tmp).parent / (Path(tmp).name + ".out")
             self.addCleanup(output.unlink, missing_ok=True)
-            for path, expected in [("AGENTS.md", "context"), ("script.py", "full")]:
-                (Path(tmp) / path).write_text("example\n")
+            for path, expected in [("AGENTS.md", "context"), ("script.py", "full"),
+                                   ("scripts/ci/owner_local_proof.py", "full")]:
+                candidate = Path(tmp) / path
+                candidate.parent.mkdir(parents=True, exist_ok=True)
+                candidate.write_text("raise SystemExit(0)\n" if path.endswith("owner_local_proof.py") else "example\n")
                 git("add", path)
                 git("commit", "-qm", "change")
                 head = git("rev-parse", "HEAD")
@@ -46,6 +49,8 @@ class ContextGate(unittest.TestCase):
         for kind, result, requested, ok in [
             ("context", "skipped", "true", True), ("context", "skipped", "false", False),
             ("full", "skipped", "true", False), ("full", "success", "true", True),
+            ("owner-local", "skipped", "true", True), ("owner-local", "failure", "true", False),
+            ("owner-local", "skipped", "false", False), ("owner-local", "success", "true", False),
             ("", "skipped", "true", False), ("context", "failure", "true", False),
         ]:
             env = dict(os.environ, ACCEPTANCE_REQUESTED=requested, SCOPE=kind,
