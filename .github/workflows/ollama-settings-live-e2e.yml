@@ -95,6 +95,9 @@ env:
   # licensed 4B instruction fixture, not a production default change.
   # Keep suite, daemon digest, call/time budgets and acceptance gates.
   OLLAMA_CI_MODEL: qwen3:4b-instruct
+  # Production-default fixture: config_assets/config.json declares this exact
+  # tag in its model chain, so live fallback must resolve to a real pull.
+  OLLAMA_CI_FALLBACK_MODEL: qwen3:4b
   # Resolved digest observed in exact-head live run 46572198759.
   # Pin the daemon; model manifest consistency is checked separately.
   OLLAMA_CI_IMAGE: ollama/ollama@sha256:7e8c7ba387b11b09dcce1eff1118b1ab433564ed263434a7730c209f2ee346f4
@@ -191,6 +194,7 @@ jobs:
           done
 
           docker exec karen-ci-ollama ollama pull "$OLLAMA_CI_MODEL"
+          docker exec karen-ci-ollama ollama pull "$OLLAMA_CI_FALLBACK_MODEL"
 
           curl --fail --silent http://127.0.0.1:11434/api/tags | \
             python -c 'import json,os,sys; models=json.load(sys.stdin)["models"]; wanted=os.environ["OLLAMA_CI_MODEL"]; assert wanted in {m.get("name") for m in models}, "Ollama model pull not visible in native inventory"'
