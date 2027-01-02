@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import time
 from typing import Any, Dict, List, Optional
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from urllib.parse import quote_plus, urlsplit
 
@@ -63,6 +63,40 @@ def normalize_result_url(value: object) -> Optional[str]:
     return text
 
 
+def canonical_result_url(value: object) -> Optional[str]:
+    """Return the comparison key for a result URL, or None when unusable.
+
+    One owner for "is this the same source": fragments and a trailing slash must
+    not turn one article into two admission slots.
+    """
+    normalized = normalize_result_url(value)
+    if normalized is None:
+        return None
+    return urlsplit(normalized)._replace(fragment="").geturl().rstrip("/")
+
+
+def result_url_diagnostics(
+    provider: str, *, rejected: int = 0, duplicates: int = 0,
+) -> List[str]:
+    """Describe why provider rows were dropped before the result limit.
+
+    A provider response that loses rows to URL admission must say so: silently
+    returning fewer results is indistinguishable from a provider with no hits.
+    """
+    notes: List[str] = []
+    if rejected:
+        notes.append(
+            f"{provider}: {rejected} result URL(s) were not absolute http(s) links "
+            "and were dropped before the result limit"
+        )
+    if duplicates:
+        notes.append(
+            f"{provider}: {duplicates} duplicate result URL(s) were collapsed "
+            "before the result limit"
+        )
+    return notes
+
+
 def reported_publication_date(
     value: object, *, now: Optional[datetime] = None,
 ) -> tuple[Optional[str], Optional[datetime]]:
@@ -105,6 +139,8 @@ class SearchResponse:
     provider: str = "unknown"
     error: Optional[str] = None
     error_code: Optional[str] = None
+    #: Admission notes for rows dropped before the result limit.
+    diagnostics: List[str] = field(default_factory=list)
 
 
 class WebSearchClient:
@@ -274,6 +310,7 @@ class WebSearchClient:
             provider_limit = 1
 
         errors: list[str] = []
+        provider_diagnostics: list[str] = []
         combined: list[SearchResult] = []
         seen_urls: set[str] = set()
         hosts: set[str] = set()
@@ -306,13 +343,14 @@ class WebSearchClient:
             if not response.results:
                 errors.append(f"{candidate}:{response.error or 'no_results'}")
                 continue
+            provider_diagnostics.extend(response.diagnostics)
             contributed = False
             for item in response.results:
                 parsed = urlsplit(str(item.url or ""))
                 if parsed.scheme not in {"http", "https"} or not parsed.hostname:
                     continue
-                canonical = parsed._replace(fragment="").geturl().rstrip("/")
-                if canonical in seen_urls:
+                canonical = canonical_result_url(item.url)
+                if canonical is None or canonical in seen_urls:
                     continue
                 seen_urls.add(canonical)
                 combined.append(item)
@@ -342,6 +380,7 @@ class WebSearchClient:
                 query=query, results=selected,
                 total_results=len(combined),
                 provider="+".join(contributing),
+                diagnostics=provider_diagnostics,
             )
 
         return SearchResponse(
@@ -350,6 +389,7 @@ class WebSearchClient:
             provider="none",
             error="All enabled search providers failed or returned no results: "
             + "; ".join(errors),
+            diagnostics=provider_diagnostics,
         )
 
     @staticmethod
@@ -473,7 +513,7 @@ class WebSearchClient:
             results = []
             result_divs = soup.find_all("div", class_="result") or soup.find_all("div", class_="web-result")
 
-            for div in result_divs[:max_results]:
+            for div in result_divs:
                 try:
                     title_elem = div.find("a", class_="result__a") or div.find("a", class_="result__url") or div.find("a")
                     snippet_elem = div.find("a", class_="result__snippet")
@@ -488,6 +528,8 @@ class WebSearchClient:
                 except Exception as exc:
                     logger.warning("Failed to parse DuckDuckGo result: %s", exc)
                     continue
+                if len(results) >= max_results:
+                    break
 
             return SearchResponse(
                 query=query,
@@ -548,12 +590,24 @@ class WebSearchClient:
                         continue
 
                     data = await response.json()
-                    results = []
+                    results: List[SearchResult] = []
                     rejected_urls = 0
-                    for item in data.get("results", [])[:max_results]:
+                    duplicate_urls = 0
+                    seen_urls: set[str] = set()
+                    # Admission happens before the limit: a malformed or duplicate
+                    # row must not consume a result slot that a usable URL behind
+                    # it would have filled.
+                    for item in data.get("results", []):
                         result_url = normalize_result_url(item.get("url"))
                         if result_url is None:
                             rejected_urls += 1
+                            continue
+                        canonical = canonical_result_url(result_url)
+                        if canonical in seen_urls:
+                            duplicate_urls += 1
+                            continue
+                        seen_urls.add(canonical)
+                        if len(results) >= max_results:
                             continue
                         results.append(
                             SearchResult(
@@ -568,18 +622,28 @@ class WebSearchClient:
                             )
                         )
 
+                    diagnostics = result_url_diagnostics(
+                        "searxng", rejected=rejected_urls, duplicates=duplicate_urls
+                    )
+
                     if results:
                         return SearchResponse(
                             query=query,
                             results=results,
                             total_results=len(results),
                             provider="searxng",
+                            diagnostics=diagnostics,
                         )
 
                     if rejected_urls:
                         last_error = (
                             f"searxng: {rejected_urls} result URL(s) from {instance_url} "
                             "were not absolute http(s) links"
+                        )
+                    elif duplicate_urls:
+                        last_error = (
+                            f"searxng: {duplicate_urls} duplicate result URL(s) from "
+                            f"{instance_url}"
                         )
                     else:
                         last_error = f"No results from {instance_url}"
@@ -668,7 +732,7 @@ class WebSearchClient:
             results = []
             snippets = soup.find_all("div", class_="snippet") or soup.find_all("div", class_="result")
 
-            for div in snippets[:max_results]:
+            for div in snippets:
                 try:
                     title_elem = div.find("div", class_="title") or div.find("a")
                     link_elem = div.find("a")
@@ -687,6 +751,8 @@ class WebSearchClient:
                             )
                 except Exception:
                     continue
+                if len(results) >= max_results:
+                    break
 
             return SearchResponse(
                 query=query,
@@ -726,7 +792,7 @@ class WebSearchClient:
             results = []
             result_items = soup.select('li[class^="r"]')
 
-            for li in result_items[:max_results]:
+            for li in result_items:
                 try:
                     title_elem = li.find("a", class_="title")
                     snippet_elem = li.find("p", class_="s")
@@ -743,6 +809,8 @@ class WebSearchClient:
                             )
                 except Exception:
                     continue
+                if len(results) >= max_results:
+                    break
 
             return SearchResponse(
                 query=query,
