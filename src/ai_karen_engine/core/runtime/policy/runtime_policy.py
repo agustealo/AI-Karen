@@ -219,8 +219,11 @@ class PolicyDecision:
             wall_seconds = self.resource_constraints.max_wall_time_seconds
             duration = wall_seconds * 1000 if type(wall_seconds) is int else 0
         else:
-            # Preserve existing non-model standalone execution defaults.
-            duration = ExecutionBudget().max_duration_ms
+            # One owner for the default: the configured expression policy
+            # budget, not a second hardcoded literal. The previous constant
+            # (30000) disagreed with the installed default (120000) and
+            # silently clamped execution that the policy had authorized.
+            duration = resolve_default_execution_budget_ms()
         if type(duration) is not int or duration < 0:
             return 0
         duration = min(duration, MAX_EXECUTION_TIMEOUT_MS)

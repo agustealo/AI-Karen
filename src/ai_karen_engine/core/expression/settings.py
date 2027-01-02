@@ -288,9 +288,19 @@ def personal_model_external_policy_allowed(policies: object) -> bool:
 def resolve_default_execution_budget_ms(
     settings: ExpressionSettings | None = None,
 ) -> int:
-    """Return the validated default execution budget from expression policies."""
+    """Return the validated default execution budget from expression policies.
+
+    A settings object that carries no policy section (a partial or double object
+    used by contract tests, or a downgraded configuration) keeps the packaged
+    default instead of raising: the budget resolver must never be the thing that
+    breaks a decision.
+    """
     resolved = settings if settings is not None else get_expression_settings()
-    return validate_execution_timeout_ms(resolved.policies.default_timeout_ms)
+    policies = getattr(resolved, "policies", None)
+    declared = getattr(policies, "default_timeout_ms", None)
+    if declared is None:
+        return DEFAULT_EXECUTION_TIMEOUT_MS
+    return validate_execution_timeout_ms(declared)
 
 
 def resolve_effective_execution_budget_ms(

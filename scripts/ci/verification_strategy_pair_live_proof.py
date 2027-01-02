@@ -22,7 +22,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from typing import Any, Iterator
+from typing import Any, Iterator, NoReturn
 
 from scripts.ci.reviewed_formalization import (
     ComparisonCase, ComparisonGold, FORMALIZATION_COMPARISON_CASES,
@@ -57,12 +57,23 @@ from ai_karen_engine.core.runtime.execution_decision import (
     ExecutionDecision,
     RiskLevel,
 )
+from ai_karen_engine.core.expression.settings import (
+    MAX_EXECUTION_TIMEOUT_MS,
+    resolve_default_execution_budget_ms,
+)
 from ai_karen_engine.core.runtime.policy import (
     PolicyEvaluationRequest,
 )
 
 
-LIVE_PROOF_DURATION_MS = 30_000
+# The proof requests the installation's own authorized default instead of a
+# private constant. One measured hosted-CPU call took 36.9s, so a hardcoded 30s
+# request cancelled genuine work and made qualification flaky (12 of 14 runs).
+# The grant still equals the request, so this remains an authorization proof and
+# cannot exceed what RuntimePolicy authorizes for any other caller.
+LIVE_PROOF_DURATION_MS = min(
+    resolve_default_execution_budget_ms(), MAX_EXECUTION_TIMEOUT_MS
+)
 
 
 class LiveStrategyProofError(RuntimeError):
@@ -356,8 +367,27 @@ def require_calibration_revision(registry, before, after, *, endpoint, model: st
         return require_matching_installed_revision(
             registry, before, after, endpoint=endpoint, model=model,
         )
-    except OllamaRevisionEvidenceError:
-        raise LiveStrategyProofError("calibration_revision_unverified") from None
+    except OllamaRevisionEvidenceError as exc:
+        _revision_evidence_failure("installed_corroboration", exc)
+
+
+def _revision_evidence_failure(site: str, exc: BaseException | None = None) -> NoReturn:
+    """Fail closed with the gate unchanged, but say which observation failed.
+
+    The gate error is deliberately identical so nothing downstream can start
+    accepting a weaker proof. The diagnostic is what makes a failure actionable:
+    without it every revision refusal reads as one opaque code and the cause has
+    to be guessed from a hosted log that discards the exception type.
+    """
+    detail = {
+        "error_code": "calibration_revision_unverified",
+        "observation_site": site,
+        "underlying_error_type": type(exc).__name__ if exc is not None else None,
+        "underlying_reason": (str(exc)[:200] if exc is not None else None),
+        "scope": "diagnostic_only_gate_unchanged",
+    }
+    print(json.dumps(detail, sort_keys=True), file=sys.stderr)
+    raise LiveStrategyProofError("calibration_revision_unverified") from None
 
 
 def require_calibration_running_revision(
@@ -373,8 +403,8 @@ def require_calibration_running_revision(
             registry, before, after, running, endpoint=endpoint, model=model,
             completion=completion, result=result,
         ).observed_manifest_sha256
-    except OllamaRevisionEvidenceError:
-        raise LiveStrategyProofError("calibration_revision_unverified") from None
+    except OllamaRevisionEvidenceError as exc:
+        _revision_evidence_failure("running_corroboration", exc)
 
 
 async def _prepare_execution(
@@ -520,11 +550,11 @@ async def run_pair(
             # and must never be interpreted as authorization or health proof.
             endpoint = registry.get_provider_endpoint("ollama-local")
             if endpoint is None:
-                raise LiveStrategyProofError("calibration_revision_unverified")
+                _revision_evidence_failure("endpoint_unavailable")
             try:
                 before = await asyncio.to_thread(registry.observe_ollama_model_revisions, endpoint)
-            except Exception:
-                raise LiveStrategyProofError("calibration_revision_unverified") from None
+            except Exception as exc:
+                _revision_evidence_failure("installed_inventory_before", exc)
             # Use the canonical authorized assessor; only its real call is charged.
             evidence = []
             assessor_started = time.perf_counter()
@@ -540,11 +570,14 @@ async def run_pair(
             assessor_elapsed_ms = (time.perf_counter() - assessor_started) * 1000.0
             try:
                 after = await asyncio.to_thread(registry.observe_ollama_model_revisions, endpoint)
-            except Exception:
-                raise LiveStrategyProofError("calibration_revision_unverified") from None
-            manifest = require_calibration_revision(
-                registry, before, after, endpoint=endpoint, model=model,
-            )
+            except Exception as exc:
+                _revision_evidence_failure("installed_inventory_after", exc)
+            try:
+                manifest = require_calibration_revision(
+                    registry, before, after, endpoint=endpoint, model=model,
+                )
+            except Exception as exc:
+                _revision_evidence_failure("installed_corroboration", exc)
             if calibration_registration is None:
                 calibration_registration = before.fence.registration
                 calibration_manifest = manifest
@@ -552,7 +585,7 @@ async def run_pair(
                 calibration_registration is not before.fence.registration
                 or calibration_manifest != manifest
             ):
-                raise LiveStrategyProofError("calibration_revision_unverified")
+                _revision_evidence_failure("calibration_registration_drift")
             actual = proposal.label if proposal is not None else "unavailable"
             raw = "unavailable"
             authority = "unavailable"
@@ -574,8 +607,8 @@ async def run_pair(
                         running = await asyncio.to_thread(
                             registry.observe_ollama_model_revisions, endpoint, source="running",
                         )
-                    except Exception:
-                        raise LiveStrategyProofError("calibration_revision_unverified") from None
+                    except Exception as exc:
+                        _revision_evidence_failure("running_inventory", exc)
                     require_calibration_running_revision(
                         registry, before, after, running, endpoint=endpoint, model=model,
                         completion=receipt.transport.completion, result=receipt.transport.result,
@@ -1129,7 +1162,7 @@ async def _run_assessment_comparison(
     registry = get_provider_registry_service()
     endpoint = registry.get_provider_endpoint("ollama-local")
     if endpoint is None:
-        raise LiveStrategyProofError("calibration_revision_unverified")
+        _revision_evidence_failure("endpoint_unavailable")
     session = f"kiq-comparison-{uuid.uuid4().hex}"
     rows = []
     suite_manifest = None
@@ -1220,7 +1253,7 @@ async def _run_assessment_comparison(
                 if suite_manifest is None:
                     suite_manifest, suite_registration = manifest, before.fence.registration
                 elif manifest != suite_manifest or before.fence.registration is not suite_registration:
-                    raise LiveStrategyProofError("calibration_revision_unverified")
+                    _revision_evidence_failure("suite_registration_drift")
                 if candidate.text != text or request.messages != expected_messages:
                     raise LiveStrategyProofError("gateway_provenance_unverified")
                 candidates[arm] = text

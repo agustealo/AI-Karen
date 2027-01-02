@@ -35,7 +35,6 @@ Companion: `docs/handoff/LOCAL_ENGINEERING_DIRECTIVE.md`.
   exact head, squash merge, no force push, `PRODUCTION_HOLD` unchanged —
   except owner-local merges, which follow the owner decision of 2027-01-02
   recorded in the CI proof scoping section below.
-  exact head, squash merge, no force push, `PRODUCTION_HOLD` unchanged.
 - Owner-local validation (owner decision 2027-01-02): for the explicitly
   allowlisted ordinary slices, an authenticated owner attestation of successful
   focused local tests on the exact clean PR head, base and integration tree can
