@@ -288,9 +288,9 @@ class MemoryFormationEvaluator:
             if str(signal.metadata.get("retention_scope") or "").casefold() == "session":
                 continue
             privacy_metadata = self._privacy_classifier.extract_safe_metadata(signal.text)
-            # Explicit first-person claims have deterministic confidence supplied by
-            # the canonical semantic classifier. Preserve memory formation when
-            # the optional salience model is unhealthy, without bypassing guards.
+            # Explicit first-person claims carry deterministic confidence from the
+            # canonical semantic classifier, so they are admitted without the
+            # salience gate. Consent and provenance checks below still apply.
             explicitly_asserted = (
                 bool(signal.metadata.get("explicit_user_statement"))
                 and signal.signal_type in {"identity_fact", "profile_fact", "preference"}
