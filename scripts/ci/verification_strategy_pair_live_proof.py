@@ -57,32 +57,23 @@ from ai_karen_engine.core.runtime.execution_decision import (
     ExecutionDecision,
     RiskLevel,
 )
-from ai_karen_engine.core.expression.settings import MAX_EXECUTION_TIMEOUT_MS
+from ai_karen_engine.core.expression.settings import (
+    MAX_EXECUTION_TIMEOUT_MS,
+    resolve_default_execution_budget_ms,
+)
 from ai_karen_engine.core.runtime.policy import (
     PolicyEvaluationRequest,
 )
 
 
-def resolve_live_proof_duration_ms() -> int:
-    """Wall-clock budget for the live proof, sized for the host it runs on.
-
-    The proof must stay a real authorization proof: the granted plan has to equal
-    what was requested. It must not stay a CPU-speed claim. One hosted-CPU call
-    was measured at 36.9s, so a fixed 30s budget cancelled genuine work and made
-    the qualification flaky (12 of 14 runs failed on identical trees).
-    """
-    raw = os.environ.get("KAREN_STRATEGY_PROOF_DURATION_MS", "")
-    try:
-        requested = int(raw)
-    except (TypeError, ValueError):
-        return LIVE_PROOF_DURATION_MS_DEFAULT
-    if requested <= 0:
-        return LIVE_PROOF_DURATION_MS_DEFAULT
-    return min(requested, MAX_EXECUTION_TIMEOUT_MS)
-
-
-LIVE_PROOF_DURATION_MS_DEFAULT = 30_000
-LIVE_PROOF_DURATION_MS = resolve_live_proof_duration_ms()
+# The proof requests the installation's own authorized default instead of a
+# private constant. One measured hosted-CPU call took 36.9s, so a hardcoded 30s
+# request cancelled genuine work and made qualification flaky (12 of 14 runs).
+# The grant still equals the request, so this remains an authorization proof and
+# cannot exceed what RuntimePolicy authorizes for any other caller.
+LIVE_PROOF_DURATION_MS = min(
+    resolve_default_execution_budget_ms(), MAX_EXECUTION_TIMEOUT_MS
+)
 
 
 class LiveStrategyProofError(RuntimeError):
