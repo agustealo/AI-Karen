@@ -53,9 +53,11 @@ async def test_concurrent_switch_delete_and_scoped_denial() -> None:
         observer = PersonaService(db_client=MultiTenantPostgresClient())
         observed_before = await observer.get_user_preferences(user_id, tenant_id)
         assert observed_before.active_persona_id == persona_id
-        assert await observer.get_persona(persona_id, user_id, tenant_id) is not None
+        observed_definition = await observer.get_persona(persona_id, user_id, tenant_id)
+        assert observed_definition is not None
         edited = await service.update_persona(
-            user_id, tenant_id, persona_id, {"name": "Edited " + persona_id[:8]}
+            user_id, tenant_id, persona_id, {"name": "Edited " + persona_id[:8]},
+            expected_definition_updated_at=observed_definition.updated_at,
         )
         persisted_edit = await observer.get_persona(persona_id, user_id, tenant_id)
         assert persisted_edit.name == edited.name
@@ -65,7 +67,8 @@ async def test_concurrent_switch_delete_and_scoped_denial() -> None:
         # definition. Both subsequent writes use the actual database CAS.
         stale = await observer.get_user_preferences(user_id, tenant_id)
         winner = await service.update_persona(
-            user_id, tenant_id, persona_id, {"description": "Committed winner"}
+            user_id, tenant_id, persona_id, {"description": "Committed winner"},
+            expected_definition_updated_at=persisted_edit.updated_at,
         )
         assert winner.updated_at > persisted_edit.updated_at
         assert (await service.get_user_preferences(user_id, tenant_id)).revision == stale.revision
@@ -78,13 +81,29 @@ async def test_concurrent_switch_delete_and_scoped_denial() -> None:
         stale_worker.get_user_preferences = stale_read
         with pytest.raises(ValueError, match="definition revision conflict"):
             await stale_worker.update_persona(
-                user_id, tenant_id, persona_id, {"description": "Stale overwrite"}
+                user_id, tenant_id, persona_id, {"description": "Stale overwrite"},
+                expected_definition_updated_at=persisted_edit.updated_at,
             )
         with pytest.raises(ValueError, match="definition revision conflict"):
             await stale_worker.save_and_activate_existing_persona(
                 user_id, tenant_id, persona_id, name=winner.name,
                 description="Stale activation", system_prompt="Stale but valid instructions.",
                 expected_revision=stale.revision,
+                expected_definition_updated_at=persisted_edit.updated_at,
+            )
+        # A new request with a fresh service read but an old editor token
+        # must fail even when the selection revision itself is still current.
+        with pytest.raises(ValueError, match="definition revision conflict"):
+            await observer.update_persona(
+                user_id, tenant_id, persona_id, {"description": "Stale browser"},
+                expected_definition_updated_at=persisted_edit.updated_at,
+            )
+        with pytest.raises(ValueError, match="definition revision conflict"):
+            await observer.save_and_activate_existing_persona(
+                user_id, tenant_id, persona_id, name=winner.name,
+                description="Stale browser", system_prompt="Valid stale instructions.",
+                expected_revision=stale.revision,
+                expected_definition_updated_at=persisted_edit.updated_at,
             )
         final_definition = await observer.get_persona(persona_id, user_id, tenant_id)
         assert final_definition.model_dump() == winner.model_dump()
@@ -95,11 +114,13 @@ async def test_concurrent_switch_delete_and_scoped_denial() -> None:
             user_id, tenant_id, persona_id, name=winner.name,
             description="Fresh activation", system_prompt="Fresh and valid instructions.",
             expected_revision=stale.revision,
+            expected_definition_updated_at=winner.updated_at,
         )
         assert fresh_save.revision == stale.revision + 1
         fresh_definition = await service.get_persona(persona_id, user_id, tenant_id)
         assert fresh_definition.description == "Fresh activation"
         assert fresh_definition.updated_at > winner.updated_at
+        assert fresh_save.definition_updated_at == fresh_definition.updated_at
 
         # Deny cross-user/tenant use while the custom persona still exists.
         # The fixture user/tenant values are isolated to disposable CI.

@@ -147,6 +147,11 @@ class UserPersonaPreferences(BaseModel):
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
+class SavedPersonaPreferences(UserPersonaPreferences):
+    """Receipt from the same transaction that edited and activated a persona."""
+    definition_updated_at: datetime
+
+
 SYSTEM_PERSONAS = [
     Persona(id="assistant", name="Assistant", description="Helpful AI assistant", system_prompt="Helpful and clear responses.", default_tone=ToneEnum.FRIENDLY, default_verbosity=VerbosityEnum.MODERATE, is_system_persona=True),
     Persona(id="expert", name="Expert", description="Knowledgeable expert persona", system_prompt="Provide accurate, well-structured explanations.", default_tone=ToneEnum.PROFESSIONAL, default_verbosity=VerbosityEnum.DETAILED, is_system_persona=True),

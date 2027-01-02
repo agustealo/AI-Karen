@@ -24,7 +24,7 @@ describe("Persona Studio canonical integration", () => {
   });
 
   it("gets persona records and active selection from backend APIs", () => {
-    expect(editor).toContain("apiClient.get<PersonaRecord[]>(PERSONAS_ENDPOINT)");
+    expect(editor).toContain("apiClient.get<PersonaRecord[]>(PERSONAS_ENDPOINT, scope)");
     expect(editor).toContain("setAvailablePersonas(personas)");
     expect(editor).toContain("setActivePersonaId(preferences.active_persona_id ?? null)");
     expect(editor).toContain('data-testid="persona-gallery"');
@@ -39,11 +39,13 @@ describe("Persona Studio canonical integration", () => {
     expect(editor).toContain("error.status === 409");
     expect(editor).toContain("setPersonaRevision(null)");
     expect(editor).toContain("isSwitchingPersona || isSavingPersona");
+    expect(editor).toContain("expected_definition_updated_at: editorDefinition.updated_at");
+    expect(editor).toContain("updated_at: saved.definition_updated_at");
   });
 
   it("refuses a persona save before its first backend write if revision is unavailable", () => {
     const guard = editor.indexOf("if (personaRevision === null || isSwitchingPersona)");
-    const write = editor.indexOf("selected = await apiClient.post<PersonaPreferences>(");
+    const write = editor.indexOf("const saved = await apiClient.post<SavedPersonaPreferences>(");
     expect(guard).toBeGreaterThan(-1);
     expect(write).toBeGreaterThan(guard);
     expect(editor).toContain("Reload Persona Studio before saving. Your draft remains unchanged.");

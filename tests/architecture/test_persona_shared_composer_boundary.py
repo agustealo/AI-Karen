@@ -53,7 +53,9 @@ def test_persona_saved_activation_requires_revision_receipt():
     """An editor draft must not be represented as active without server truth."""
     source = PERSONA_SETTINGS.read_text(encoding="utf-8")
     assert "expected_revision: personaRevision" in source
-    assert "const selected = await apiClient.put<PersonaPreferences>(" in source
+    assert "selected = await apiClient.put<PersonaPreferences>(" in source
     assert "setPersonaRevision(selected.revision)" in source
-    assert "clearDraftInstructions()" in source
+    assert "clearDraftInstructions(draftKey)" in source
+    assert "expected_definition_updated_at: editorDefinition.updated_at" in source
+    assert "updated_at: saved.definition_updated_at" in source
     assert "Persona Save Failed" in source
