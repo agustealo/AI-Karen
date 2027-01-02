@@ -15,9 +15,8 @@ async def test_failed_preference_write_never_acknowledges_or_changes_selection()
         user_id="alice", tenant_id="tenant-a", revision=4,
     )
     service._load_user_preferences = AsyncMock(
-        return_value=original.model_dump(exclude={"custom_personas"})
+        return_value=original.model_dump()
     )
-    service._load_custom_personas = AsyncMock(return_value=[])
     service._save_user_preferences = AsyncMock()
     session = AsyncMock()
     session.execute.side_effect = [

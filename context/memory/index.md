@@ -20,8 +20,8 @@ These are the failures that cost the most when forgotten. Each line points to it
 | File | Scope | Updated | Verified-at | Read when... |
 | --- | --- | --- | --- | --- |
 | [environment.md](environment.md) | `docker`, `postgres`, `auth`, `toolchains` | 2026-12-31 | f70e9f8bc | Running local stack commands, DB queries, auth recovery, or Node/pnpm/Hermes tools |
-| [decisions.md](decisions.md) | `context`, `auth`, `policy` | 2026-12-31 | f70e9f8bc | Designing boundaries, questioning existing structure, or changing context layout |
-| [learnings.md](learnings.md) | `search`, `memory`, `frontend`, `workflow` | 2026-12-31 | f70e9f8bc | Touching Crawl4AI/search, pgvector memory, markdown rendering, or evaluating audits |
+| [decisions.md](decisions.md) | `context`, `auth`, `policy`, `ci` | 2027-01-02 | 2103e0d77 | Designing boundaries, questioning existing structure, changing context layout, or altering CI/merge policy |
+| [learnings.md](learnings.md) | `search`, `memory`, `frontend`, `workflow` | 2027-01-02 | 2103e0d77 | Touching Crawl4AI/search, pgvector memory, markdown rendering, or evaluating audits |
 | [pitfalls.md](pitfalls.md) | `ci`, `context`, `persona`, `auth`, `search`, `frontend`, `toolchains`, `docker` | 2026-12-31 | f70e9f8bc | Starting work in a known-tricky area or before retrying a surprising failure |
 | [sessions.md](sessions.md) | Rolling handoff log (max 20 entries) | 2026-12-31 | f70e9f8bc | Resuming local work or checking non-PR maintenance state |
 

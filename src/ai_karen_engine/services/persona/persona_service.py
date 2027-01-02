@@ -9,6 +9,7 @@ from dataclasses import asdict, is_dataclass
 from inspect import isawaitable
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import text
@@ -186,41 +187,6 @@ class PersonaService:
             updated_at=row.updated_at,
             revision=row.revision,
         )
-
-    async def _load_custom_personas(self, user_id: str, tenant_id: str) -> List[Persona]:
-        query = text(
-            """
-            SELECT
-                id,
-                name,
-                description,
-                system_prompt,
-                default_tone,
-                default_verbosity,
-                default_language,
-                memory_weight,
-                context_window_size,
-                domain_knowledge,
-                specialized_instructions,
-                use_emoji,
-                formality_level,
-                creativity_level,
-                created_at,
-                updated_at,
-                is_active
-            FROM custom_personas
-            WHERE tenant_id = :tenant_id AND user_id = :user_id
-            ORDER BY created_at ASC
-            """
-        )
-        async with self._tenant_session(tenant_id) as session:
-            result = await session.execute(
-                query,
-                {"tenant_id": tenant_id, "user_id": user_id},
-            )
-            rows = result.fetchall()
-        personas = [self._persona_from_row(row) for row in rows]
-        return personas
 
     async def _insert_persona(self, user_id: str, tenant_id: str, persona: Persona) -> None:
         query = text(
@@ -622,6 +588,15 @@ class PersonaService:
         preferences = await self.get_user_preferences(
             user_id, self._normalize_tenant_id(tenant_id)
         )
+        return self.resolve_persona_from_preferences(persona_id, preferences)
+
+    def resolve_persona_from_preferences(
+        self, persona_id: str, preferences: UserPersonaPreferences,
+    ) -> Optional[Persona]:
+        """Resolve a definition from an already-scoped view without a database reread."""
+        system = self._persona_cache.get(persona_id)
+        if system is not None:
+            return system
         return next(
             (persona for persona in preferences.custom_personas if persona.id == persona_id),
             None,
@@ -658,9 +633,7 @@ class PersonaService:
             if preferences_data is None:
                 raise RuntimeError("Initial persona preferences were not persisted")
 
-        preferences = UserPersonaPreferences(**preferences_data)
-        preferences.custom_personas = await self._load_custom_personas(user_id, tenant_id)
-        return preferences
+        return UserPersonaPreferences(**preferences_data)
 
     async def update_user_preferences(
         self,
@@ -853,7 +826,9 @@ class PersonaService:
 
         persona = None
         if preferences.active_persona_id:
-            persona = await self.get_persona(preferences.active_persona_id, user_id, tenant_id)
+            persona = self.resolve_persona_from_preferences(preferences.active_persona_id, preferences)
+            if persona is not None and not persona.is_active:
+                persona = None
 
         style_analysis = {}
         if preferences.enable_style_adaptation:
@@ -906,30 +881,36 @@ class PersonaService:
         )
 
     async def _load_user_preferences(self, user_id: str, tenant_id: str) -> Optional[Dict[str, Any]]:
-        """Load user preferences from database."""
+        """Read preferences and custom definitions in a single PostgreSQL statement snapshot."""
         if not self.db_client:
             raise RuntimeError("Persona preferences database is unavailable")
         try:
             query = text(
                 """
                 SELECT
-                    tenant_id,
-                    user_id,
-                    active_persona_id,
-                    default_tone,
-                    default_verbosity,
-                    default_language,
-                    enable_style_adaptation,
-                    adaptation_sensitivity,
-                    enable_persona_memory_filtering,
-                    cross_persona_memory_sharing,
-                    show_persona_selector,
-                    show_style_controls,
-                    enable_quick_style_adjustments,
-                    revision,
-                    updated_at
-                FROM user_persona_preferences
-                WHERE tenant_id = :tenant_id AND user_id = :user_id
+                    p.tenant_id,
+                    p.user_id,
+                    p.active_persona_id,
+                    p.default_tone,
+                    p.default_verbosity,
+                    p.default_language,
+                    p.enable_style_adaptation,
+                    p.adaptation_sensitivity,
+                    p.enable_persona_memory_filtering,
+                    p.cross_persona_memory_sharing,
+                    p.show_persona_selector,
+                    p.show_style_controls,
+                    p.enable_quick_style_adjustments,
+                    p.revision,
+                    p.updated_at,
+                    COALESCE((
+                        SELECT jsonb_agg(to_jsonb(c) - 'tenant_id' - 'user_id'
+                                         ORDER BY c.created_at, c.id)
+                        FROM custom_personas AS c
+                        WHERE c.tenant_id = p.tenant_id AND c.user_id = p.user_id
+                    ), '[]'::jsonb) AS custom_personas
+                FROM user_persona_preferences AS p
+                WHERE p.tenant_id = :tenant_id AND p.user_id = :user_id
                 """
             )
             async with self._tenant_session(tenant_id) as session:
@@ -941,9 +922,17 @@ class PersonaService:
             if row is None:
                 return None
             preferences = self._preferences_from_row(row, user_id=user_id, tenant_id=tenant_id)
-            return preferences.dict(exclude={"custom_personas"})
+            definitions = row.custom_personas
+            if isinstance(definitions, str):
+                definitions = json.loads(definitions)
+            if not isinstance(definitions, list):
+                raise ValueError("Invalid persona definition projection")
+            preferences.custom_personas = [
+                self._persona_from_row(SimpleNamespace(**definition)) for definition in definitions
+            ]
+            return preferences.model_dump()
         except Exception as exc:
-            logger.error("Failed to load user preferences: %s", exc)
+            logger.error("Failed to load user preferences: %s", type(exc).__name__)
             raise RuntimeError("Persona preferences could not be loaded") from exc
 
     async def _save_user_preferences(

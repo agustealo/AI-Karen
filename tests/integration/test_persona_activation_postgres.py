@@ -9,6 +9,7 @@ tests/integration/test_persona_activation_postgres.py
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import os
 from uuid import uuid4
 
@@ -121,6 +122,42 @@ async def test_concurrent_switch_delete_and_scoped_denial() -> None:
         assert fresh_definition.description == "Fresh activation"
         assert fresh_definition.updated_at > winner.updated_at
         assert fresh_save.definition_updated_at == fresh_definition.updated_at
+
+        # Commit a real edit+activation from another worker after the read
+        # statement has observed its snapshot, but before the caller receives
+        # the result. The old reader must see the old pair, not the old
+        # preference revision combined with the newly committed definition.
+        before_snapshot = await observer.get_user_preferences(user_id, tenant_id)
+        original_session = observer._tenant_session
+        interleaved = False
+
+        @asynccontextmanager
+        async def interleaved_session(scoped_tenant):
+            nonlocal interleaved
+            async with original_session(scoped_tenant) as session:
+                yield session
+                if not interleaved:
+                    interleaved = True
+                    await service.save_and_activate_existing_persona(
+                        user_id, tenant_id, persona_id, name=fresh_definition.name,
+                        description="Committed after read", system_prompt="New consistent instructions.",
+                        expected_revision=before_snapshot.revision,
+                        expected_definition_updated_at=fresh_definition.updated_at,
+                    )
+
+        observer._tenant_session = interleaved_session
+        try:
+            frozen_configuration = await observer.get_user_preferences(user_id, tenant_id)
+        finally:
+            observer._tenant_session = original_session
+        assert interleaved
+        assert frozen_configuration.model_dump() == before_snapshot.model_dump()
+        new_configuration = await observer.get_user_preferences(user_id, tenant_id)
+        assert new_configuration.revision == before_snapshot.revision + 1
+        assert new_configuration.active_persona_id == persona_id
+        new_definition = next(item for item in new_configuration.custom_personas if item.id == persona_id)
+        assert new_definition.description == "Committed after read"
+        assert new_definition.updated_at > fresh_definition.updated_at
 
         # Deny cross-user/tenant use while the custom persona still exists.
         # The fixture user/tenant values are isolated to disposable CI.
