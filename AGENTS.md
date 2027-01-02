@@ -1,4 +1,4 @@
-# AGENTS.md — AI-Karen (instructions for ChatGPT / Codex cloud agents)
+# AGENTS.md — AI-Karen (instructions for AI agents)
 
 Full handoff state: `docs/handoff/CHATGPT_AGENT_HANDOFF.md`. Read it first.
 
@@ -32,7 +32,9 @@ Companion: `docs/handoff/LOCAL_ENGINEERING_DIRECTIVE.md`.
   base SHA.
 - Merge requirements stay: exact-head green on relevant and required checks,
   `ci:merge-gate` present at the triggering event, independent review on the
-  exact head, squash merge, no force push, `PRODUCTION_HOLD` unchanged.
+  exact head, squash merge, no force push, `PRODUCTION_HOLD` unchanged —
+  except owner-local merges, which follow the owner decision of 2027-01-02
+  recorded in the CI proof scoping section below.
 - Local development uses the local stack only; never `docker compose down -v`;
   never commit local overrides or secrets. Backend-only changes restart the API
   container; full rebuild only for dependency or image changes.
@@ -104,6 +106,15 @@ layer for earlier development iterations.
   migration allowance is an exact deletion of that retired assertion with all
   other semantic test content byte-identical. No main-push, explicit run, or
   beta-release qualification is waived, and not-applicable is not a model pass.
+- Owner-local merge exception (owner decision, 2027-01-02): when the owner
+  merges from the local environment and the PR body records the local
+  acceptance receipt (exact commands and PASS/FAIL results), redundant CI
+  reruns of the same already-locally-proven checks are not blocking; the
+  owner merges via admin override and the recorded receipt is the review of
+  record. This exception applies only to owner merges. Every other
+  contributor keeps all gates unchanged, and the beta-release qualification,
+  `PRODUCTION_HOLD`, and all release, security, and acceptance requirements
+  remain intact.
 
 ## Layout
 - Backend (Python): `src/ai_karen_engine/`; tests in `tests/`.
