@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { apiClient, ApiError } from "@/lib/api";
+import { PERSONA_CONFIGURATION_ENDPOINT, parsePersonaConfiguration } from "@/lib/persona-configuration";
 
 type PersonaSummary = { id: string; name: string; is_active: boolean };
 type PersonaPreferences = {
@@ -47,17 +48,10 @@ export function KarenPersonaSelector({
 
   useEffect(() => {
     let cancelled = false;
-    Promise.all([
-      apiClient.get<PersonaSummary[]>("/api/personas/"),
-      apiClient.get<PersonaPreferences>("/api/personas/preferences/me"),
-    ]).then(([available, current]) => {
+    apiClient.get<unknown>(PERSONA_CONFIGURATION_ENDPOINT).then((response) => {
       if (cancelled) return;
-      if (!Array.isArray(available) || !validPreferences(current)) {
-        throw new Error("Invalid persona catalog response");
-      }
-      setPersonas(available.filter((persona) =>
-        persona && typeof persona.id === "string" &&
-        typeof persona.name === "string" && persona.is_active));
+      const current = parsePersonaConfiguration(response);
+      setPersonas(current.available_personas);
       setPreferences(current);
       setError(null);
     }).catch(() => {
@@ -73,11 +67,10 @@ export function KarenPersonaSelector({
     setSaving(true);
     setError(null);
     try {
-      const current: unknown = await apiClient.get<PersonaPreferences>(
-        "/api/personas/preferences/me",
-      );
-      if (!validPreferences(current)) throw new Error("Invalid preference receipt");
+      const response = await apiClient.get<unknown>(PERSONA_CONFIGURATION_ENDPOINT);
+      const current = parsePersonaConfiguration(response);
       if (mounted.current) {
+        setPersonas(current.available_personas);
         setPreferences(current);
         setStale(false);
         setSwitchConfirmed(false);

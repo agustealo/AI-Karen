@@ -129,6 +129,12 @@ class PreferencesResponse(BaseModel):
     updated_at: datetime
 
 
+class PersonaConfigurationResponse(PreferencesResponse):
+    # Present only for explicit catalog reads. Mutation receipts remain
+    # PreferencesResponse and never read the catalog again after a write.
+    available_personas: Optional[List[PersonaResponse]] = None
+
+
 class SwitchPersonaRequest(BaseModel):
     persona_id: Optional[str] = None
 
@@ -343,14 +349,17 @@ async def delete_persona(
 # User Preferences Endpoints
 
 
-@router.get("/preferences/me", response_model=PreferencesResponse)
+@router.get("/preferences/me", response_model=PersonaConfigurationResponse)
 async def get_my_preferences(
     current_user: Dict[str, Any] = Depends(get_current_user),
-) -> PreferencesResponse:
-    """Get current user's persona preferences."""
+    include_personas: bool = False,
+) -> PersonaConfigurationResponse:
+    """Read preferences and optionally project the catalog from the same view."""
 
-    user_id = current_user["user_id"]
-    tenant_id = current_user.get("tenant_id", "default")
+    user_id = current_user.get("user_id")
+    tenant_id = current_user.get("tenant_id")
+    if not user_id or not tenant_id:
+        raise HTTPException(status_code=401, detail="Authenticated persona scope required")
     persona_service = get_persona_service()
 
     try:
@@ -358,10 +367,20 @@ async def get_my_preferences(
             user_id=user_id, tenant_id=tenant_id
         )
 
-        return PreferencesResponse(**preferences.dict(exclude={"custom_personas"}))
+        if preferences.user_id != user_id or preferences.tenant_id != tenant_id:
+            raise PermissionError("Persona configuration owner mismatch")
+        available_personas = (
+            [PersonaResponse(**persona.model_dump()) for persona in
+             persona_service.available_personas_from_preferences(preferences)]
+            if include_personas else None
+        )
+        return PersonaConfigurationResponse(
+            **preferences.model_dump(exclude={"custom_personas"}),
+            available_personas=available_personas,
+        )
 
     except Exception as exc:
-        logger.error(f"Failed to load persona preferences: {exc}")
+        logger.error("Failed to load persona preferences: %s", type(exc).__name__)
         raise HTTPException(status_code=500, detail="Failed to get preferences")
 
 

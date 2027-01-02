@@ -18,6 +18,7 @@ import { ApiError } from "@/lib/api";
 import { KarenPersonaSelector } from "@/components/chat/KarenPersonaSelector";
 
 const preferences = {
+  user_id: "u", tenant_id: "t",
   revision: 7,
   active_persona_id: "persona-a",
   show_persona_selector: true,
@@ -26,11 +27,11 @@ const catalog = [
   { id: "persona-a", name: "Alpha", is_active: true },
   { id: "persona-b", name: "Beta", is_active: true },
   { id: "disabled", name: "Disabled", is_active: false },
-];
+].map(persona => ({ ...persona, is_system_persona: false,
+  system_prompt: "Saved instructions", updated_at: "2027-01-01T11:00:00.123456" }));
 
 beforeEach(() => {
-  api.get.mockReset().mockImplementation((path: string) =>
-    Promise.resolve(path === "/api/personas/" ? catalog : preferences));
+  api.get.mockReset().mockResolvedValue({ ...preferences, available_personas: catalog });
   api.put.mockReset().mockResolvedValue({
     ...preferences, revision: 8, active_persona_id: "persona-b",
   });
@@ -87,10 +88,13 @@ describe("shared persona selector uses Persona Studio's canonical CAS owner", ()
     expect(selector.value).toBe("persona-a");
     expect(selector.disabled).toBe(true);
     expect(api.put).toHaveBeenCalledTimes(1);
-    api.get.mockResolvedValueOnce({ ...preferences, revision: 9, active_persona_id: "persona-b" });
+    api.get.mockResolvedValueOnce({ ...preferences, revision: 9, active_persona_id: "persona-b",
+      available_personas: catalog.filter(persona => persona.id !== "persona-a") });
     fireEvent.click(screen.getByRole("button", { name: "Reload current persona" }));
     await waitFor(() => expect(selector.disabled).toBe(false));
     expect(selector.value).toBe("persona-b");
+    expect(screen.queryByRole("option", { name: "Alpha" })).toBeNull();
+    expect(api.get).toHaveBeenLastCalledWith("/api/personas/preferences/me?include_personas=true");
     fireEvent.change(selector, { target: { value: "" } });
     await waitFor(() => expect(api.put).toHaveBeenLastCalledWith(
       "/api/personas/preferences/me",

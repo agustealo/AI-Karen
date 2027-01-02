@@ -290,3 +290,75 @@ async def test_atomic_save_receipt_keeps_its_own_committed_versions():
     assert receipt.active_persona_id == original.id
     assert receipt.definition_updated_at == new_version
     assert reads == 1
+
+
+@pytest.mark.asyncio
+async def test_opt_in_catalog_uses_one_scoped_preference_observation(monkeypatch):
+    from unittest.mock import AsyncMock
+    from fastapi import HTTPException
+    import ai_karen_engine.api_routes.users.persona as routes
+    from ai_karen_engine.core.persona.contracts import Persona, UserPersonaPreferences
+    from ai_karen_engine.services.persona.persona_service import PersonaService
+
+    service = PersonaService(db_client=object(), nlp_analyzer=object())
+    record = Persona(id="owned-custom", name="Owned custom")
+    disabled = Persona(id="disabled-custom", name="Disabled custom", is_active=False)
+    service.get_user_preferences = AsyncMock(return_value=UserPersonaPreferences(
+        user_id="u", tenant_id="t", revision=7, active_persona_id=record.id,
+        custom_personas=[record, disabled],
+    ))
+    service.list_available_personas = AsyncMock(side_effect=AssertionError("second read"))
+    monkeypatch.setattr(routes, "get_persona_service", lambda: service)
+    result = await routes.get_my_preferences(
+        current_user={"user_id": "u", "tenant_id": "t"}, include_personas=True,
+    )
+    assert result.revision == 7 and result.active_persona_id == record.id
+    assert result.available_personas is not None
+    ids = {persona.id for persona in result.available_personas}
+    assert {"assistant", record.id} <= ids
+    assert disabled.id not in ids
+    selected = next(persona for persona in result.available_personas if persona.id == record.id)
+    assert selected.updated_at == record.updated_at
+    service.get_user_preferences.assert_awaited_once_with(user_id="u", tenant_id="t")
+    service.list_available_personas.assert_not_awaited()
+
+    plain = await routes.get_my_preferences(current_user={"user_id": "u", "tenant_id": "t"})
+    assert plain.available_personas is None
+    assert plain.revision == result.revision
+
+
+@pytest.mark.asyncio
+async def test_configuration_rejects_wrong_owner(monkeypatch):
+    from unittest.mock import AsyncMock
+    from fastapi import HTTPException
+    import ai_karen_engine.api_routes.users.persona as routes
+    from ai_karen_engine.core.persona.contracts import UserPersonaPreferences
+    from ai_karen_engine.services.persona.persona_service import PersonaService
+
+    service = PersonaService(db_client=object(), nlp_analyzer=object())
+    service.get_user_preferences = AsyncMock(return_value=UserPersonaPreferences(
+        user_id="another-user", tenant_id="t", revision=7,
+    ))
+    monkeypatch.setattr(routes, "get_persona_service", lambda: service)
+    with pytest.raises(HTTPException) as error:
+        await routes.get_my_preferences(
+            current_user={"user_id": "u", "tenant_id": "t"}, include_personas=True,
+        )
+    assert error.value.status_code == 500
+
+
+
+@pytest.mark.asyncio
+async def test_configuration_requires_authenticated_tenant(monkeypatch):
+    from fastapi import HTTPException
+    import ai_karen_engine.api_routes.users.persona as routes
+
+    def forbidden():
+        raise AssertionError("Missing tenant must not reach persona storage")
+
+    monkeypatch.setattr(routes, "get_persona_service", forbidden)
+    with pytest.raises(HTTPException) as error:
+        await routes.get_my_preferences(
+            current_user={"user_id": "u"}, include_personas=True,
+        )
+    assert error.value.status_code == 401

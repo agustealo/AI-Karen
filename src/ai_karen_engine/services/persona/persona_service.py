@@ -630,6 +630,11 @@ class PersonaService:
     async def list_available_personas(self, user_id: str, tenant_id: str) -> List[Persona]:
         """List all personas available to a user (system + custom)."""
         preferences = await self.get_user_preferences(user_id, self._normalize_tenant_id(tenant_id))
+        return self.available_personas_from_preferences(preferences)
+
+    @staticmethod
+    def available_personas_from_preferences(preferences: UserPersonaPreferences) -> List[Persona]:
+        """Project the existing catalog from one already scoped preference read."""
         personas = list(SYSTEM_PERSONAS)
         personas.extend(preferences.custom_personas)
         return [persona for persona in personas if persona.is_active]
