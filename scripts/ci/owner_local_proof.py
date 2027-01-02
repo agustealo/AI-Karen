@@ -16,17 +16,16 @@ import urllib.request
 
 PREFIX = "KAREN_OWNER_LOCAL_PROOF_V1\n"
 SHA = re.compile(r"[0-9a-f]{40}")
-# Initial explicit scope: ordinary documentation and search discovery/presentation.
-# Changes to authority, provider transport/registry, migrations, dependencies,
-# runtime, workflow/test infrastructure, and unknown files remain full CI.
+# Explicit scope: ordinary documentation and isolated query preparation.
+# Mixed authority owners (including search authorization, persistence, evidence
+# processing/projection, and consumer actions) and their contract tests are
+# deliberately excluded. A directory-wide or mixed-module exception cannot
+# distinguish an unrelated edit from a change to an enforcement boundary.
 ALLOWED = re.compile(
     r"(?:docs/(?!architecture/|handoff/|capabilities/)[A-Za-z0-9_./-]+\.md"
     r"|context/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.md"
-    r"|src/ai_karen_engine/services/search/(?:search_query_planner|search_result_processor|evidence_graph_projection)\.py"
-    r"|src/ai_karen_engine/services/tooling/internet_capability_service\.py"
-    r"|src/ai_karen_engine/extensions/plugins/intelligent-search/ui/components/[A-Za-z0-9_./-]+\.(?:tsx|ts|css)"
-    r"|tests/services/test_(?:internet_capability_[A-Za-z0-9_]+|search_crawl_execution_contract|search_query_planner|search_result_processor)\.py"
-    r"|tests/core/runtime/test_direct_live_capabilities\.py)"
+    r"|src/ai_karen_engine/services/search/search_query_planner\.py"
+    r"|tests/services/test_search_query_planner\.py)"
 )
 
 def git(*args: str) -> str:
