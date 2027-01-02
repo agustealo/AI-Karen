@@ -87,6 +87,8 @@ interface AuthProfileResponse {
 type BackendStatus = 'checking' | 'available' | 'unavailable';
 
 const CUSTOM_PERSONA_NAME = 'My Custom Persona';
+const MIN_PERSONA_INSTRUCTIONS = 10;
+const MAX_PERSONA_INSTRUCTIONS = 2000;
 const PERSONA_DRAFT_CACHE_PREFIX = 'karen_persona_draft_cache_v2';
 
 const PERSONAS_ENDPOINT = '/api/personas/';
@@ -338,7 +340,16 @@ function PersonaSettingsEditor({ inSheet = false }: PersonaSettingsProps) {
     async (nextInstructions: string) => {
       const normalizedInstructions = nextInstructions.trim();
 
-      if (!normalizedInstructions || isSavingPersona) {
+      if (isSavingPersona) return;
+
+      // Match the API's Unicode code-point length, not UTF-16 code units.
+      const instructionLength = Array.from(normalizedInstructions).length;
+      if (instructionLength < MIN_PERSONA_INSTRUCTIONS || instructionLength > MAX_PERSONA_INSTRUCTIONS) {
+        toast({
+          title: 'Persona instructions need editing',
+          description: 'Enter 10 to 2,000 characters. Your draft remains editable.',
+          variant: 'destructive',
+        });
         return;
       }
 
@@ -435,6 +446,16 @@ function PersonaSettingsEditor({ inSheet = false }: PersonaSettingsProps) {
         });
       } catch (error) {
         if (!isCurrentApiPrincipalScope(scope)) return;
+        if (error instanceof ApiError && error.status === 422) {
+          // FastAPI rejected request validation before this operation mutated
+          // anything. Keep the observed versions so a corrected draft can retry.
+          toast({
+            title: 'Persona instructions need editing',
+            description: 'The server rejected these settings. Correct your draft and save again.',
+            variant: 'destructive',
+          });
+          return;
+        }
         if (error instanceof ApiError && error.status === 409) {
           setPersonaRevision(null);
           setEditorBlocked(true);
@@ -755,9 +776,8 @@ function PersonaSettingsEditor({ inSheet = false }: PersonaSettingsProps) {
           />
 
           <p className="mt-2 text-xs text-muted-foreground">
-            These instructions influence Karen after they successfully sync to
-            the persona backend. Local drafts are not treated as active runtime
-            persona settings.
+            Enter 10 to 2,000 characters. These instructions influence Karen only after
+            they successfully sync to the persona backend.
           </p>
         </div>
       </CardContent>

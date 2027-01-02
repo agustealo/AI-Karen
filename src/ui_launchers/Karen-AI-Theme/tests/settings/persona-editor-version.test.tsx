@@ -134,6 +134,50 @@ describe("Persona editor definition revision integrity", () => {
     expect(mocks.post).not.toHaveBeenCalled();
   });
 
+  it("rejects short and oversized drafts locally without losing their versions", async () => {
+    mocks.post.mockResolvedValueOnce({ revision: 8, active_persona_id: "troy",
+      definition_updated_at: committed });
+    await mount();
+    for (const invalid of ["short", "x".repeat(2001)]) {
+      fireEvent.change(editor(), { target: { value: invalid } });
+      fireEvent.click(save());
+      expect(mocks.post).not.toHaveBeenCalled();
+      expect(editor().value).toBe(invalid);
+      expect(save().disabled).toBe(false);
+    }
+    // Pydantic counts Unicode code points, including astral characters once.
+    const valid = "🌱".repeat(2000);
+    fireEvent.change(editor(), { target: { value: valid } });
+    fireEvent.click(save());
+    await waitFor(() => expect(mocks.post).toHaveBeenCalledWith(
+      "/api/personas/troy/save-and-activate",
+      expect.objectContaining({ system_prompt: valid, expected_revision: 7,
+        expected_definition_updated_at: observed }), {}, scope,
+    ));
+  });
+
+  it("retains both observed versions and permits correction after HTTP 422", async () => {
+    mocks.post.mockRejectedValueOnce(new ApiError(422, "request validation failed"))
+      .mockResolvedValueOnce({ revision: 8, active_persona_id: "troy",
+        definition_updated_at: committed });
+    await mount();
+    fireEvent.change(editor(), { target: { value: "First valid length draft" } });
+    fireEvent.click(save());
+    await waitFor(() => expect(mocks.toast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Persona instructions need editing" }),
+    ));
+    expect(editor().value).toBe("First valid length draft");
+    await waitFor(() => expect(save().disabled).toBe(false));
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.change(editor(), { target: { value: "Corrected instructions" } });
+    fireEvent.click(save());
+    await waitFor(() => expect(mocks.post).toHaveBeenLastCalledWith(
+      "/api/personas/troy/save-and-activate",
+      expect.objectContaining({ system_prompt: "Corrected instructions", expected_revision: 7,
+        expected_definition_updated_at: observed }), {}, scope,
+    ));
+  });
+
   it("does not accept a missing committed definition version as a successful receipt", async () => {
     mocks.post.mockResolvedValueOnce({ revision: 8, active_persona_id: "troy" });
     await mount();
