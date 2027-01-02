@@ -29,8 +29,8 @@ from ai_karen_engine.core.runtime.execution_decision import (
 def _authenticated_no_persona_selection():
     """Keep the concurrent burn independent of persona database availability."""
     service = SimpleNamespace(
-        get_user_preferences=AsyncMock(return_value=SimpleNamespace(
-            active_persona_id=None, revision=0,
+        get_user_preferences=AsyncMock(side_effect=lambda user_id, tenant_id: SimpleNamespace(
+            user_id=user_id, tenant_id=tenant_id, active_persona_id=None, revision=0,
         )),
     )
     with patch(

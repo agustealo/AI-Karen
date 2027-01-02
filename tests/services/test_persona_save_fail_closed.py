@@ -1,6 +1,7 @@
 """Regression tests for canonical persona preference persistence failures."""
 
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -77,10 +78,9 @@ async def test_initialization_reads_concurrent_winners_committed_revision():
     # A stale miss followed by the actual committed row. An insert that loses
     # the uniqueness race must not return the local revision-zero defaults.
     service._load_user_preferences = AsyncMock(
-        side_effect=[None, committed.model_dump(exclude={"custom_personas"})]
+        side_effect=[None, committed.model_dump()]
     )
     service._save_user_preferences = AsyncMock(return_value=True)
-    service._load_custom_personas = AsyncMock(return_value=[])
 
     result = await service.get_user_preferences("owner", "tenant")
 
@@ -95,13 +95,11 @@ async def test_initialization_without_durable_readback_does_not_report_success()
     service = object.__new__(PersonaService)
     service._load_user_preferences = AsyncMock(return_value=None)
     service._save_user_preferences = AsyncMock(return_value=True)
-    service._load_custom_personas = AsyncMock()
 
     with pytest.raises(RuntimeError, match="not persisted"):
         await service.get_user_preferences("owner", "tenant")
 
     assert service._load_user_preferences.await_count == 2
-    service._load_custom_personas.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -136,11 +134,10 @@ async def test_warm_worker_reads_new_revision_and_does_not_reuse_mutable_result(
         active_persona_id="expert", default_language="french",
     )
     service._load_user_preferences = AsyncMock(side_effect=[
-        first.model_dump(exclude={"custom_personas"}),
-        committed.model_dump(exclude={"custom_personas"}),
-        committed.model_dump(exclude={"custom_personas"}),
+        first.model_dump(),
+        committed.model_dump(),
+        committed.model_dump(),
     ])
-    service._load_custom_personas = AsyncMock(return_value=[])
     service._save_user_preferences = AsyncMock()
 
     observed = await service.get_user_preferences("owner", "tenant")
@@ -162,16 +159,17 @@ async def test_warm_worker_reloads_custom_definitions_without_preference_revisio
     prefs = UserPersonaPreferences(user_id="owner", tenant_id="tenant", revision=2)
     original = Persona(name="Original", id="private-role")
     edited = Persona(name="Edited", id=original.id)
-    service._load_user_preferences = AsyncMock(
-        return_value=prefs.model_dump(exclude={"custom_personas"})
-    )
-    service._load_custom_personas = AsyncMock(side_effect=[[original], [edited], []])
+    service._load_user_preferences = AsyncMock(side_effect=[
+        prefs.model_copy(update={"custom_personas": [original]}).model_dump(),
+        prefs.model_copy(update={"custom_personas": [edited]}).model_dump(),
+        prefs.model_dump(),
+    ])
     service._save_user_preferences = AsyncMock()
 
     assert (await service.get_persona(original.id, "owner", "tenant")).name == "Original"
     assert (await service.get_persona(original.id, "owner", "tenant")).name == "Edited"
     assert await service.get_persona(original.id, "owner", "tenant") is None
-    assert service._load_custom_personas.await_count == 3
+    assert service._load_user_preferences.await_count == 3
     service._save_user_preferences.assert_not_awaited()
 
 
@@ -180,14 +178,70 @@ async def test_warm_worker_propagates_storage_failure_instead_of_returning_old_p
     service = PersonaService(db_client=object(), nlp_analyzer=object())
     prefs = UserPersonaPreferences(user_id="owner", tenant_id="tenant", revision=2)
     service._load_user_preferences = AsyncMock(side_effect=[
-        prefs.model_dump(exclude={"custom_personas"}),
+        prefs.model_dump(),
         RuntimeError("Persona preferences could not be loaded"),
     ])
-    service._load_custom_personas = AsyncMock(return_value=[])
     service._save_user_preferences = AsyncMock()
 
     assert (await service.get_user_preferences("owner", "tenant")).revision == 2
     with pytest.raises(RuntimeError, match="could not be loaded"):
         await service.get_user_preferences("owner", "tenant")
     service._save_user_preferences.assert_not_awaited()
-    service._load_custom_personas.assert_awaited_once_with("owner", "tenant")
+    assert service._load_user_preferences.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_configuration_read_uses_single_scoped_statement():
+    service = PersonaService(db_client=object(), nlp_analyzer=object())
+    definition = Persona(id="troy", name="Troy", domain_knowledge=["Design"])
+    expected = UserPersonaPreferences(user_id="owner", tenant_id="tenant", revision=5,
+                                      active_persona_id=definition.id, custom_personas=[definition])
+    row = SimpleNamespace(**expected.model_dump(exclude={"custom_personas"}))
+    # PostgreSQL returns a JSONB definition projection while the preference
+    # columns retain their ordinary database types.
+    row.custom_personas = [definition.model_dump(mode="json")]
+    queries = []
+
+    class Session:
+        async def execute(self, sql, params):
+            queries.append((str(sql), params))
+            assert len(queries) == 1, "A second read can cross a commit boundary"
+            return SimpleNamespace(fetchone=lambda: row)
+
+    @asynccontextmanager
+    async def transaction(tenant_id):
+        assert tenant_id == "tenant"
+        yield Session()
+
+    service._tenant_session = transaction
+    actual = await service.get_user_preferences("owner", "tenant")
+    assert actual.model_dump() == expected.model_dump()
+    assert len(queries) == 1
+    sql, params = queries[0]
+    assert "FROM user_persona_preferences AS p" in sql
+    assert "FROM custom_personas AS c" in sql
+    assert "c.tenant_id = p.tenant_id AND c.user_id = p.user_id" in sql
+    assert "p.tenant_id = :tenant_id AND p.user_id = :user_id" in sql
+    assert params == {"tenant_id": "tenant", "user_id": "owner"}
+    assert service.resolve_persona_from_preferences("troy", actual).model_dump() == definition.model_dump()
+
+
+@pytest.mark.asyncio
+async def test_invalid_definition_projection_fails_closed_without_initializing():
+    service = PersonaService(db_client=object(), nlp_analyzer=object())
+    prefs = UserPersonaPreferences(user_id="owner", tenant_id="tenant", revision=4)
+    row = SimpleNamespace(**prefs.model_dump(exclude={"custom_personas"}))
+    row.custom_personas = {"malformed": True}
+    session = AsyncMock()
+    session.execute.return_value = SimpleNamespace(fetchone=lambda: row)
+
+    @asynccontextmanager
+    async def transaction(tenant_id):
+        yield session
+
+    service._tenant_session = transaction
+    service._save_user_preferences = AsyncMock()
+    with pytest.raises(RuntimeError, match="could not be loaded"):
+        await service.get_user_preferences("owner", "tenant")
+    session.execute.assert_awaited_once()
+    service._save_user_preferences.assert_not_awaited()

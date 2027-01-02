@@ -779,8 +779,11 @@ class ChatRuntime:
                 user_id=str(principal.user_id),
                 tenant_id=str(principal.tenant_id),
             )
+            if (str(preferences.user_id) != str(principal.user_id)
+                    or str(preferences.tenant_id) != str(principal.tenant_id)):
+                raise PermissionError("persona_configuration_identity_mismatch")
             active_id = preferences.active_persona_id
-            revision = int(getattr(preferences, "revision", 0))
+            revision = int(preferences.revision)
             if not active_id:
                 snapshot = PersonaExecutionSnapshot(
                     user_id=str(principal.user_id),
@@ -789,11 +792,9 @@ class ChatRuntime:
                     selection_revision=revision,
                 )
             else:
-                selected = await service.get_persona(
-                    active_id,
-                    str(principal.user_id),
-                    str(principal.tenant_id),
-                )
+                # Resolve from the same PostgreSQL statement view as the
+                # selected ID, preference revision and memory-scoping flags.
+                selected = service.resolve_persona_from_preferences(active_id, preferences)
                 if selected is None or not selected.is_active:
                     snapshot = unavailable
                 else:
@@ -818,8 +819,11 @@ class ChatRuntime:
                         for item in raw_domains[:8]
                         if isinstance(item, str) and item.strip()
                     )
+                    # Built-ins are code-defined, not timestamped DB rows.
+                    # Their model construction time must not masquerade as a
+                    # definition version or vary the digest across workers.
                     raw_updated = getattr(selected, "updated_at", None)
-                    definition_updated_at = (
+                    definition_updated_at = "" if not is_private else (
                         raw_updated.isoformat()
                         if hasattr(raw_updated, "isoformat")
                         else str(raw_updated or "").strip()[:64]
