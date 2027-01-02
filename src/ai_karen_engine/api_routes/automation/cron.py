@@ -549,16 +549,49 @@ async def _queue_worker_loop() -> None:
         "automation.queue.worker.started",
         extra={"worker_id": worker_id, "queue": _AUTOMATION_QUEUE},
     )
+    # A queue outage is a transient condition: back off instead of logging one
+    # ERROR per poll against a database that is restarting.
+    from ai_karen_engine.core.runtime.resilience.connection_health_manager import (
+        RetryConfig,
+        is_transient_database_error,
+        retry_delay_seconds,
+    )
+
+    retry_config = RetryConfig()
+    consecutive_failures = 0
     while True:
         try:
             result = await client.dequeue(_AUTOMATION_QUEUE, worker_id)
             if not result.success:
+                consecutive_failures += 1
+                error_text = str(result.error or "")
+                if is_transient_database_error(RuntimeError(error_text)):
+                    logger.warning(
+                        "automation.queue.dequeue.paused reason=transient_queue_error "
+                        "error=%s consecutive_failures=%s",
+                        type(result.error).__name__ if result.error else "unknown",
+                        consecutive_failures,
+                    )
+                    await asyncio.sleep(
+                        retry_delay_seconds(
+                            retry_config,
+                            consecutive_failures,
+                            minimum=_QUEUE_POLL_SECONDS,
+                        )
+                    )
+                    continue
                 logger.error(
                     "automation.queue.dequeue.failed",
                     extra={"worker_id": worker_id, "error": result.error},
                 )
                 await asyncio.sleep(_QUEUE_POLL_SECONDS)
                 continue
+            if consecutive_failures:
+                logger.info(
+                    "automation.queue.dequeue.resumed consecutive_failures=%s",
+                    consecutive_failures,
+                )
+                consecutive_failures = 0
             item = result.data
             if item is None:
                 await asyncio.sleep(_QUEUE_POLL_SECONDS)
